@@ -19,6 +19,13 @@
 #include <ROOT/RResultHandle.hxx> // users of RunGraphs might rely on this transitive include
 #include <ROOT/TypeTraits.hxx>
 
+#include "RConfigure.h" // for R__HAS_ROOT7
+#ifdef R__HAS_ROOT7
+#include <ROOT/RHist.hxx>
+#include <ROOT/RHistEngine.hxx>
+#include <ROOT/RProfile.hxx>
+#endif
+
 #include <array>
 #include <chrono>
 #include <fstream>
@@ -64,6 +71,46 @@ auto PassAsVec(F &&f) -> PassAsVecHelper<std::make_index_sequence<N>, T, F>
 {
    return PassAsVecHelper<std::make_index_sequence<N>, T, F>(std::forward<F>(f));
 }
+
+/**
+ * \brief Helper function to add a copy of an object to a vector of shared_ptrs, used in the implementation of
+ * VariationsFor.
+ * \tparam T An object that is used as result of a RDataFrame action, e.g. a histogram
+ * \param obj The object to be copied and wrapped by a new std::shared_ptr.
+ *
+ * The default implementation of this function template uses copy constructor, which should work for most objects types
+ * since they are copied for each slot.
+ */
+template <typename T>
+std::shared_ptr<T> CopyForVariations(const T &obj)
+{
+   return std::make_shared<T>(obj);
+}
+
+#ifdef R__HAS_ROOT7
+/// \brief Specialization of CopyForVariations for ROOT::Experimental::RHist objects, which are not copyable but
+/// clonable.
+template <typename B>
+std::shared_ptr<ROOT::Experimental::RHist<B>> CopyForVariations(const ROOT::Experimental::RHist<B> &obj)
+{
+   return std::make_shared<ROOT::Experimental::RHist<B>>(obj.Clone());
+}
+
+/// \brief Specialization of CopyForVariations for ROOT::Experimental::RHistEngine objects, which are not copyable but
+/// clonable.
+template <typename B>
+std::shared_ptr<ROOT::Experimental::RHistEngine<B>> CopyForVariations(const ROOT::Experimental::RHistEngine<B> &obj)
+{
+   return std::make_shared<ROOT::Experimental::RHistEngine<B>>(obj.Clone());
+}
+
+/// \brief Specialization of CopyForVariations for ROOT::Experimental::RProfile objects, which are not copyable but
+/// clonable.
+inline std::shared_ptr<ROOT::Experimental::RProfile> CopyForVariations(const ROOT::Experimental::RProfile &obj)
+{
+   return std::make_shared<ROOT::Experimental::RProfile>(obj.Clone());
+}
+#endif
 
 } // namespace RDF
 } // namespace Internal
@@ -210,6 +257,8 @@ namespace Experimental {
 /// \note Currently, producing variations for the results of \ref ROOT::RDF::RInterface::Display() "Display",
 ///       \ref ROOT::RDF::RInterface::Report() "Report" and \ref ROOT::RDF::RInterface::Snapshot() "Snapshot"
 ///       actions is not supported.
+///
+/// \note The varied values are constructed by copying the value held by the RResultPtr \p resPtr.
 //
 // An overview of how systematic variations work internally. Given N variations (including the nominal):
 //
@@ -243,9 +292,9 @@ RResultMap<T> VariationsFor(RResultPtr<T> resPtr)
       // clone the result once for each variation
       variedResults.reserve(nVariations);
       for (auto i = 0u; i < nVariations; ++i){
-         // implicitly assuming that T is copiable: this should be the case
-         // for all result types in use, as they are copied for each slot
-         variedResults.emplace_back(new T{*resPtr.fObjPtr});
+
+         // Make a copy of the result object for this variation
+         variedResults.push_back(ROOT::Internal::RDF::CopyForVariations(*resPtr.fObjPtr));
 
          // Check if the result's type T inherits from TNamed
          if constexpr (std::is_base_of<TNamed, T>::value) {
@@ -380,13 +429,13 @@ public:
 
    /// Thread-safe callback for RDataFrame.
    /// It will record elapsed times and event statistics, and print a progress bar every n seconds (set by the
-   /// fPrintInterval). \param slot Ignored. \param value Ignored.
+   /// fPrintInterval). The function arguments are ignored.
    template <typename T>
    void operator()(unsigned int /*slot*/, T & /*value*/)
    {
       Update();
    }
-   void PrintStatsFinal() const;
+   void PrintStatsFinal(std::size_t exactTotalEvents) const;
 };
 } // namespace Experimental
 } // namespace RDF

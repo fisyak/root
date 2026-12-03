@@ -176,9 +176,12 @@ ROOTTEST_ADD_TEST(test_hadd_args_minusminus
 ROOTTEST_ADD_TEST(test_hadd_args_minusminus2
                   FIXTURES_REQUIRED root-io-hadd-test_hadd_args_gen_input-fixture
                   PRECMD ${CMAKE_COMMAND} -E rm -f -- --hadd_args2_out.root
+                  # Here we pass a filename that gets interpreted as a flag, hence -f doesn't receive an argument
+                  # and hadd fails to run.
                   COMMAND ${ROOT_hadd_CMD} -f --hadd_args2_out.root -- hadd_args_in.root
-                  PASSREGEX "Warning in <hadd>: unknown flag: --hadd_args2_out.root"
-                  PASSRC 1
+                  PASSREGEX "missing input file"
+                  # File should not exist
+                  PASSRC 2
                   POSTCMD ${ROOT_root_CMD} -q -b "hadd_args_verify.C(\"--hadd_args2_out.root\")"
 )
 
@@ -270,3 +273,39 @@ ROOTTEST_ADD_TEST(test_hadd_regr_20872_2
                   PASSREGEX "root://eospublic.cern.ch//eos/root-eos/h1/dstarmb.root cannot be both the target and an input!"
 )
 endif()
+
+# Verify that the hadd (or rather, the RNTupleMerger) is able to cope with RNTuples written before schema version
+# 1.0.0.1 (meaning they have the wrong type name normalization)
+configure_file(test_hadd_merge_rntuple_634_1.root . COPYONLY)
+configure_file(test_hadd_merge_rntuple_634_2.root . COPYONLY)
+configure_file(check_merge_rntuple_634.C . COPYONLY)
+ROOTTEST_ADD_TEST(test_hadd_merge_rntuple_634,
+                  PRECMD ${CMAKE_COMMAND} -E rm -f test_hadd_merge_rntuple_634_merged.root
+                  COMMAND ${ROOT_hadd_CMD} -f test_hadd_merge_rntuple_634_merged.root test_hadd_merge_rntuple_634_1.root test_hadd_merge_rntuple_634_2.root
+                  POSTCMD ${ROOT_root_CMD} -q check_merge_rntuple_634.C
+                  PASSRC 0)
+
+
+# Regression test for https://github.com/root-project/root/issues/23666.
+# "test_hadd_nested_objects_23666.root" contains a TTree in a nested directory
+# "A/B/tree" with one branch "x", and one entry where "x" is 42.
+configure_file(test_hadd_nested_objects_23666.root . COPYONLY)
+configure_file(hadd_check_nested_objects_argn_23666.C . COPYONLY)
+ROOTTEST_ADD_TEST(test_hadd_nested_objects_argn_23666,
+                  PRECMD ${CMAKE_COMMAND} -E rm -f test_hadd_nested_objects_argn_23666_merged.root
+                  COMMAND ${ROOT_hadd_CMD} -f -n 3 test_hadd_nested_objects_argn_23666_merged.root test_hadd_nested_objects_23666.root test_hadd_nested_objects_23666.root test_hadd_nested_objects_23666.root
+                  POSTCMD ${ROOT_root_CMD} -q hadd_check_nested_objects_argn_23666.C
+                  PASSRC 0)
+
+configure_file(hadd_check_nested_objects_128files_23666.C . COPYONLY)
+configure_file(test_hadd_nested_objects_128files_23666.txt . COPYONLY)
+ROOTTEST_ADD_TEST(test_hadd_nested_objects_128files_23666,
+                  PRECMD ${CMAKE_COMMAND} -E rm -f test_hadd_nested_objects_128files_23666_merged.root
+                  COMMAND ${ROOT_hadd_CMD} -f test_hadd_nested_objects_128files_23666_merged.root @test_hadd_nested_objects_128files_23666.txt
+                  POSTCMD ${ROOT_root_CMD} -q hadd_check_nested_objects_128files_23666.C
+                  PASSRC 0)
+ROOTTEST_ADD_TEST(test_hadd_nested_objects_128files_n16_23666,
+                  PRECMD ${CMAKE_COMMAND} -E rm -f test_hadd_nested_objects_128files_23666_merged.root
+                  COMMAND ${ROOT_hadd_CMD} -f -n 16 test_hadd_nested_objects_128files_23666_merged.root @test_hadd_nested_objects_128files_23666.txt
+                  POSTCMD ${ROOT_root_CMD} -q hadd_check_nested_objects_128files_23666.C
+                  PASSRC 0)

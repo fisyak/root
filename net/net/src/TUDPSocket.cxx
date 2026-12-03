@@ -59,7 +59,6 @@ TUDPSocket::TUDPSocket(TInetAddress addr, const char *service)
    R__ASSERT(gSystem);
 
    fService = service;
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    if (fService.Contains("root"))
@@ -103,7 +102,6 @@ TUDPSocket::TUDPSocket(TInetAddress addr, Int_t port)
    R__ASSERT(gSystem);
 
    fService = gSystem->GetServiceByPort(port);
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    if (fService.Contains("root"))
@@ -144,7 +142,6 @@ TUDPSocket::TUDPSocket(const char *host, const char *service)
    R__ASSERT(gSystem);
 
    fService = service;
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    if (fService.Contains("root"))
@@ -169,16 +166,7 @@ TUDPSocket::TUDPSocket(const char *host, const char *service)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Create a socket; see CreateAuthSocket for the form of url.
-/// Connect to the specified port # on the remote host.
-/// If user is specified in url, try authentication as user.
-/// Use tcpwindowsize to specify the size of the receive buffer, it has
-/// to be specified here to make sure the window scale option is set (for
-/// tcpwindowsize > 65KB and for platforms supporting window scaling).
-/// Returns when connection has been accepted by remote side. Use IsValid()
-/// to check the validity of the socket. Every socket is added to the TROOT
-/// sockets list which will make sure that any open sockets are properly
-/// closed on program termination.
+/// Create a socket; see TSocket constructor.
 
 TUDPSocket::TUDPSocket(const char *url, Int_t port)
          : TNamed(TUrl(url).GetHost(), ""), fCompress(ROOT::RCompressionSetting::EAlgorithm::kUseGlobal)
@@ -190,7 +178,6 @@ TUDPSocket::TUDPSocket(const char *url, Int_t port)
    TString host(TUrl(fUrl).GetHost());
 
    fService = gSystem->GetServiceByPort(port);
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    if (fUrl.Contains("root"))
@@ -230,7 +217,6 @@ TUDPSocket::TUDPSocket(const char *sockpath) : TNamed(sockpath, ""),
    fUrl = sockpath;
 
    fService = "unix";
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    fAddress.fPort = -1;
@@ -258,7 +244,6 @@ TUDPSocket::TUDPSocket(Int_t desc) : TNamed("", ""), fCompress(ROOT::RCompressio
    R__ASSERT(gROOT);
    R__ASSERT(gSystem);
 
-   fSecContext     = 0;
    fRemoteProtocol = 0;
    fService        = (char *)kSOCKD;
    fServType       = kSOCKD;
@@ -291,7 +276,6 @@ TUDPSocket::TUDPSocket(Int_t desc, const char *sockpath) : TNamed(sockpath, ""),
    fUrl = sockpath;
 
    fService = "unix";
-   fSecContext = 0;
    fRemoteProtocol= -1;
    fServType = kSOCKD;
    fAddress.fPort = -1;
@@ -324,7 +308,6 @@ TUDPSocket::TUDPSocket(const TUDPSocket &s) : TNamed(s)
    fBytesSent      = s.fBytesSent;
    fBytesRecv      = s.fBytesRecv;
    fCompress       = s.fCompress;
-   fSecContext     = s.fSecContext;
    fRemoteProtocol = s.fRemoteProtocol;
    fServType       = s.fServType;
    fUUIDs          = 0;

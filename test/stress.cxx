@@ -56,7 +56,7 @@
 // Test 13 : Test merging files of a chain......................... OK
 // Test 14 : Check correct rebuilt of Event.root in test 13........ OK
 // Test 15 : Divert Tree branches to separate files................ OK
-// Test 16 : CINT test (3 nested loops) with LHCb trigger.......... OK
+// Test 16 : Cling test (3 nested loops) with LHCb trigger......... OK
 // Test 17 : Test mkdir............................................ OK
 // ******************************************************************
 //*  Linux pcbrun.cern.ch 2.4.20 #1 Thu Jan 9 12:21:02 MET 2003
@@ -71,7 +71,6 @@
 //_____________________________batch only_____________________
 #ifndef __CLING__
 
-#include <cstdlib>
 #include <TROOT.h>
 #include <TSystem.h>
 #include <TH1.h>
@@ -97,8 +96,11 @@
 #include <TApplication.h>
 #include <TClassTable.h>
 #include <Compression.h>
-#include <snprintf.h>
 #include "Event.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 
 void stress(Int_t nevent, Int_t style, Int_t printSubBenchmark, UInt_t portion );
 void stress1();
@@ -270,7 +272,7 @@ void Bprint(Int_t id, const char *title)
 ///One function "f1form" will be computed by the TFormula class
 ///The second function "f1int" will be
 ///   - compiled when running in batch mode
-///   - interpreted by CINT when running in interactive mode
+///   - interpreted by Cling when running in interactive mode
 
 void stress1()
 {
@@ -321,7 +323,7 @@ void stress1()
    Double_t rint = TMath::Abs(f1form->Integral(-8,6) - 1923.74578);
 
    //Some slight differences are authorized to take into account
-   //different math libraries used by the compiler, CINT and TFormula
+   //different math libraries used by the compiler, Cling and TFormula
    Bool_t OK = kTRUE;
    if (hdiff > 0.1 || pdifftot > 2.e-3 || rint > 10) OK = kFALSE;
    if (OK) printf("OK\n");
@@ -331,7 +333,7 @@ void stress1()
    }
    if (gPrintSubBench) { printf("Test  1 : "); gBenchmark->Show("stress");gBenchmark->Start("stress"); }
 
-   
+
    auto comprSettings = ROOT::RCompressionSetting::EDefaults::kUseCompiledDefault;
    //Save all objects in a Root file (will be checked by stress2)
    TFile local("stress.root","recreate", "", comprSettings);
@@ -711,6 +713,7 @@ void stress7()
    char cutname[20];
    TEventList *el[10];
    TEventList *elistall = new TEventList("elistall","Sum of all cuts");
+   elistall->SetDirectory(gDirectory);
    for (i=0;i<10;i++) {
       snprintf(elistname,20,">>elist%d",i);
       snprintf(cutname,20,"i 10 == %d",i); cutname[1] ='%';
@@ -1484,7 +1487,7 @@ void stress16()
 // A canvas with subpads containing the results is sent to Postscript.
 // We check graphics results by counting the number of lines in the ps file.
 
-   Bprint(16,"CINT test (3 nested loops) with LHCb trigger");
+   Bprint(16,"Cling test (3 nested loops) with LHCb trigger");
 
    const int nbuf    = 153;    // buffer size
    const int nlev    = 4;      // number of trigger levels
@@ -1575,7 +1578,7 @@ void stress16()
    FILE *fp = fopen("stress_lhcb.ps","r");
    char line[260];
    Int_t nlines = 0;
-   Int_t nlinesGood = 1767;
+   const Int_t nlinesGood = 1834;
    Bool_t counting = kFALSE;
    while (fgets(line,255,fp)) {
       if (counting) nlines++;
@@ -1583,10 +1586,10 @@ void stress16()
    }
    fclose(fp);
    delete c;
-   Bool_t OK = kTRUE;
-   if (nlines < nlinesGood-100 || nlines > nlinesGood+100) OK = kFALSE;
-   if (OK) printf("OK\n");
-   else    {
+   Bool_t OK = (nlines >= nlinesGood-100 && nlines <= nlinesGood+100);
+   if (OK) {
+      printf("OK\n");
+   } else {
       printf("FAILED\n");
       printf("%-8s nlines in stress_lhcb.ps file = %d\n"," ",nlines);
    }

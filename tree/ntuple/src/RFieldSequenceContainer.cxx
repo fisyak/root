@@ -1,21 +1,20 @@
 /// \file RFieldSequenceContainer.cxx
-/// \ingroup NTuple
 /// \author Jonas Hahnfeld <jonas.hahnfeld@cern.ch>
 /// \date 2024-11-19
 
+#include <ROOT/BitUtils.hxx>
 #include <ROOT/RField.hxx>
 #include <ROOT/RFieldBase.hxx>
 #include <ROOT/RFieldVisitor.hxx>
 #include <ROOT/RFieldUtils.hxx>
 
-#include <cstdlib> // for malloc, free
 #include <limits>
 #include <memory>
-#include <new> // hardware_destructive_interference_size
+#include <new> // hardware_destructive_interference_size, operator new
 
 namespace {
 
-std::vector<ROOT::RFieldBase::RValue> SplitVector(std::shared_ptr<void> valuePtr, ROOT::RFieldBase &itemField)
+std::vector<ROOT::RFieldBase::RValue> SplitVector(const std::shared_ptr<void> &valuePtr, ROOT::RFieldBase &itemField)
 {
    auto *vec = static_cast<std::vector<char> *>(valuePtr.get());
    const auto itemSize = itemField.GetValueSize();
@@ -28,6 +27,39 @@ std::vector<ROOT::RFieldBase::RValue> SplitVector(std::shared_ptr<void> valuePtr
       result.emplace_back(itemField.BindValue(std::shared_ptr<void>(valuePtr, vec->data() + (i * itemSize))));
    }
    return result;
+}
+
+std::size_t GetSizeOfVector()
+{
+   return sizeof(std::vector<char>);
+}
+
+std::size_t GetAlignOfVector()
+{
+   return alignof(std::vector<char>);
+}
+
+void ConstructVector(void *where, std::size_t alignOfValue)
+{
+   static_assert(ROOT::RVectorField::kMaxItemAlignment == 4096);
+   // clang-format off
+   switch (alignOfValue) {
+   case    1: new (where) std::vector<ROOT::Internal::RAlignedStorage<   1>>(); break;
+   case    2: new (where) std::vector<ROOT::Internal::RAlignedStorage<   2>>(); break;
+   case    4: new (where) std::vector<ROOT::Internal::RAlignedStorage<   4>>(); break;
+   case    8: new (where) std::vector<ROOT::Internal::RAlignedStorage<   8>>(); break;
+   case   16: new (where) std::vector<ROOT::Internal::RAlignedStorage<  16>>(); break;
+   case   32: new (where) std::vector<ROOT::Internal::RAlignedStorage<  32>>(); break;
+   case   64: new (where) std::vector<ROOT::Internal::RAlignedStorage<  64>>(); break;
+   case  128: new (where) std::vector<ROOT::Internal::RAlignedStorage< 128>>(); break;
+   case  256: new (where) std::vector<ROOT::Internal::RAlignedStorage< 256>>(); break;
+   case  512: new (where) std::vector<ROOT::Internal::RAlignedStorage< 512>>(); break;
+   case 1024: new (where) std::vector<ROOT::Internal::RAlignedStorage<1024>>(); break;
+   case 2048: new (where) std::vector<ROOT::Internal::RAlignedStorage<2048>>(); break;
+   case 4096: new (where) std::vector<ROOT::Internal::RAlignedStorage<4096>>(); break;
+   default: throw ROOT::RException(R__FAIL(std::string("Unsupported alignment: ") + std::to_string(alignOfValue)));
+   }
+   // clang-format on
 }
 
 } // anonymous namespace
@@ -136,8 +168,8 @@ void ROOT::RArrayField::RArrayDeleter::operator()(void *objPtr, bool dtorOnly)
 std::unique_ptr<ROOT::RFieldBase::RDeleter> ROOT::RArrayField::GetDeleter() const
 {
    if (!(fSubfields[0]->GetTraits() & kTraitTriviallyDestructible))
-      return std::make_unique<RArrayDeleter>(fItemSize, fArrayLength, GetDeleterOf(*fSubfields[0]));
-   return std::make_unique<RDeleter>();
+      return std::make_unique<RArrayDeleter>(fItemSize, fArrayLength, GetAlignment(), GetDeleterOf(*fSubfields[0]));
+   return std::make_unique<RDeleter>(GetAlignment());
 }
 
 std::vector<ROOT::RFieldBase::RValue> ROOT::RArrayField::SplitValue(const RValue &value) const
@@ -165,6 +197,11 @@ ROOT::RRVecField::RRVecField(std::string_view fieldName, std::unique_ptr<RFieldB
      fItemSize(itemField->GetValueSize()),
      fNWritten(0)
 {
+   if (itemField->GetAlignment() > sizeof(std::max_align_t)) {
+      // RVec uses operator new without alignment info
+      throw RException(R__FAIL("RVec does not support over-aligned types"));
+   }
+
    if (!(itemField->GetTraits() & kTraitTriviallyDestructible))
       fItemDeleter = GetDeleterOf(*itemField);
    if (!itemField->GetTypeAlias().empty())
@@ -244,29 +281,49 @@ unsigned char *ROOT::RRVecField::ResizeRVec(void *rvec, std::size_t nItems, std:
    }
 
    // Resize RVec (capacity and size)
-   if (std::int32_t(nItems) > *capacityPtr) { // must reallocate
+   // In the regime between 0 and 16 items, grow by doubling the size. Grow larger vectors by a factor 1.5 at most.
+   // If the new size is larger than the grown capacity, set the new capacity to the new size (i.e., don't allocate
+   // a larger capacity for vectors the are suddenly vastly larger than their previous state).
+   // TODO(jblomer): investigate a longer look back window to avoid shrinking for an unusual small entry and consider
+   // returning to average or median size (see TBasket::WriteReset()).
+   static constexpr std::int32_t kSmallThreshold = 16;
+   if ((std::int32_t(nItems) > *capacityPtr) || /* must grow */
+       ((std::int32_t(nItems) > kSmallThreshold) && (std::int32_t(nItems) < *capacityPtr / 4))) /* must shrink */ {
       // Destroy old elements: useless work for trivial types, but in case the element type's constructor
       // allocates memory we need to release it here to avoid memleaks (e.g. if this is an RVec<RVec<int>>)
       if (needsDestruct) {
-         for (std::size_t i = 0u; i < oldSize; ++i) {
+         // Excess elements were destructed earlier.
+         for (std::size_t i = 0u; i < std::min(oldSize, nItems); ++i) {
             itemDeleter->operator()(*beginPtr + (i * itemSize), true /* dtorOnly */);
          }
       }
 
-      // TODO Increment capacity by a factor rather than just enough to fit the elements.
-      if (owns) {
-         // *beginPtr points to the array of item values (allocated in an earlier call by the following malloc())
-         free(*beginPtr);
+      // Increment / decrement capacity geometrically
+      std::size_t newCapacity = nItems;
+      if (*capacityPtr > 0) {
+         constexpr std::size_t maxSize = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+         const std::size_t oldCap = static_cast<std::size_t>(*capacityPtr);
+         if (nItems > oldCap) {
+            const std::size_t grown = oldCap + ((oldCap < kSmallThreshold) ? oldCap : (oldCap / 2));
+            newCapacity = std::min(maxSize, std::max(nItems, grown));
+         } else {
+            newCapacity = oldCap / 2;
+            assert(nItems <= newCapacity);
+         }
       }
-      // We trust that malloc returns a buffer with large enough alignment.
-      // This might not be the case if T in RVec<T> is over-aligned.
-      *beginPtr = static_cast<unsigned char *>(malloc(nItems * itemSize));
-      R__ASSERT(*beginPtr != nullptr);
-      *capacityPtr = nItems;
 
-      // Placement new for elements that were already there before the resize
+      Internal::DestroyRVecWithChecks(itemField->GetAlignment(), beginPtr, capacityPtr);
+      // We checked that the item type is not over-aligned
+      *beginPtr = static_cast<unsigned char *>(::operator new(newCapacity * itemSize, std::nothrow));
+      R__ASSERT(*beginPtr != nullptr);
+      *capacityPtr = static_cast<std::int32_t>(newCapacity);
+
+      // Placement new for elements that were already there before the resize. When shrank, we only need to construct
+      // nItems items, because that's what we going to read. When grown, the remaining elements from oldSize until
+      // nItems is constructed a few lines down (we need to do this always when the size grows, even when not changing
+      // the capacity).
       if (needsConstruct) {
-         for (std::size_t i = 0u; i < oldSize; ++i)
+         for (std::size_t i = 0u; i < std::min(oldSize, nItems); ++i)
             CallConstructValueOn(*itemField, *beginPtr + (i * itemSize));
       }
    }
@@ -395,7 +452,7 @@ std::unique_ptr<ROOT::RFieldBase> ROOT::RRVecField::BeforeConnectPageSource(Inte
    if (GetOnDiskId() == kInvalidDescriptorId)
       return nullptr;
 
-   const auto descGuard = pageSource.GetSharedDescriptorGuard();
+   auto descGuard = pageSource.GetSharedDescriptorGuard();
    const auto &fieldDesc = descGuard->GetFieldDescriptor(GetOnDiskId());
    if (fieldDesc.GetTypeName().rfind("std::array<", 0) == 0) {
       auto substitute = std::make_unique<RArrayAsRVecField>(
@@ -472,14 +529,25 @@ void ROOT::RRVecField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) const
 //------------------------------------------------------------------------------
 
 ROOT::RVectorField::RVectorField(std::string_view fieldName, std::unique_ptr<RFieldBase> itemField,
-                                 std::optional<std::string_view> emulatedFromType)
-   : ROOT::RFieldBase(fieldName, emulatedFromType ? *emulatedFromType : "std::vector<" + itemField->GetTypeName() + ">",
+                                 const ROOT::RFieldDescriptor *emulatedFrom)
+   : ROOT::RFieldBase(fieldName,
+                      emulatedFrom ? emulatedFrom->GetTypeName() : "std::vector<" + itemField->GetTypeName() + ">",
                       ROOT::ENTupleStructure::kCollection, false /* isSimple */),
      fItemSize(itemField->GetValueSize()),
      fNWritten(0)
 {
-   if (emulatedFromType && !emulatedFromType->empty())
+   if (itemField->GetAlignment() > kMaxItemAlignment) {
+      throw RException(
+         R__FAIL(std::string("Unsupported vector item alignment: ") + std::to_string(itemField->GetAlignment())));
+   }
+
+   if (emulatedFrom && !emulatedFrom->GetTypeName().empty()) {
       fTraits |= kTraitEmulatedField;
+      if (emulatedFrom->IsSoACollection())
+         fTraits |= kTraitSoACollection;
+      fEmulatedTypeVersion = emulatedFrom->GetTypeVersion();
+      fEmulatedTypeChecksum = emulatedFrom->GetTypeChecksum().value_or(0);
+   }
 
    if (!itemField->GetTypeAlias().empty())
       fTypeAlias = "std::vector<" + itemField->GetTypeAlias() + ">";
@@ -490,22 +558,36 @@ ROOT::RVectorField::RVectorField(std::string_view fieldName, std::unique_ptr<RFi
 }
 
 ROOT::RVectorField::RVectorField(std::string_view fieldName, std::unique_ptr<RFieldBase> itemField)
-   : RVectorField(fieldName, std::move(itemField), {})
+   : RVectorField(fieldName, std::move(itemField), nullptr)
 {
 }
 
 std::unique_ptr<ROOT::RVectorField>
 ROOT::RVectorField::CreateUntyped(std::string_view fieldName, std::unique_ptr<RFieldBase> itemField)
 {
-   return std::unique_ptr<ROOT::RVectorField>(new RVectorField(fieldName, itemField->Clone("_0"), ""));
+   ROOT::RFieldDescriptor desc;
+   return std::unique_ptr<ROOT::RVectorField>(new RVectorField(fieldName, itemField->Clone("_0"), &desc));
 }
 
 std::unique_ptr<ROOT::RFieldBase> ROOT::RVectorField::CloneImpl(std::string_view newName) const
 {
    auto newItemField = fSubfields[0]->Clone(fSubfields[0]->GetFieldName());
    auto isUntyped = GetTypeName().empty() || ((fTraits & kTraitEmulatedField) != 0);
-   auto emulatedFromType = isUntyped ? std::make_optional(GetTypeName()) : std::nullopt;
-   return std::unique_ptr<ROOT::RVectorField>(new RVectorField(newName, std::move(newItemField), emulatedFromType));
+   ROOT::RFieldDescriptor desc;
+   if (isUntyped) {
+      ROOT::Internal::RFieldDescriptorBuilder builder;
+      desc = builder.TypeVersion(GetTypeVersion())
+                .TypeChecksum(GetTypeChecksum())
+                .TypeName(GetTypeName())
+                // we need an Id for MoveDescriptor to succeed, but we're not going to use it.
+                .FieldId(42)
+                // we also need a Structure for the same reason.
+                .Structure(ENTupleStructure::kCollection)
+                .MoveDescriptor()
+                .Unwrap();
+   }
+   return std::unique_ptr<ROOT::RVectorField>(
+      new RVectorField(newName, std::move(newItemField), isUntyped ? &desc : nullptr));
 }
 
 std::size_t ROOT::RVectorField::AppendImpl(const void *from)
@@ -539,9 +621,11 @@ void ROOT::RVectorField::ResizeVector(void *vec, std::size_t nItems, std::size_t
    auto typedValue = static_cast<std::vector<char> *>(vec);
 
    // See "semantics of reading non-trivial objects" in RNTuple's Architecture.md
-   R__ASSERT(itemSize > 0);
+   assert(itemSize > 0);
    const auto oldNItems = typedValue->size() / itemSize;
    const auto availNItems = typedValue->capacity() / itemSize;
+   assert((typedValue->size() % itemSize == 0) && (typedValue->capacity() % itemSize == 0));
+
    const bool canRealloc = availNItems < nItems;
    bool allDeallocated = false;
    if (itemDeleter) {
@@ -550,7 +634,41 @@ void ROOT::RVectorField::ResizeVector(void *vec, std::size_t nItems, std::size_t
          itemDeleter->operator()(typedValue->data() + (i * itemSize), true /* dtorOnly */);
       }
    }
-   typedValue->resize(nItems * itemSize);
+
+   // Resize the vector with correct alignment
+   const auto itemAlignment = itemField.GetAlignment();
+   const auto nbytes = nItems * itemSize;
+
+   auto fnAlignedResize = [](auto &vecOfAlignedStorage, std::size_t targetSize) {
+      constexpr auto valueTypeSize = sizeof(typename std::decay_t<decltype(vecOfAlignedStorage)>::value_type);
+      constexpr auto valueTypeAlignment = alignof(typename std::decay_t<decltype(vecOfAlignedStorage)>::value_type);
+      // Ensure that this function is used with RAlignedStorage as a template argument.
+      // In general, the actual (user-defined) item type may have larger size than alignment.
+      static_assert(valueTypeSize == valueTypeAlignment);
+      assert(targetSize % valueTypeAlignment == 0);
+      vecOfAlignedStorage.resize(targetSize / valueTypeSize);
+   };
+
+   static_assert(kMaxItemAlignment == 4096);
+   // clang-format off
+   switch (itemAlignment) {
+   case    1: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<   1>> *>(vec), nbytes); break;
+   case    2: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<   2>> *>(vec), nbytes); break;
+   case    4: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<   4>> *>(vec), nbytes); break;
+   case    8: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<   8>> *>(vec), nbytes); break;
+   case   16: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<  16>> *>(vec), nbytes); break;
+   case   32: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<  32>> *>(vec), nbytes); break;
+   case   64: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<  64>> *>(vec), nbytes); break;
+   case  128: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage< 128>> *>(vec), nbytes); break;
+   case  256: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage< 256>> *>(vec), nbytes); break;
+   case  512: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage< 512>> *>(vec), nbytes); break;
+   case 1024: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<1024>> *>(vec), nbytes); break;
+   case 2048: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<2048>> *>(vec), nbytes); break;
+   case 4096: fnAlignedResize(*static_cast<std::vector<Internal::RAlignedStorage<4096>> *>(vec), nbytes); break;
+   default: throw RException(R__FAIL(std::string("Unsupported alignment: ") + std::to_string(itemAlignment)));
+   }
+   // clang-format on
+
    if (!(itemField.GetTraits() & kTraitTriviallyConstructible)) {
       for (std::size_t i = allDeallocated ? 0 : oldNItems; i < nItems; ++i) {
          CallConstructValueOn(itemField, typedValue->data() + (i * itemSize));
@@ -605,7 +723,7 @@ std::unique_ptr<ROOT::RFieldBase> ROOT::RVectorField::BeforeConnectPageSource(In
    if (GetOnDiskId() == kInvalidDescriptorId)
       return nullptr;
 
-   const auto descGuard = pageSource.GetSharedDescriptorGuard();
+   auto descGuard = pageSource.GetSharedDescriptorGuard();
    const auto &fieldDesc = descGuard->GetFieldDescriptor(GetOnDiskId());
    if (fieldDesc.GetTypeName().rfind("std::array<", 0) == 0) {
       auto substitute = std::make_unique<RArrayAsVectorField>(
@@ -621,31 +739,80 @@ void ROOT::RVectorField::ReconcileOnDiskField(const RNTupleDescriptor &desc)
    EnsureMatchingOnDiskCollection(desc).ThrowOnError();
 }
 
+void ROOT::RVectorField::ConstructValue(void *where) const
+{
+   ConstructVector(where, fSubfields[0]->GetAlignment());
+}
+
+ROOT::RVectorField::RVectorDeleter::RVectorDeleter(std::size_t itemAlignment)
+   : RDeleter(GetAlignOfVector()), fItemAlignment(itemAlignment)
+{
+}
+
+ROOT::RVectorField::RVectorDeleter::RVectorDeleter(std::size_t itemSize, std::size_t itemAlignment,
+                                                   std::unique_ptr<RDeleter> itemDeleter)
+   : RDeleter(GetAlignOfVector()),
+     fItemSize(itemSize),
+     fItemAlignment(itemAlignment),
+     fItemDeleter(std::move(itemDeleter))
+{
+}
+
 void ROOT::RVectorField::RVectorDeleter::operator()(void *objPtr, bool dtorOnly)
 {
    auto vecPtr = static_cast<std::vector<char> *>(objPtr);
    if (fItemDeleter) {
-      R__ASSERT(fItemSize > 0);
-      R__ASSERT((vecPtr->size() % fItemSize) == 0);
+      assert(fItemSize > 0);
       auto nItems = vecPtr->size() / fItemSize;
+      assert((vecPtr->size() % fItemSize) == 0);
       for (std::size_t i = 0; i < nItems; ++i) {
          fItemDeleter->operator()(vecPtr->data() + (i * fItemSize), true /* dtorOnly */);
       }
    }
-   std::destroy_at(vecPtr);
+
+   static_assert(kMaxItemAlignment == 4096);
+   // clang-format off
+   switch (fItemAlignment) {
+   case    1: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<   1>> *>(objPtr)); break;
+   case    2: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<   2>> *>(objPtr)); break;
+   case    4: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<   4>> *>(objPtr)); break;
+   case    8: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<   8>> *>(objPtr)); break;
+   case   16: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<  16>> *>(objPtr)); break;
+   case   32: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<  32>> *>(objPtr)); break;
+   case   64: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<  64>> *>(objPtr)); break;
+   case  128: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage< 128>> *>(objPtr)); break;
+   case  256: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage< 256>> *>(objPtr)); break;
+   case  512: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage< 512>> *>(objPtr)); break;
+   case 1024: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<1024>> *>(objPtr)); break;
+   case 2048: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<2048>> *>(objPtr)); break;
+   case 4096: std::destroy_at(static_cast<std::vector<Internal::RAlignedStorage<4096>> *>(objPtr)); break;
+   default: throw ROOT::RException(R__FAIL(std::string("Unsupported alignment: ") + std::to_string(fItemAlignment)));
+   }
+   // clang-format on
+
    RDeleter::operator()(objPtr, dtorOnly);
 }
 
 std::unique_ptr<ROOT::RFieldBase::RDeleter> ROOT::RVectorField::GetDeleter() const
 {
    if (fItemDeleter)
-      return std::make_unique<RVectorDeleter>(fItemSize, GetDeleterOf(*fSubfields[0]));
-   return std::make_unique<RVectorDeleter>();
+      return std::make_unique<RVectorDeleter>(fItemSize, fSubfields[0]->GetAlignment(), GetDeleterOf(*fSubfields[0]));
+   return std::make_unique<RVectorDeleter>(fSubfields[0]->GetAlignment());
 }
 
 std::vector<ROOT::RFieldBase::RValue> ROOT::RVectorField::SplitValue(const RValue &value) const
 {
    return SplitVector(value.GetPtr<void>(), *fSubfields[0]);
+}
+
+std::size_t ROOT::RVectorField::GetValueSize() const
+{
+   return GetSizeOfVector();
+}
+
+std::size_t ROOT::RVectorField::GetAlignment() const
+{
+   return GetAlignOfVector();
 }
 
 void ROOT::RVectorField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) const
@@ -917,11 +1084,18 @@ void ROOT::RArrayAsVectorField::GenerateColumns()
    throw RException(R__FAIL("RArrayAsVectorField fields must only be used for reading"));
 }
 
+void ROOT::RArrayAsVectorField::ConstructValue(void *where) const
+{
+   ConstructVector(where, fSubfields[0]->GetAlignment());
+}
+
 std::unique_ptr<ROOT::RFieldBase::RDeleter> ROOT::RArrayAsVectorField::GetDeleter() const
 {
-   if (fItemDeleter)
-      return std::make_unique<RVectorField::RVectorDeleter>(fItemSize, GetDeleterOf(*fSubfields[0]));
-   return std::make_unique<RVectorField::RVectorDeleter>();
+   if (fItemDeleter) {
+      return std::make_unique<RVectorField::RVectorDeleter>(fItemSize, fSubfields[0]->GetAlignment(),
+                                                            GetDeleterOf(*fSubfields[0]));
+   }
+   return std::make_unique<RVectorField::RVectorDeleter>(fSubfields[0]->GetAlignment());
 }
 
 void ROOT::RArrayAsVectorField::ReadGlobalImpl(ROOT::NTupleSize_t globalIndex, void *to)
@@ -972,6 +1146,16 @@ void ROOT::RArrayAsVectorField::ReconcileOnDiskField(const RNTupleDescriptor &de
 std::vector<ROOT::RFieldBase::RValue> ROOT::RArrayAsVectorField::SplitValue(const ROOT::RFieldBase::RValue &value) const
 {
    return SplitVector(value.GetPtr<void>(), *fSubfields[0]);
+}
+
+std::size_t ROOT::RArrayAsVectorField::GetValueSize() const
+{
+   return GetSizeOfVector();
+}
+
+std::size_t ROOT::RArrayAsVectorField::GetAlignment() const
+{
+   return GetAlignOfVector();
 }
 
 void ROOT::RArrayAsVectorField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) const

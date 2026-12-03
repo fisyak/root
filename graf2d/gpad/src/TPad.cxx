@@ -18,6 +18,7 @@
 
 #include "TROOT.h"
 #include "TBuffer.h"
+#include "TBoxInteractive.h"
 #include "TError.h"
 #include "TMath.h"
 #include "TSystem.h"
@@ -30,7 +31,6 @@
 #include "TBaseClass.h"
 #include "TClassTable.h"
 #include "TVirtualPS.h"
-#include "TVirtualX.h"
 #include "TVirtualViewer3D.h"
 #include "TView.h"
 #include "TPoint.h"
@@ -62,9 +62,10 @@
 #include "TAtt3D.h"
 #include "TVirtualPadPainter.h"
 #include "strlcpy.h"
-#include "snprintf.h"
 
 #include "TVirtualMutex.h"
+
+#include <cstdio>
 
 static Int_t gReadLevel = 0;
 
@@ -126,6 +127,70 @@ see classes
 A Pad supports linear and log scales coordinate systems.
 The transformation coefficients are explained in TPad::ResizePad.
 */
+
+class TPadDrawOperation {
+
+   public:
+      enum EKind { drawLine, drawFill, drawMarker };
+
+      template<typename T>
+      TPadDrawOperation(Int_t n, T *x, T *y, EKind kind, Int_t arg = 1, Bool_t ndc = kFALSE)
+      {
+         fX.assign(x, x + n);
+         fY.assign(y, y + n);
+         fKind = kind;
+         fArg = arg; // operation arg like line width
+         fNDC = ndc;
+      }
+      virtual ~TPadDrawOperation() = default;
+
+      void Draw(TPad &pad, TVirtualPadPainter *pp, Bool_t withXor)
+      {
+         auto doFill = [pp, withXor](Int_t n, Double_t *xx, Double_t *yy) {
+            Color_t col = kBlack;
+            if (!withXor)
+               col = TColor::GetColor(0, 0, 0, 0.25);
+            pp->SetAttFill({col, 1001});
+            pp->DrawFillArea(n, xx, yy);
+         };
+
+         if (fKind == drawFill)
+            doFill(fX.size(), fX.data(), fY.data());
+         else if (fKind == drawLine) {
+            pp->SetAttLine({kBlack, 1, (Width_t)fArg});
+            if (fNDC)
+               pp->DrawPolyLineNDC(fX.size(), fX.data(), fY.data());
+            else
+               pp->DrawPolyLine(fX.size(), fX.data(), fY.data());
+         } else {
+            Double_t dx = (pad.GetX2() - pad.GetX1()) / pad.GetPadWidth() * 5;
+            Double_t dy = (pad.GetY2() - pad.GetY1()) / pad.GetPadHeight() * 5;
+
+            for (std::size_t i = 0; i < fX.size(); ++i) {
+               Double_t mx = fX[i], my = fY[i];
+               if (!fArg) {
+                  // fill diamond
+                  Double_t xc[5] = { mx, mx + dx, mx, mx - dx, mx };
+                  Double_t yc[5] = { my - dy, my, my + dy, my, my - dy };
+                  doFill(5, xc, yc);
+               } else {
+                  // rectangle
+                  pp->SetAttLine({kBlack, 1, (Width_t)fArg});
+                  Double_t xl[5] = { mx - dx, mx + dx, mx + dx, mx - dx, mx - dx };
+                  Double_t yl[5] = { my - dy, my - dy, my + dy, my + dy, my - dy };
+                  pp->DrawPolyLine(5, xl, yl);
+               }
+            }
+         }
+      }
+
+   protected:
+      std::vector<Double_t> fX, fY;
+      EKind fKind = drawLine;
+      Int_t fArg = 1;
+      Bool_t fNDC = kFALSE;
+};
+
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Pad default constructor.
@@ -406,7 +471,7 @@ TPad::~TPad()
 /// Let avoid usage of gPad when drawing object(s) in canvas or in subpads.
 ///
 /// ~~~{.cpp}
-/// auto c1 = new TCanvas("c1","Canvas with subpoads", 600, 600);
+/// auto c1 = new TCanvas("c1","Canvas with subpads", 600, 600);
 /// c1->Divide(2,2);
 ///
 /// for (Int_t n = 1; n <= 4; ++n) {
@@ -508,14 +573,12 @@ void TPad::AddExec(const char *name, const char *command)
 
 void TPad::AutoExec()
 {
+   TIter next(fExecs);
+   while (auto exec = static_cast<TExec *>(next()))
+      exec->Exec();
+
    if (GetCrosshair())
       DrawCrosshair();
-
-   if (!fExecs)
-      return;
-   TIter next(fExecs);
-   while (auto exec = (TExec*)next())
-      exec->Exec();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1148,6 +1211,9 @@ void TPad::CopyPixmap()
    if (fPixmapID != -1)
       if (auto pp = GetPainter())
          pp->CopyDrawable(fPixmapID, px, py);
+
+   // if pixmap copied, stored XOR operations are no longer valid
+   fDrawOperXor.clear();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1755,55 +1821,47 @@ void TPad::DrawCrosshair()
    if (!gPad || (gPad->GetEvent() == kMouseEnter))
       return;
 
-   TPad *cpad = (TPad*)gPad;
-   TCanvas *canvas = cpad->GetCanvas();
-   // switch off double buffer and select canvas drawable
-   canvas->FeedbackMode(kTRUE);
+   auto cpad = static_cast<TPad *>(gPad);
+   auto canvas = cpad->GetCanvas();
 
-   auto pp = GetPainter();
+   if (cpad->GetEvent() == kButton1Down || cpad->GetEvent() == kButton1Up || cpad->GetEvent() == kMouseLeave) {
+      if (fCrosshairPos)
+         UpdateAsync();
+      fCrosshairPos = 0;
+      return;
+   }
 
    //erase old position and draw a line at current position
-   Double_t umin, umax, vmin, vmax, u, v;
+   Double_t umin, umax, vmin, vmax;
    Int_t px    = cpad->GetEventX();
    Int_t py    = cpad->GetEventY() + 1;
-   if (canvas->GetCrosshair() > 1) {  //crosshair only in the current pad
+   if (canvas->GetCrosshair() > 1) {
+      //crosshair only in the current pad
       umin = GetAbsXlowNDC();
       umax = GetAbsXlowNDC() + GetAbsWNDC();
       vmin = GetAbsYlowNDC();
       vmax = GetAbsYlowNDC() + GetAbsHNDC();
-   } else { //default; crosshair spans the full canvas
+   } else {
+      //default; crosshair spans the full canvas
       umin = 0;
       umax = 1;
       vmin = 0;
       vmax = 1;
    }
 
-   TContext ctxt(canvas);
+   TAttLine att(kBlack, 1, 1);
+   att.ModifyOn(*this);
 
-   pp->SetAttLine({1,1,1});
+   Double_t uu[2], vv[2];
+   uu[0] = umin; uu[1] = umax;
+   vv[0] = vv[1] = 1. - 1. * py / canvas->GetWh();
+   canvas->PaintPolyLineNDC(2, uu, vv, "icrosshair1");
+   uu[0] = uu[1] = 1. * px / canvas->GetWw();
+   vv[0] = vmin; vv[1] = vmax;
+   canvas->PaintPolyLineNDC(2, uu, vv, "icrosshair2");
 
-   if ((fCrosshairPos != 0) && !pp->IsCocoa()) {
-      // xor does not supported on Cocoa, implemented differently
-      Int_t pxold = fCrosshairPos % 10000;
-      Int_t pyold = fCrosshairPos / 10000;
-      u = 1. * pxold / canvas->GetWw();
-      v = 1. - 1. * pyold / canvas->GetWh();
-      pp->DrawLineNDC(umin, v, umax, v);
-      pp->DrawLineNDC(u, vmin, u, vmax);
-   }
-
-   if (cpad->GetEvent() == kButton1Down ||
-       cpad->GetEvent() == kButton1Up   ||
-       cpad->GetEvent() == kMouseLeave) {
-      fCrosshairPos = 0;
-      return;
-   }
-
-   u = 1. * px / canvas->GetWw();
-   v = 1. - 1. * py / canvas->GetWh();
-   pp->DrawLineNDC(umin, v, umax, v);
-   pp->DrawLineNDC(u, vmin, u, vmax);
-
+   UpdateAsync();
+   // just indication that crosshair was drawn before
    fCrosshairPos = px + 10000*py;
 }
 
@@ -1940,25 +1998,16 @@ void TPad::DrawColorTable()
 ///
 /// \image html gpad_pad4.png
 ///
-/// Note that this function duplicates on purpose the functionality
-/// already implemented in TBox::ExecuteEvent.
-/// If somebody modifies this function, may be similar changes should also
-/// be applied to TBox::ExecuteEvent.
+/// Note that this function reuses internal TBoxInteractive class
+/// designed for TBox movement avoiding code duplication
 
 void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
 {
-   constexpr Int_t kMaxDiff = 5;
-   constexpr Int_t kMinSize = 20;
-   static Int_t px1, px2, py1, py2, dpx1, dpy2;
-   static Int_t px1p, px2p, py1p, py2p;
-   static enum { pNone, pA, pB, pC, pD, pTop, pL, pR, pBot, pINSIDE } mode = pNone;
-   static Bool_t firstPaint = kFALSE;
-   Bool_t opaque  = OpaqueMoving();
-   Bool_t ropaque = OpaqueResizing();
-
-   if (!IsEditable() && event != kMouseEnter) return;
+   if (!IsEditable() && event != kMouseEnter)
+      return;
    TVirtualPad  &parent = *GetMother();
-   if (!parent.IsEditable()) return;
+   if (!parent.IsEditable())
+      return;
 
    HideToolTip(event);
 
@@ -1967,7 +2016,7 @@ void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
 
    Int_t newcode = gROOT->GetEditorMode();
    if (newcode)
-      mode = pNone;
+      parent.FreeInteractive(this); // delete any interactive object
    switch (newcode) {
       case kPad:
          TCreatePrimitives::Pad(event,px,py,0);
@@ -2014,73 +2063,28 @@ void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
    if (newcode)
       return;
 
-   auto paint_or_set = [this, &parent](Bool_t paint)
-   {
-      auto x1 = AbsPixeltoX(px1);
-      auto y1 = AbsPixeltoY(py1);
-      auto x2 = AbsPixeltoX(px2);
-      auto y2 = AbsPixeltoY(py2);
-      if (!paint) {
-         // Get parent corners pixels coordinates
-         Int_t parentpx1 = fMother->XtoAbsPixel(parent.GetX1());
-         Int_t parentpx2 = fMother->XtoAbsPixel(parent.GetX2());
-         Int_t parentpy1 = fMother->YtoAbsPixel(parent.GetY1());
-         Int_t parentpy2 = fMother->YtoAbsPixel(parent.GetY2());
+   auto inter = parent.GetInteractive<TBoxInteractive>(this);
 
-         // Get pad new corners pixels coordinates
-         Int_t apx1 = XtoAbsPixel(x1); if (apx1 < parentpx1) {apx1 = parentpx1; }
-         Int_t apx2 = XtoAbsPixel(x2); if (apx2 > parentpx2) {apx2 = parentpx2; }
-         Int_t apy1 = YtoAbsPixel(y1); if (apy1 > parentpy1) {apy1 = parentpy1; }
-         Int_t apy2 = YtoAbsPixel(y2); if (apy2 < parentpy2) {apy2 = parentpy2; }
+   auto setNewValues = [&inter, &parent, this]() {
+      // Get parent corners pixels coordinates
+      Int_t parentpx1 = parent.XtoAbsPixel(parent.GetX1());
+      Int_t parentpx2 = parent.XtoAbsPixel(parent.GetX2());
+      Int_t parentpy1 = parent.YtoAbsPixel(parent.GetY1());
+      Int_t parentpy2 = parent.YtoAbsPixel(parent.GetY2());
 
-         // Compute new pad positions in the NDC space of parent
-         fXlowNDC = Double_t(apx1 - parentpx1)/Double_t(parentpx2 - parentpx1);
-         fYlowNDC = Double_t(apy1 - parentpy1)/Double_t(parentpy2 - parentpy1);
-         fWNDC    = Double_t(apx2 - apx1)/Double_t(parentpx2 - parentpx1);
-         fHNDC    = Double_t(apy2 - apy1)/Double_t(parentpy2 - parentpy1);
-      } else if (firstPaint) {
-         // first paint with original coordinates not required
-         firstPaint = kFALSE;
-      } else {
-         auto pp = GetPainter();
-         pp->SetAttLine({GetFillColor() > 0 ? GetFillColor() : (Color_t) 1, GetLineStyle(), 2});
-         pp->DrawBox(x1, y1, x2, y2, TVirtualPadPainter::kHollow);
-      }
+      // Get pad new corners pixels coordinates
+      Int_t apx1 = TMath::Max(inter->px1, parentpx1);
+      Int_t apx2 = TMath::Min(inter->px2, parentpx2);
+      Int_t apy1 = TMath::Min(inter->py1, parentpy1);
+      Int_t apy2 = TMath::Max(inter->py2, parentpy2);
+
+      // Compute new pad positions in the NDC space of parent
+      fXlowNDC = Double_t(apx1 - parentpx1)/Double_t(parentpx2 - parentpx1);
+      fYlowNDC = Double_t(apy1 - parentpy1)/Double_t(parentpy2 - parentpy1);
+      fWNDC    = Double_t(apx2 - apx1)/Double_t(parentpx2 - parentpx1);
+      fHNDC    = Double_t(apy2 - apy1)/Double_t(parentpy2 - parentpy1);
    };
 
-   Int_t prevpx1 = px1, prevpx2 = px2, prevpy1 = py1, prevpy2 = py2;
-
-   // function check how to restore pad ratio
-   auto adjustRatio = [this, &parent](int choise = 11) -> bool
-   {
-      if (!HasFixedAspectRatio())
-         return true; // do nothing
-
-      if (choise == 11) {
-         Int_t dx = parent.UtoPixel(fAspectRatio * (py1 - py2) / parent.VtoPixel(0));
-         Int_t npx1 = (px1 + px2) / 2 - dx / 2;
-         Int_t npx2 = npx1 + dx;
-         if ((npx1 >= px1p) && (npx2 <= px2p)) {
-            px1 = npx1; px2 = npx2;
-            return true;
-         }
-      } else {
-         Int_t dy = parent.VtoPixel(1. - (0. + px2 - px1) / parent.UtoPixel(1.) / fAspectRatio);
-         Int_t npy1 = py1;
-         Int_t npy2 = py2;
-         switch (choise) {
-            case -1: npy2 = py1 - dy; break;
-            case  0: npy2 = (py1 + py2) / 2 - dy / 2; npy1 = npy2 + dy; break;
-            case  1: npy1 = py2 + dy; break;
-         }
-         if ((npy1 <= py1p) && (npy2 >= py2p)) {
-            py1 = npy1; py2 = npy2;
-            return true;
-         }
-      }
-
-      return false; // fail to adjust ratio, need to restore values
-   };
 
    switch (event) {
 
@@ -2091,218 +2095,76 @@ void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
 
    case kArrowKeyPress:
    case kButton1Down:
-
       fXUpNDC = fXlowNDC + fWNDC;
       fYUpNDC = fYlowNDC + fHNDC;
-
+      inter = parent.MakeInteractive<TBoxInteractive>(this, kFALSE, fXlowNDC, fYlowNDC, fWNDC, fHNDC);
       // No break !!!
 
-   case kMouseMotion:
+   case kMouseMotion: {
+      TBoxInteractive dummy(kFALSE);
+      if (!inter) inter = &dummy;
+      // use pad itself to calculate its pixel coordinates
+      inter->CalcPixelCoord(*this, GetX1(), GetY1(), GetX2(), GetY2());
 
-      px1 = XtoAbsPixel(fX1);
-      py1 = YtoAbsPixel(fY1);
-      px2 = XtoAbsPixel(fX2);
-      py2 = YtoAbsPixel(fY2);
-
-      if (px1 > px2)
-         std::swap(px1, px2);
-
-      if (py1 < py2)
-         std::swap(py1, py2);
-
-      px1p = parent.XtoAbsPixel(parent.GetX1()) + parent.GetBorderSize();
-      py1p = parent.YtoAbsPixel(parent.GetY1()) - parent.GetBorderSize();
-      px2p = parent.XtoAbsPixel(parent.GetX2()) - parent.GetBorderSize();
-      py2p = parent.YtoAbsPixel(parent.GetY2()) + parent.GetBorderSize();
-
-      if (px1p > px2p)
-         std::swap(px1p, px2p);
-
-      if (py1p < py2p)
-         std::swap(py1p, py2p);
-
-      mode = pNone;
-      if (TMath::Abs(px - px1) <= kMaxDiff && TMath::Abs(py - py2) <= kMaxDiff) {
-         mode = pA;
-         SetCursor(kTopLeft);
-      } else if (TMath::Abs(px - px2) <= kMaxDiff && TMath::Abs(py - py2) <= kMaxDiff) {
-         mode = pB;
-         SetCursor(kTopRight);
-      } else if (TMath::Abs(px - px2) <= kMaxDiff && TMath::Abs(py - py1) <= kMaxDiff) {
-         mode = pC;
-         SetCursor(kBottomRight);
-      } else if (TMath::Abs(px - px1) <= kMaxDiff && TMath::Abs(py - py1) <= kMaxDiff) {
-         mode = pD;
-         SetCursor(kBottomLeft);
-      } else if ((px > px1 + kMaxDiff && px < px2 - kMaxDiff) && TMath::Abs(py - py2) < kMaxDiff) {
-         mode = pTop;
-         SetCursor(kTopSide);
-      } else if ((px > px1 + kMaxDiff && px < px2 - kMaxDiff) && TMath::Abs(py - py1) < kMaxDiff) {
-         mode = pBot;
-         SetCursor(kBottomSide);
-      } else if ((py > py2 + kMaxDiff && py < py1 - kMaxDiff) && TMath::Abs(px - px1) < kMaxDiff) {
-         mode = pL;
-         SetCursor(kLeftSide);
-      } else if ((py > py2 + kMaxDiff && py < py1 - kMaxDiff) && TMath::Abs(px - px2) < kMaxDiff) {
-         mode = pR;
-         SetCursor(kRightSide);
-      } else if ((px > px1+kMaxDiff && px < px2-kMaxDiff) && (py > py2+kMaxDiff && py < py1-kMaxDiff)) {
-         dpx1 = px - px1; // cursor position relative to top-left corner
-         dpy2 = py - py2;
-         mode = pINSIDE;
-         if (event == kButton1Down)
-            SetCursor(kMove);
-         else
-            SetCursor(kCross);
+      if (TestBit(kCannotMove) || !inter->SelectCorner(px, py)) {
+         // refuse interactive changes
+         parent.FreeInteractive(this);
+      } else {
+         inter->SetCursor(parent, event == kButton1Down);
+         fResizing = inter->IsResizing() && (event != kMouseMotion);
       }
-
-      fResizing = (mode != pNone) && (mode != pINSIDE);
-
-      firstPaint = kTRUE;
-
-      if (mode == pNone)
-         SetCursor(kCross);
 
       break;
+   }
 
    case kArrowKeyRelease:
-   case kButton1Motion:
-
-      if (TestBit(kCannotMove)) break;
-
-      switch (mode) {
-      case pNone:
+   case kButton1Motion: {
+      if (!inter)
          return;
-      case pA:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         if (!adjustRatio(-1)) {
-            px1 = prevpx1;
-            py2 = prevpy2;
-         }
-         paint_or_set(!ropaque);
-         break;
-      case pB:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         if (!adjustRatio(-1)) {
-            px2 = prevpx2;
-            py2 = prevpy2;
-         }
-         paint_or_set(!ropaque);
-         break;
-      case pC:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         if (!adjustRatio(1)) {
-            px2 = prevpx2;
-            py1 = prevpy1;
-         }
-         paint_or_set(!ropaque);
-         break;
-      case pD:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         if (!adjustRatio(1)) {
-            px1 = prevpx1;
-            py1 = prevpy1;
-         }
-         paint_or_set(!ropaque);
-         break;
-      case pTop:
-         if (!ropaque) paint_or_set(kTRUE);
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         if (!adjustRatio(11))
-            py2 = prevpy2;
-         paint_or_set(!ropaque);
-         break;
-      case pBot:
-         if (!ropaque) paint_or_set(kTRUE);
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         if (!adjustRatio(11))
-            py1 = prevpy1;
-         paint_or_set(!ropaque);
-         break;
-      case pL:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         if (!adjustRatio(0))
-            px1 = prevpx1;
-         paint_or_set(!ropaque);
-         break;
-      case pR:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         if (!adjustRatio(0))
-            px2 = prevpx2;
-         paint_or_set(!ropaque);
-         break;
-      case pINSIDE:
-         if (!opaque) paint_or_set(kTRUE);  // draw the old box
-         px2 += px - dpx1 - px1;
-         px1 = px - dpx1;
-         py1 += py - dpy2 - py2;
-         py2 = py - dpy2;
-         if (px1 < px1p) { px2 += px1p - px1; px1 = px1p; }
-         if (px2 > px2p) { px1 -= px2 - px2p; px2 = px2p; }
-         if (py1 > py1p) { py2 -= py1 - py1p; py1 = py1p; }
-         if (py2 < py2p) { py1 += py2p - py2; py2 = py2p; }
-         paint_or_set(!opaque);  // draw the new box
-         break;
-      }
 
-      if ((mode == pINSIDE && opaque) || (fResizing && ropaque)) {
-         // Reset pad parameters and recompute conversion coefficients
+      Double_t ratio = HasFixedAspectRatio() ? fAspectRatio : 0.;
+
+      if (!inter->ProcessMouseMove(parent, px, py, kTRUE, kTRUE, ratio))
+         return;
+
+      // paint if necessary
+      inter->ApplyChanges(parent);
+
+      if (inter->IsOpaque(parent)) {
+         setNewValues();
          ResizePad();
-         switch(mode) {
-            case pINSIDE: gPad->ShowGuidelines(this, event); break;
-            case pTop: gPad->ShowGuidelines(this, event, 't', true); break;
-            case pBot: gPad->ShowGuidelines(this, event, 'b', true); break;
-            case pL: gPad->ShowGuidelines(this, event, 'l', true); break;
-            case pR: gPad->ShowGuidelines(this, event, 'r', true); break;
-            case pA: gPad->ShowGuidelines(this, event, '1', true); break;
-            case pB: gPad->ShowGuidelines(this, event, '2', true); break;
-            case pC: gPad->ShowGuidelines(this, event, '3', true); break;
-            case pD: gPad->ShowGuidelines(this, event, '4', true); break;
-            default: break;
-         }
-
+         parent.ShowGuidelines(this, event, inter->GetGuideChar(), true);
          Modified(kTRUE);
       }
 
       break;
+   }
 
    case kButton1Up:
-
-      if (opaque || ropaque)
-         ShowGuidelines(this, event);
+      if (inter && inter->IsOpaque(parent))
+         parent.ShowGuidelines(this, event);
 
       if (gROOT->IsEscaped()) {
          gROOT->SetEscape(kFALSE);
-         fResizing = kFALSE;
-         mode = pNone;
-         break;
-      }
-
-      if ((mode == pINSIDE && !opaque) || (fResizing && !ropaque)) {
-         paint_or_set(kFALSE);
-
-         if (fResizing)
+         if (inter && inter->IsOpaque(parent)) {
+            fXlowNDC = inter->oldX1;
+            fYlowNDC = inter->oldY1;
+            fWNDC = inter->oldX2;
+            fHNDC = inter->oldY2;
+            ResizePad();
             Modified(kTRUE);
 
-         // Reset pad parameters and recompute conversion coefficients
+         }
+      } else if (inter && !inter->IsOpaque(parent) && (inter->newX1 != inter->newX2)) {
+         setNewValues();
          ResizePad();
-
-         // emit signal
-         RangeChanged();
+         Modified(kTRUE);
       }
 
-      mode = pNone;
+      RangeChanged();
+
       fResizing = kFALSE;
+      parent.FreeInteractive(this);
 
       break;
 
@@ -2330,6 +2192,52 @@ void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
    }
 }
 
+class TAxisInteractive : public TVirtualPad::TInteractive {
+   public:
+
+   Int_t axisNumber = 1;
+   Double_t ratio1 = 1, ratio2 = 1;
+   Double_t px1old = 0, py1old = 0, px2old = 0, py2old = 0;
+
+   void PaintZoomBox(TPad &pad)
+   {
+      Double_t zbx1 = pad.GetUxmin();
+      Double_t zbx2 = pad.GetUxmax();
+      Double_t zby1 = pad.GetUymin();
+      Double_t zby2 = pad.GetUymax();
+      if (axisNumber == 1) {
+         zbx1 = px1old;
+         zbx2 = px2old;
+      } else {
+         zby1 = py1old;
+         zby2 = py2old;
+      }
+
+      if (pad.OpaqueMoving()) {
+         TAttLine{kBlack, 1, 1}.ModifyOn(pad);
+         Double_t xx[4], yy[4];
+
+         if (axisNumber == 1) {
+            xx[0] = xx[1] = zbx1;
+            xx[2] = xx[3] = zbx2;
+            yy[0] = yy[2] = zby1;
+            yy[1] = yy[3] = zby2;
+         } else {
+            xx[0] = xx[2] = zbx1;
+            xx[1] = xx[3] = zbx2;
+            yy[0] = yy[1] = zby1;
+            yy[2] = yy[3] = zby2;
+         }
+         pad.PaintPolyLine(2, xx, yy, "iaxiszoom1");
+         pad.PaintPolyLine(2, xx+2, yy+2, "iaxiszoom2");
+      } else {
+         pad.PaintBox(zbx1, zby1, zbx2, zby2, "iaxiszoom");
+      }
+      pad.UpdateAsync();
+   }
+};
+
+
 ////////////////////////////////////////////////////////////////////////////////
 /// Execute action corresponding to one event for a TAxis object
 /// (called by TAxis::ExecuteEvent.)
@@ -2346,20 +2254,11 @@ void TPad::ExecuteEvent(Int_t event, Int_t px, Int_t py)
 
 void TPad::ExecuteEventAxis(Int_t event, Int_t px, Int_t py, TAxis *axis)
 {
-   if (!IsEditable()) return;
-   if (!axis) return;
+   if (!IsEditable() || !axis)
+      return;
    SetCursor(kHand);
 
    TView *view = GetView();
-   static Int_t axisNumber;
-   static Double_t ratio1, ratio2;
-   static Double_t px1old, py1old, px2old, py2old;
-   Int_t nbd, inc, bin1, bin2, first, last;
-   Double_t temp, xmin,xmax;
-   Bool_t opaque  = gPad->OpaqueMoving();
-   bool resetAxisRange = false;
-   static std::unique_ptr<TBox> zoombox;
-   Double_t zbx1=0,zbx2=0,zby1=0,zby2=0;
 
    // The CONT4 option, used to paint TH2, is a special case; it uses a 3D
    // drawing technique to paint a 2D plot.
@@ -2371,189 +2270,110 @@ void TPad::ExecuteEventAxis(Int_t event, Int_t px, Int_t py, TAxis *axis)
       kCont4 = kTRUE;
    }
 
-   auto pp = GetPainter();
+   auto inter = dynamic_cast<TAxisInteractive *>(Interactive(axis));
 
    switch (event) {
 
    case kButton1Down:
-      axisNumber = 1;
-      if (!strcmp(axis->GetName(),"xaxis"))
-         axisNumber = IsVertical() ? 1 : 2;
-      if (!strcmp(axis->GetName(),"yaxis"))
-         axisNumber = IsVertical() ? 2 : 1;
-      if (!strcmp(axis->GetName(),"zaxis"))
-         axisNumber = 3;
+      inter = new TAxisInteractive();
+      Interactive(axis, inter);
+
+      inter->axisNumber = 1;
+      if (!strcmp(axis->GetName(), "xaxis"))
+         inter->axisNumber = IsVertical() ? 1 : 2;
+      else if (!strcmp(axis->GetName(), "yaxis"))
+         inter->axisNumber = IsVertical() ? 2 : 1;
+      else if (!strcmp(axis->GetName(), "zaxis"))
+         inter->axisNumber = 3;
       if (view) {
-         view->GetDistancetoAxis(axisNumber, px, py, ratio1);
+         view->GetDistancetoAxis(inter->axisNumber, px, py, inter->ratio1);
+      } else if (inter->axisNumber == 1) {
+         inter->ratio1 = (AbsPixeltoX(px) - GetUxmin()) / (GetUxmax() - GetUxmin());
+         inter->px1old = GetUxmin() + inter->ratio1 * (GetUxmax() - GetUxmin());
+         inter->py1old = GetUymin();
+         inter->px2old = inter->px1old;
+         inter->py2old = GetUymax();
       } else {
-         if (axisNumber == 1) {
-            ratio1 = (AbsPixeltoX(px) - GetUxmin())/(GetUxmax() - GetUxmin());
-            px1old = GetUxmin()+ratio1*(GetUxmax() - GetUxmin());
-            py1old = GetUymin();
-            px2old = px1old;
-            py2old = GetUymax();
-         } else if (axisNumber == 2) {
-            ratio1 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
-            py1old = GetUymin()+ratio1*(GetUymax() - GetUymin());
-            px1old = GetUxmin();
-            px2old = GetUxmax();
-            py2old = py1old;
-         } else {
-            ratio1 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
-            py1old = GetUymin()+ratio1*(GetUymax() - GetUymin());
-            px1old = GetUxmax();
-            px2old = XtoAbsPixel(GetX2());
-            py2old = py1old;
-         }
-         if (!opaque) {
-            pp->DrawBox(px1old, py1old, px2old, py2old, TVirtualPadPainter::kHollow);
-         } else {
-            if (axisNumber == 1) {
-               zbx1 = px1old;
-               zbx2 = px2old;
-               zby1 = GetUymin();
-               zby2 = GetUymax();
-            } else if (axisNumber == 2) {
-               zbx1 = GetUxmin();
-               zbx2 = GetUxmax();
-               zby1 = py1old;
-               zby2 = py2old;
-            }
-            if (GetLogx()) {
-               zbx1 = TMath::Power(10,zbx1);
-               zbx2 = TMath::Power(10,zbx2);
-            }
-            if (GetLogy()) {
-               zby1 = TMath::Power(10,zby1);
-               zby2 = TMath::Power(10,zby2);
-            }
-            zoombox = std::make_unique<TBox>(zbx1, zby1, zbx2, zby2);
-            Int_t ci = TColor::GetColor("#7d7dff");
-            TColor *zoomcolor = gROOT->GetColor(ci);
-            if (!pp->IsSupportAlpha() || !zoomcolor)
-               zoombox->SetFillStyle(3002);
-            else
-               zoomcolor->SetAlpha(0.5);
-            zoombox->SetFillColor(ci);
-            zoombox->Draw();
-            gPad->Modified();
-            gPad->Update();
-         }
+         inter->ratio1 = (AbsPixeltoY(py) - GetUymin()) / (GetUymax() - GetUymin());
+         inter->px1old = GetUxmin();
+         inter->py1old = GetUymin() + inter->ratio1 * (GetUymax() - GetUymin());
+         inter->px2old = GetUxmax();
+         inter->py2old = inter->py1old;
       }
-      if (!opaque)
-         pp->SetAttLine({-1, 1, 1});
       // No break !!!
 
    case kButton1Motion:
+      if (!inter)
+         break;
       if (view) {
-         view->GetDistancetoAxis(axisNumber, px, py, ratio2);
+         view->GetDistancetoAxis(inter->axisNumber, px, py, inter->ratio2);
+      } else if (inter->axisNumber == 1) {
+         inter->ratio2 = (AbsPixeltoX(px) - GetUxmin())/(GetUxmax() - GetUxmin());
+         inter->px2old = GetUxmin() + inter->ratio2 * (GetUxmax() - GetUxmin());
       } else {
-         if (!opaque)
-            pp->DrawBox(px1old, py1old, px2old, py2old, TVirtualPadPainter::kHollow);
-         if (axisNumber == 1) {
-            ratio2 = (AbsPixeltoX(px) - GetUxmin())/(GetUxmax() - GetUxmin());
-            px2old = GetUxmin()+ratio2*(GetUxmax() - GetUxmin());
-         } else {
-            ratio2 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
-            py2old = GetUymin()+ratio2*(GetUymax() - GetUymin());
-         }
-         if (!opaque) {
-            pp->DrawBox(px1old, py1old, px2old, py2old, TVirtualPadPainter::kHollow);
-         } else {
-            if (axisNumber == 1) {
-               zbx1 = px1old;
-               zbx2 = px2old;
-               zby1 = GetUymin();
-               zby2 = GetUymax();
-            } else if (axisNumber == 2) {
-               zbx1 = GetUxmin();
-               zbx2 = GetUxmax();
-               zby1 = py1old;
-               zby2 = py2old;
-            }
-            if (GetLogx()) {
-               zbx1 = TMath::Power(10,zbx1);
-               zbx2 = TMath::Power(10,zbx2);
-            }
-            if (GetLogy()) {
-               zby1 = TMath::Power(10,zby1);
-               zby2 = TMath::Power(10,zby2);
-            }
-            if (zoombox) {
-               zoombox->SetX1(zbx1);
-               zoombox->SetY1(zby1);
-               zoombox->SetX2(zbx2);
-               zoombox->SetY2(zby2);
-            }
-            gPad->Modified();
-            gPad->Update();
-         }
+         inter->ratio2 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
+         inter->py2old = GetUymin() + inter->ratio2 * (GetUymax() - GetUymin());
       }
-   break;
+      inter->PaintZoomBox(*this);
+      break;
 
-   case kWheelUp:
-      nbd  = (axis->GetLast()-axis->GetFirst());
-      inc  = TMath::Max(nbd/100,1);
-      bin1 = axis->GetFirst()+inc;
-      bin2 = axis->GetLast()-inc;
-      bin1 = TMath::Max(bin1, 1);
-      bin2 = TMath::Min(bin2, axis->GetNbins());
-      if (bin2>bin1) {
-         axis->SetRange(bin1,bin2);
-         gPad->Modified();
-         gPad->Update();
+   case kWheelUp: {
+      Int_t nbd  = (axis->GetLast()-axis->GetFirst());
+      Int_t inc  = TMath::Max(nbd/100,1);
+      Int_t bin1 = TMath::Max(1, axis->GetFirst() + inc);
+      Int_t bin2 = TMath::Min(axis->GetNbins(), axis->GetLast() - inc);
+      if (bin2 > bin1) {
+         axis->SetRange(bin1, bin2);
+         Modified();
+         UpdateAsync();
       }
-   break;
+      break;
+   }
 
-   case kWheelDown:
-      nbd  = (axis->GetLast()-axis->GetFirst());
-      inc  = TMath::Max(nbd/100,1);
-      bin1 = axis->GetFirst()-inc;
-      bin2 = axis->GetLast()+inc;
-      bin1 = TMath::Max(bin1, 1);
-      bin2 = TMath::Min(bin2, axis->GetNbins());
-      resetAxisRange = (bin1 == 1 && axis->GetFirst() == 1 && bin2 == axis->GetNbins() && axis->GetLast() == axis->GetNbins());
-      if (bin2>bin1) {
+   case kWheelDown: {
+      Int_t nbd  = (axis->GetLast()-axis->GetFirst());
+      Int_t inc  = TMath::Max(nbd/100,1);
+      Int_t bin1 = TMath::Max(1, axis->GetFirst()-inc);
+      Int_t bin2 = TMath::Min(axis->GetNbins(), axis->GetLast()+inc);
+      Bool_t resetAxisRange = (bin1 == 1 && axis->GetFirst() == 1 && bin2 == axis->GetNbins() && axis->GetLast() == axis->GetNbins());
+      if (bin2 > bin1)
          axis->SetRange(bin1,bin2);
-      }
       if (resetAxisRange)
          axis->ResetBit(TAxis::kAxisRange);
-      if (bin2>bin1) {
-         gPad->Modified();
-         gPad->Update();
+      if (bin2 > bin1) {
+         Modified();
+         UpdateAsync();
       }
-   break;
+      break;
+   }
 
    case kButton1Up:
       if (gROOT->IsEscaped()) {
          gROOT->SetEscape(kFALSE);
-         if (opaque && zoombox)
-            zoombox.reset();
          break;
       }
 
-      if (view) {
-         view->GetDistancetoAxis(axisNumber, px, py, ratio2);
-         if (ratio1 > ratio2) {
-            temp   = ratio1;
-            ratio1 = ratio2;
-            ratio2 = temp;
-         }
-         if (ratio2 - ratio1 > 0.05) {
-            TH1 *hobj = (TH1*)axis->GetParent();
-            if (axisNumber == 3 && hobj && hobj->GetDimension() != 3) {
+      if (view && inter) {
+         view->GetDistancetoAxis(inter->axisNumber, px, py, inter->ratio2);
+         if (inter->ratio1 > inter->ratio2)
+            std::swap(inter->ratio1, inter->ratio2);
+         if (inter->ratio2 - inter->ratio1 > 0.05) {
+            auto hobj = static_cast<TH1 *>(axis->GetParent());
+            if (inter->axisNumber == 3 && hobj && hobj->GetDimension() != 3) {
                Float_t zmin = hobj->GetMinimum();
                Float_t zmax = hobj->GetMaximum();
-               if(GetLogz()){
-                  if (zmin <= 0 && zmax > 0) zmin = TMath::Min((Double_t)1,
-                                                               (Double_t)0.001*zmax);
+               if (GetLogz()) {
+                  if (zmin <= 0 && zmax > 0)
+                     zmin = TMath::Min((Double_t)1, (Double_t)0.001 * zmax);
                   zmin = TMath::Log10(zmin);
                   zmax = TMath::Log10(zmax);
                }
-               Float_t newmin = zmin + (zmax-zmin)*ratio1;
-               Float_t newmax = zmin + (zmax-zmin)*ratio2;
-               if (newmin < zmin) newmin = hobj->GetBinContent(hobj->GetMinimumBin());
-               if (newmax > zmax) newmax = hobj->GetBinContent(hobj->GetMaximumBin());
+               Float_t newmin = zmin + (zmax - zmin) * inter->ratio1;
+               Float_t newmax = zmin + (zmax - zmin) * inter->ratio2;
+               if (newmin < zmin)
+                  newmin = hobj->GetBinContent(hobj->GetMinimumBin());
+               if (newmax > zmax)
+                  newmax = hobj->GetBinContent(hobj->GetMaximumBin());
                if (GetLogz()){
                   newmin = TMath::Exp(2.302585092994*newmin);
                   newmax = TMath::Exp(2.302585092994*newmax);
@@ -2562,47 +2382,42 @@ void TPad::ExecuteEventAxis(Int_t event, Int_t px, Int_t py, TAxis *axis)
                hobj->SetMaximum(newmax);
                hobj->SetBit(TH1::kIsZoomed);
             } else {
-               first = axis->GetFirst();
-               last  = axis->GetLast();
-               bin1 = first + Int_t((last-first+1)*ratio1);
-               bin2 = first + Int_t((last-first+1)*ratio2);
-               bin1 = TMath::Max(bin1, 1);
-               bin2 = TMath::Min(bin2, axis->GetNbins());
+               Int_t first = axis->GetFirst();
+               Int_t last  = axis->GetLast();
+               Int_t bin1 = TMath::Max(1, first + Int_t((last-first+1) * inter->ratio1));
+               Int_t bin2 = TMath::Min(axis->GetNbins(), first + Int_t((last-first+1) * inter->ratio2));
                axis->SetRange(bin1, bin2);
             }
             delete view;
             SetView(nullptr);
-            Modified(kTRUE);
+            Modified();
          }
-      } else {
-         if (axisNumber == 1) {
-            ratio2 = (AbsPixeltoX(px) - GetUxmin())/(GetUxmax() - GetUxmin());
-            xmin = GetUxmin() +ratio1*(GetUxmax() - GetUxmin());
-            xmax = GetUxmin() +ratio2*(GetUxmax() - GetUxmin());
+      } else if (inter) {
+         Double_t xmin, xmax;
+         if (inter->axisNumber == 1) {
+            inter->ratio2 = (AbsPixeltoX(px) - GetUxmin()) / (GetUxmax() - GetUxmin());
+            xmin = GetUxmin() + inter->ratio1 * (GetUxmax() - GetUxmin());
+            xmax = GetUxmin() + inter->ratio2 * (GetUxmax() - GetUxmin());
             if (GetLogx() && !kCont4) {
                xmin = PadtoX(xmin);
                xmax = PadtoX(xmax);
             }
-         } else if (axisNumber == 2) {
-            ratio2 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
-            xmin = GetUymin() +ratio1*(GetUymax() - GetUymin());
-            xmax = GetUymin() +ratio2*(GetUymax() - GetUymin());
+         } else if (inter->axisNumber == 2) {
+            inter->ratio2 = (AbsPixeltoY(py) - GetUymin()) / (GetUymax() - GetUymin());
+            xmin = GetUymin() + inter->ratio1 * (GetUymax() - GetUymin());
+            xmax = GetUymin() + inter->ratio2 * (GetUymax() - GetUymin());
             if (GetLogy() && !kCont4) {
                xmin = PadtoY(xmin);
                xmax = PadtoY(xmax);
             }
          } else {
-            ratio2 = (AbsPixeltoY(py) - GetUymin())/(GetUymax() - GetUymin());
-            xmin = ratio1;
-            xmax = ratio2;
+            inter->ratio2 = (AbsPixeltoY(py) - GetUymin()) / (GetUymax() - GetUymin());
+            xmin = inter->ratio1;
+            xmax = inter->ratio2;
          }
          if (xmin > xmax) {
-            temp   = xmin;
-            xmin   = xmax;
-            xmax   = temp;
-            temp   = ratio1;
-            ratio1 = ratio2;
-            ratio2 = temp;
+            std::swap(xmin, xmax);
+            std::swap(inter->ratio1, inter->ratio2);
          }
 
          // xmin and xmax need to be adjusted in case of CONT4.
@@ -2611,21 +2426,22 @@ void TPad::ExecuteEventAxis(Int_t event, Int_t px, Int_t py, TAxis *axis)
             Double_t up  = axis->GetBinUpEdge(axis->GetLast());
             Double_t xmi = GetUxmin();
             Double_t xma = GetUxmax();
-            xmin = ((xmin-xmi)/(xma-xmi))*(up-low)+low;
-            xmax = ((xmax-xmi)/(xma-xmi))*(up-low)+low;
+            xmin = ((xmin - xmi) / (xma - xmi)) * (up - low) + low;
+            xmax = ((xmax - xmi) / (xma - xmi)) * (up - low) + low;
          }
 
-         if (!strcmp(axis->GetName(),"xaxis")) axisNumber = 1;
-         if (!strcmp(axis->GetName(),"yaxis")) axisNumber = 2;
-         if (ratio2 - ratio1 > 0.05) {
+         if (!strcmp(axis->GetName(),"xaxis"))
+            inter->axisNumber = 1;
+         if (!strcmp(axis->GetName(),"yaxis"))
+            inter->axisNumber = 2;
+         if (inter->ratio2 - inter->ratio1 > 0.05) {
             //update object owning this axis
-            TH1 *hobj1 = (TH1*)axis->GetParent();
-            bin1 = axis->FindFixBin(xmin);
-            bin2 = axis->FindFixBin(xmax);
-            bin1 = TMath::Max(bin1, 1);
-            bin2 = TMath::Min(bin2, axis->GetNbins());
-            if (axisNumber == 1) axis->SetRange(bin1,bin2);
-            if (axisNumber == 2 && hobj1) {
+            TH1 *hobj1 = static_cast<TH1 *>(axis->GetParent());
+            Int_t bin1 = TMath::Max(1, axis->FindFixBin(xmin));
+            Int_t bin2 = TMath::Min(axis->GetNbins(), axis->FindFixBin(xmax));
+            if (inter->axisNumber == 1)
+               axis->SetRange(bin1,bin2);
+            if (inter->axisNumber == 2 && hobj1) {
                if (hobj1->GetDimension() == 1) {
                   if (hobj1->GetNormFactor() != 0) {
                      Double_t norm = hobj1->GetSumOfWeights()/hobj1->GetNormFactor();
@@ -2641,48 +2457,50 @@ void TPad::ExecuteEventAxis(Int_t event, Int_t px, Int_t py, TAxis *axis)
             }
             //update all histograms in the pad
             TIter next(GetListOfPrimitives());
-            TObject *obj;
-            while ((obj= next())) {
-               if (!obj->InheritsFrom(TH1::Class())) continue;
-               TH1 *hobj = (TH1*)obj;
-               if (hobj == hobj1) continue;
-               bin1 = hobj->GetXaxis()->FindFixBin(xmin);
-               bin2 = hobj->GetXaxis()->FindFixBin(xmax);
-               if (axisNumber == 1) {
-                  hobj->GetXaxis()->SetRange(bin1,bin2);
-               } else if (axisNumber == 2) {
-                  if (hobj->GetDimension() == 1) {
-                     Double_t xxmin = xmin;
-                     Double_t xxmax = xmax;
-                     if (hobj->GetNormFactor() != 0) {
-                        Double_t norm = hobj->GetSumOfWeights()/hobj->GetNormFactor();
-                        xxmin *= norm;
-                        xxmax *= norm;
+            while (auto obj = next()) {
+               if (auto hobj = dynamic_cast<TH1 *> (obj)) {
+                  if (hobj == hobj1)
+                     continue;
+                  bin1 = hobj->GetXaxis()->FindFixBin(xmin);
+                  bin2 = hobj->GetXaxis()->FindFixBin(xmax);
+                  if (inter->axisNumber == 1) {
+                     hobj->GetXaxis()->SetRange(bin1,bin2);
+                  } else if (inter->axisNumber == 2) {
+                     if (hobj->GetDimension() == 1) {
+                        Double_t xxmin = xmin;
+                        Double_t xxmax = xmax;
+                        if (hobj->GetNormFactor() != 0) {
+                           Double_t norm = hobj->GetSumOfWeights()/hobj->GetNormFactor();
+                           xxmin *= norm;
+                           xxmax *= norm;
+                        }
+                        hobj->SetMinimum(xxmin);
+                        hobj->SetMaximum(xxmax);
+                        hobj->SetBit(TH1::kIsZoomed);
+                     } else {
+                        bin1 = hobj->GetYaxis()->FindFixBin(xmin);
+                        bin2 = hobj->GetYaxis()->FindFixBin(xmax);
+                        hobj->GetYaxis()->SetRange(bin1,bin2);
                      }
-                     hobj->SetMinimum(xxmin);
-                     hobj->SetMaximum(xxmax);
-                     hobj->SetBit(TH1::kIsZoomed);
-                  } else {
-                     bin1 = hobj->GetYaxis()->FindFixBin(xmin);
-                     bin2 = hobj->GetYaxis()->FindFixBin(xmax);
-                     hobj->GetYaxis()->SetRange(bin1,bin2);
                   }
                }
             }
-            Modified(kTRUE);
+            Modified();
          }
       }
-      if (!opaque) {
-         pp->SetAttLine({-1, 1, 1});
-      } else {
-         if (zoombox) {
-            zoombox.reset();
-            gPad->Modified();
-            gPad->Update();
-         }
-      }
+      Interactive(); // remove interactive object
       break;
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Switch feedback mode for the canvas
+/// Only for internal use when implementing special painters
+
+void TPad::FeedbackMode(Bool_t set)
+{
+   if (fCanvas)
+      fCanvas->FeedbackMode(set);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2774,6 +2592,14 @@ TVirtualPad *TPad::GetVirtCanvas() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Get doublebuffer mode - 1 by default.
+
+Int_t TPad::GetDoubleBuffer() const
+{
+   return fCanvas ? fCanvas->GetDoubleBuffer() : 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 /// Get highlight color.
 
 Color_t TPad::GetHighLightColor() const
@@ -2838,7 +2664,7 @@ UInt_t TPad::GetWw() const
 UInt_t TPad::GetPadWidth() const
 {
    // Very often pad width was calculated as XtoPixel(GetX2());
-   // But if coordinate system broken such trnasformation fail.
+   // But if coordinate system broken such transformation fail.
    // Therefore use canvas width multiplied by absolute NDC width value
    // Keep fallback solution only when canvas width cannot be defined
 
@@ -2855,7 +2681,7 @@ UInt_t TPad::GetPadWidth() const
 UInt_t TPad::GetPadHeight() const
 {
    // Very often pad height was calculated as YtoPixel(GetY1())
-   // But if coordinate system broken such trnasformation fail.
+   // But if coordinate system broken such transformation fail.
    // Therefore use canvas height multiplied by absolute NDC height value
    // Keep fallback solution only when canvas height cannot be defined
 
@@ -2875,6 +2701,29 @@ void TPad::HideToolTip(Int_t event)
 {
    if (event != kMouseEnter && event != kMouseMotion && fTip)
       gPad->CloseToolTip(fTip);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Check if pad or any subpads need to be repaint
+/// Returns flag with following mask:
+///  1 - some pad is modified
+///  2 - some pad is transparent (also trigger repaint in modified)
+///  4 - some pad has interactive XOR draw operations
+
+Int_t TPad::IsAnyNeedRepaint() const
+{
+   Int_t mask = IsModified() ? 1 : 0;
+   if (IsTransparent())
+      mask |= 2;
+   if (fDrawOper.size())
+      mask |= 4;
+
+   TIter next(GetListOfPrimitives());
+   while (auto obj = next())
+      if (auto p = dynamic_cast<TPad *>(obj))
+         mask |= p->IsAnyNeedRepaint();
+
+   return mask;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3127,17 +2976,42 @@ void TPad::ls(Option_t *option) const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Internal method to create, provide or delete TInteractive instance
+/// It is allowed the only instance of TInteractive object per pad
+/// It can be assigned for the object when @param init is provided
+/// Otherwise returns existing instance for the @param obj
+/// If none of parameters are specified - existing instance will be deleted
+
+TVirtualPad::TInteractive *TPad::Interactive(TObject *obj, TInteractive *init)
+{
+   if (obj && init) {
+      init->SetObject(obj);
+      fInteractive.reset(init);
+   } else if (!obj)
+      fInteractive.reset(nullptr);
+
+   if (!fInteractive || (fInteractive->GetObject() != obj))
+      return nullptr;
+
+   return fInteractive.get();
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
 /// Increment (i==1) or set (i>1) the number of autocolor in the pad.
 
-Int_t TPad::IncrementPaletteColor(Int_t i, TString opt)
+Int_t TPad::IncrementPaletteColor(Int_t i, const TString &opt)
 {
-   if (opt.Index("pfc")>=0 || opt.Index("plc")>=0 || opt.Index("pmc")>=0) {
-       if (i==1) fNumPaletteColor++;
-       else      fNumPaletteColor = i;
-       return    fNumPaletteColor;
-   } else {
-      return 0;
+   TString opt1 = opt;
+   opt1.ToLower();
+
+   if (opt1.Contains("pfc") || opt1.Contains("plc") || opt1.Contains("pmc")) {
+      if (i == 1) fNumPaletteColor++;
+      else      fNumPaletteColor = i;
+      return    fNumPaletteColor;
    }
+
+   return 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3294,7 +3168,8 @@ Bool_t TPad::PlaceBox(TObject *o, Double_t w, Double_t h, Double_t &xl, Double_t
    return kFALSE;
 }
 
-#define NotFree(i, j) fCollideGrid[TMath::Max(TMath::Min(i+j*fCGnx,fCGnx*fCGny),0)] = kFALSE;
+// Set the specific cell element in the grid to false, clamp to (fCGnx*fCGny) - 1 to avoid going out of bounds
+#define NotFree(i, j) fCollideGrid[TMath::Max(TMath::Min(i + j * fCGnx, (fCGnx * fCGny) - 1), 0)] = kFALSE;
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Mark as "not free" the cells along a line.
@@ -3609,7 +3484,7 @@ Double_t TPad::YtoPad(Double_t y) const
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint all primitives in pad.
 
-void TPad::Paint(Option_t * /*option*/)
+void TPad::Paint(Option_t * /* option */)
 {
    if (!fPrimitives)
       fPrimitives = new TList;
@@ -3638,6 +3513,7 @@ void TPad::Paint(Option_t * /*option*/)
    {
       TContext ctxt(this, kTRUE);
 
+      fDrawOperXor.clear();
       PaintBorder(GetFillColor(), kTRUE);
       PaintDate();
 
@@ -3665,6 +3541,8 @@ void TPad::Paint(Option_t * /*option*/)
          auto col = GetHighLightColor();
          if (col > 0) PaintBorder(-col, kTRUE);
       }
+
+      PaintOperations(); // paint operations only for the pad
    }
 
    fPadPaint = 0;
@@ -3715,7 +3593,9 @@ void TPad::PaintBorder(Color_t color, Bool_t /* tops */)
             pp->SetAttFill({color, 1001}); // use fill color producing opacity
             pp->SetOpacity(style - 4000);
          }
-      } else if ((color == 10) && (style > 3000) && (style < 3100))
+      } else if ((style >= 4000) && (style <= 4100) && pp->IsCocoa() && (this == fMother))
+         style = 1001;
+      else if ((color == 10) && (style > 3000) && (style < 3100))
          color = 1;
 
       if (do_paint_box) {
@@ -3852,7 +3732,12 @@ void TPad::PaintModified()
    fPadPaint = 1;
    {
       TContext ctxt(this, kTRUE);
-      if (IsModified() || IsTransparent())
+
+      auto pp = GetPainter();
+      Bool_t useXor = pp && pp->IsNative() && !pp->IsCocoa();
+      Bool_t needRepaint = IsModified() || IsTransparent() || (!useXor && fDrawOper.size());
+
+      if (needRepaint)
          PaintBorder(GetFillColor(), kTRUE);
 
       PaintDate();
@@ -3864,7 +3749,7 @@ void TPad::PaintModified()
          TObject *obj = lnk->GetObject();
          if (obj->InheritsFrom(TPad::Class())) {
             ((TPad*)obj)->PaintModified();
-         } else if (IsModified() || IsTransparent()) {
+         } else if (needRepaint) {
 
             // Create a pad 3D viewer if none exists and we encounter a
             // 3D shape
@@ -3882,6 +3767,10 @@ void TPad::PaintModified()
          }
          lnk = lnk->Next();
       }
+
+      // when XOR is not available - paint operations at the ned
+      if (!useXor && needRepaint)
+         PaintOperations();
    }
 
    fPadPaint = 0;
@@ -3899,16 +3788,70 @@ void TPad::PaintModified()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Perform buffered paint operations
+/// Used for interactivity functionality immediately after normal painting is performed
+/// Only when withXor is specified global window context used to perform
+/// inversion of window, otherwise only draw operations for the current pad are done
+
+void TPad::PaintOperations(Bool_t withXor)
+{
+   auto pp = GetPainter();
+   if (!pp)
+      return;
+
+   // IMPORTANT - only when XOR used change gPad only for coordinates calculation
+   // selected device should never be changed - therefore not use cd()
+   auto savepad = gPad;
+   if (withXor)
+      gPad = this;
+
+   pp->OnPad(this);
+
+   if (withXor)
+      for (auto &oper : fDrawOperXor)
+         oper.second->Draw(*this, pp, withXor);
+
+   fDrawOperXor.clear();
+
+   for (auto &oper : fDrawOper)
+      oper.second->Draw(*this, pp, withXor);
+
+   if (withXor)
+      std::swap(fDrawOperXor, fDrawOper);
+   else
+      fDrawOper.clear();
+
+   if (withXor) {
+      gPad = savepad;
+
+      TIter next(GetListOfPrimitives());
+      while (auto obj = next()) {
+         if (auto pad = dynamic_cast<TPad *>(obj))
+            pad->PaintOperations(withXor);
+      }
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 /// Paint box in CurrentPad World coordinates.
 ///
 ///  - if option[0] = 's' the box is forced to be paint with style=0
 ///  - if option[0] = 'l' the box contour is drawn
+///  - if option[0] = 'i' the interactive xor box will be painted
 
 void TPad::PaintBox(Double_t x1, Double_t y1, Double_t x2, Double_t y2, Option_t *option)
 {
    auto pp = GetPainter();
    if (!pp)
       return;
+
+   if (option && *option == 'i') {
+      Double_t x[5] = {x1, x2, x2, x1, x1};
+      Double_t y[5] = {y1, y1, y2, y2, y1};
+      auto drawKind = option[1] == 'l' ? TPadDrawOperation::drawLine : TPadDrawOperation::drawFill;
+      fDrawOper[option] = std::make_unique<TPadDrawOperation>(5, x, y, drawKind, pp->GetLineWidth());
+      return;
+   }
 
    pp->OnPad(this);
 
@@ -3969,30 +3912,46 @@ void TPad::CopyBackgroundPixmaps(TPad *stop, Int_t x, Int_t y)
 
 void TPad::PaintFillArea(Int_t, Float_t *, Float_t *, Option_t *)
 {
-   Warning("TPad::PaintFillArea", "Float_t signature is obsolete. Use Double_t signature.");
+   Warning("PaintFillArea", "Float_t signature is obsolete. Use Double_t signature.");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint fill area in CurrentPad World coordinates.
+///
+///  If option[0] == 'C' no clipping
+///  If option[0] == 'i' paint during ExecuteEvent (interactive)
 
-void TPad::PaintFillArea(Int_t nn, Double_t *xx, Double_t *yy, Option_t *)
+void TPad::PaintFillArea(Int_t nn, Double_t *xx, Double_t *yy, Option_t *option)
 {
    if (nn < 3)
       return;
-   Double_t xmin,xmax,ymin,ymax;
+   Double_t xmin, xmax, ymin, ymax;
+   Bool_t mustClip = kTRUE;
    if (TestBit(TGraph::kClipFrame)) {
       xmin = fUxmin; ymin = fUymin; xmax = fUxmax; ymax = fUymax;
    } else {
       xmin = fX1; ymin = fY1; xmax = fX2; ymax = fY2;
+      if (option && (*option == 'C')) mustClip = kFALSE;
    }
 
-   Int_t nc = 2*nn+1;
-   std::vector<Double_t> x(nc, 0.);
-   std::vector<Double_t> y(nc, 0.);
+   std::vector<Double_t> xclip, yclip;
 
-   Int_t n = ClipPolygon(nn, xx, yy, nc, x.data(), y.data(), xmin, ymin, xmax, ymax);
-   if (!n)
+   if (mustClip) {
+      Int_t nc = 2*nn+1;
+      xclip.resize(nc, 0.);
+      yclip.resize(nc, 0.);
+      Int_t n = ClipPolygon(nn, xx, yy, nc, xclip.data(), yclip.data(), xmin, ymin, xmax, ymax);
+      if (!n)
+         return;
+      nn = n;
+      xx = xclip.data();
+      yy = yclip.data();
+   }
+
+   if (option && *option == 'i') {
+      fDrawOper[option] = std::make_unique<TPadDrawOperation>(nn, xx, yy, TPadDrawOperation::drawFill);
       return;
+   }
 
    auto pp = GetPainter();
    if (!pp)
@@ -4003,9 +3962,9 @@ void TPad::PaintFillArea(Int_t nn, Double_t *xx, Double_t *yy, Option_t *)
    // Paint the fill area with hatches
    Int_t fillstyle = pp->GetFillStyle();
    if (fillstyle >= 3100 && fillstyle < 4000)
-      PaintFillAreaHatches(nn, x.data(), y.data(), fillstyle);
+      PaintFillAreaHatches(nn, xx, yy, fillstyle);
    else
-      pp->DrawFillArea(n, x.data(), y.data());
+      pp->DrawFillArea(nn, xx, yy);
 
    Modified();
 }
@@ -4223,7 +4182,7 @@ void TPad::PaintHatches(Double_t dy, Double_t angle,
          // Rotate back the hatches - first calculate y coordinate
          Double_t ytmp = sinb*xli[i] + cosb*ycur;
          xli[i] = cosb*xli[i] - sinb*ycur;
-         // Convert hatches' positions from true NDC to WC to handle cliping
+         // Convert hatches' positions from true NDC to WC to handle clipping
          xli[i] = (xli[i]/wndc)*(rwxmax-rwxmin)+rwxmin;
          ytmp   = (ytmp/hndc)*(rwymax-rwymin)+rwymin;
          yli.push_back(ytmp);
@@ -4329,71 +4288,26 @@ void TPad::PaintMarker3D(Double_t x, Double_t y, Double_t z)
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint polyline in CurrentPad World coordinates.
-
-void TPad::PaintPolyLine(Int_t n, Float_t *x, Float_t *y, Option_t *)
-{
-   if (n < 2) return;
-
-   Double_t xmin,xmax,ymin,ymax;
-   if (TestBit(TGraph::kClipFrame)) {
-      xmin = fUxmin; ymin = fUymin; xmax = fUxmax; ymax = fUymax;
-   } else {
-      xmin = fX1; ymin = fY1; xmax = fX2; ymax = fY2;
-   }
-   Int_t i, i1=-1,np=1;
-   for (i=0; i<n-1; i++) {
-      Double_t x1=x[i];
-      Double_t y1=y[i];
-      Double_t x2=x[i+1];
-      Double_t y2=y[i+1];
-      Int_t iclip = Clip(&x[i],&y[i],xmin,ymin,xmax,ymax);
-      if (iclip == 2) {
-         i1 = -1;
-         continue;
-      }
-      np++;
-      if (i1 < 0)
-         i1 = i;
-      if (iclip == 0 && i < n-2)
-         continue;
-      if (auto pp = GetPainter()) {
-         pp->OnPad(this);
-         pp->DrawPolyLine(np, &x[i1], &y[i1]);
-      }
-      if (iclip) {
-         x[i] = x1;
-         y[i] = y1;
-         x[i+1] = x2;
-         y[i+1] = y2;
-      }
-      i1 = -1;
-      np = 1;
-   }
-
-   Modified();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Paint polyline in CurrentPad World coordinates.
 ///
 ///  If option[0] == 'C' no clipping
+///  If option[0] == 'i' paint during ExecuteEvent (interactive)
 
-void TPad::PaintPolyLine(Int_t n, Double_t *x, Double_t *y, Option_t *option)
+void TPad::PaintPolyLine(Int_t n, Float_t *x, Float_t *y, Option_t *option)
 {
-   if (n < 2) return;
+   auto pp = GetPainter();
+   if ((n < 2) || !pp)
+      return;
 
-   Double_t xmin,xmax,ymin,ymax;
-   Bool_t mustClip = kTRUE;
+   Double_t xmin, xmax, ymin, ymax;
+   Bool_t mustClip = kTRUE, interactive = option && *option == 'i';
    if (TestBit(TGraph::kClipFrame)) {
       xmin = fUxmin; ymin = fUymin; xmax = fUxmax; ymax = fUymax;
    } else {
       xmin = fX1; ymin = fY1; xmax = fX2; ymax = fY2;
-      if (option && (option[0] == 'C')) mustClip = kFALSE;
+      if (option && (*option == 'C')) mustClip = kFALSE;
    }
-
-   Int_t i, i1=-1, np = 1, iclip = 0;
-
-   for (i=0; i < n-1; i++) {
+   Int_t i1 = -1, np = 1, iclip = 0;
+   for (Int_t i = 0; i < n - 1; i++) {
       Double_t x1 = x[i];
       Double_t y1 = y[i];
       Double_t x2 = x[i+1];
@@ -4410,7 +4324,9 @@ void TPad::PaintPolyLine(Int_t n, Double_t *x, Double_t *y, Option_t *option)
          i1 = i;
       if (iclip == 0 && i < n-2)
          continue;
-      if (auto pp = GetPainter()) {
+      if (interactive)
+         fDrawOper[option] = std::make_unique<TPadDrawOperation>(np, &x[i1], &y[i1], TPadDrawOperation::drawLine, pp->GetLineWidth());
+      else {
          pp->OnPad(this);
          pp->DrawPolyLine(np, &x[i1], &y[i1]);
       }
@@ -4424,21 +4340,86 @@ void TPad::PaintPolyLine(Int_t n, Double_t *x, Double_t *y, Option_t *option)
       np = 1;
    }
 
-   Modified();
+   if (!interactive)
+      Modified();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Paint polyline in CurrentPad World coordinates.
+///
+///  If option[0] == 'C' no clipping
+///  If option[0] == 'i' paint during ExecuteEvent (interactive)
+
+void TPad::PaintPolyLine(Int_t n, Double_t *x, Double_t *y, Option_t *option)
+{
+   auto pp = GetPainter();
+   if ((n < 2) || !pp)
+      return;
+
+   Double_t xmin, xmax, ymin, ymax;
+   Bool_t mustClip = kTRUE, interactive = option && *option == 'i';
+   if (TestBit(TGraph::kClipFrame)) {
+      xmin = fUxmin; ymin = fUymin; xmax = fUxmax; ymax = fUymax;
+   } else {
+      xmin = fX1; ymin = fY1; xmax = fX2; ymax = fY2;
+      if (option && (*option == 'C')) mustClip = kFALSE;
+   }
+
+   Int_t i1 = -1, np = 1, iclip = 0;
+
+   for (Int_t i = 0; i < n-1; i++) {
+      Double_t x1 = x[i];
+      Double_t y1 = y[i];
+      Double_t x2 = x[i+1];
+      Double_t y2 = y[i+1];
+      if (mustClip) {
+         iclip = Clip(&x[i],&y[i],xmin,ymin,xmax,ymax);
+         if (iclip == 2) {
+            i1 = -1;
+            continue;
+         }
+      }
+      np++;
+      if (i1 < 0)
+         i1 = i;
+      if (iclip == 0 && i < n-2)
+         continue;
+      if (interactive)
+         fDrawOper[option] = std::make_unique<TPadDrawOperation>(np, &x[i1], &y[i1], TPadDrawOperation::drawLine, pp->GetLineWidth());
+      else {
+         pp->OnPad(this);
+         pp->DrawPolyLine(np, &x[i1], &y[i1]);
+      }
+      if (iclip) {
+         x[i] = x1;
+         y[i] = y1;
+         x[i+1] = x2;
+         y[i+1] = y2;
+      }
+      i1 = -1;
+      np = 1;
+   }
+
+   if (!interactive)
+      Modified();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint polyline in CurrentPad NDC coordinates.
 
-void TPad::PaintPolyLineNDC(Int_t n, Double_t *x, Double_t *y, Option_t *)
+void TPad::PaintPolyLineNDC(Int_t n, Double_t *x, Double_t *y, Option_t *option)
 {
-   if (n <= 0)
+   auto pp = GetPainter();
+   if ((n < 2) || !pp)
       return;
 
-   if (auto pp = GetPainter()) {
-      pp->OnPad(this);
-      pp->DrawPolyLineNDC(n, x, y);
+   if (option && *option == 'i') {
+      fDrawOper[option] = std::make_unique<TPadDrawOperation>(n, x, y, TPadDrawOperation::drawLine, pp->GetLineWidth(), kTRUE);
+      return;
    }
+
+   pp->OnPad(this);
+   pp->DrawPolyLineNDC(n, x, y);
 
    Modified();
 }
@@ -4459,8 +4440,10 @@ void TPad::PaintPolyLine3D(Int_t n, Double_t *p)
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint polymarker in CurrentPad World coordinates.
+///
+///  If option[0] == 'i' paint during ExecuteEvent (interactive)
 
-void TPad::PaintPolyMarker(Int_t nn, Float_t *x, Float_t *y, Option_t *)
+void TPad::PaintPolyMarker(Int_t nn, Float_t *x, Float_t *y, Option_t *option)
 {
    Int_t n = TMath::Abs(nn);
    Double_t xmin,xmax,ymin,ymax;
@@ -4478,7 +4461,9 @@ void TPad::PaintPolyMarker(Int_t nn, Float_t *x, Float_t *y, Option_t *)
       }
       if (np == 0)
          continue;
-      if (auto pp = GetPainter()) {
+      if (option && *option == 'i')
+         fDrawOper[option] = std::make_unique<TPadDrawOperation>(np, &x[i1], &y[i1], TPadDrawOperation::drawMarker, option[1] == 'f' ? 0 : 1);
+      else if (auto pp = GetPainter()) {
          pp->OnPad(this);
          pp->DrawPolyMarker(np, &x[i1], &y[i1]);
       }
@@ -4490,8 +4475,10 @@ void TPad::PaintPolyMarker(Int_t nn, Float_t *x, Float_t *y, Option_t *)
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Paint polymarker in CurrentPad World coordinates.
+///
+///  If option[0] == 'i' paint during ExecuteEvent (interactive)
 
-void TPad::PaintPolyMarker(Int_t nn, Double_t *x, Double_t *y, Option_t *)
+void TPad::PaintPolyMarker(Int_t nn, Double_t *x, Double_t *y, Option_t *option)
 {
    Int_t n = TMath::Abs(nn);
    Double_t xmin,xmax,ymin,ymax;
@@ -4509,7 +4496,10 @@ void TPad::PaintPolyMarker(Int_t nn, Double_t *x, Double_t *y, Option_t *)
       }
       if (np == 0)
          continue;
-      if (auto pp = GetPainter()) {
+
+      if (option && *option == 'i')
+         fDrawOper[option] = std::make_unique<TPadDrawOperation>(np, &x[i1], &y[i1], TPadDrawOperation::drawMarker, option[1] == 'f' ? 0 : 1);
+      else if (auto pp = GetPainter()) {
          pp->OnPad(this);
          pp->DrawPolyMarker(np, &x[i1], &y[i1]);
       }
@@ -4801,26 +4791,6 @@ void TPad::Print(const char *filename) const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Auxiliary function. Returns kTRUE if list contains an object inherited
-/// from TImage
-
-static Bool_t ContainsTImage(TList *li)
-{
-   TIter next(li);
-
-   while (auto obj = next()) {
-      if (obj->InheritsFrom(TImage::Class())) {
-         return kTRUE;
-      } else if (obj->InheritsFrom(TPad::Class())) {
-         if (ContainsTImage(((TPad*)obj)->GetListOfPrimitives())) {
-            return kTRUE;
-         }
-      }
-   }
-   return kFALSE;
-}
-
-////////////////////////////////////////////////////////////////////////////////
 /// Save Canvas contents in a file in one of various formats.
 ///
 /// \anchor TPadPrint
@@ -4979,7 +4949,8 @@ static Bool_t ContainsTImage(TList *li)
 
 void TPad::Print(const char *filename, Option_t *option)
 {
-   if (!GetCanvas())
+   auto canv = GetCanvas();
+   if (!canv)
       return;
 
    TString psname, fs1 = filename;
@@ -5003,9 +4974,7 @@ void TPad::Print(const char *filename, Option_t *option)
 
    TString opt = !option ? opt_default : option;
    Bool_t image = kFALSE;
-
-   Bool_t title = kFALSE;
-   if (strstr(opt,"Title:")) title = kTRUE;
+   Bool_t title = opt.Contains("Title:");
 
    if (!fs1.Length())  {
       psname = GetName();
@@ -5024,101 +4993,103 @@ void TPad::Print(const char *filename, Option_t *option)
 
    // Save pad/canvas in alternative formats
    TImage::EImageFileTypes gtype = TImage::kUnknown;
-   if (!title && strstr(opt, "gif+")) {
+   if (!title && opt.Contains("gif+")) {
       gtype = TImage::kAnimGif;
       image = kTRUE;
-   } else if (!title && strstr(opt, "gif")) {
+   } else if (!title && opt.Contains("gif")) {
       gtype = TImage::kGif;
       image = kTRUE;
-   } else if (!title && strstr(opt, "png")) {
+   } else if (!title && opt.Contains("png")) {
       gtype = TImage::kPng;
       image = kTRUE;
-   } else if (!title && strstr(opt, "jpg")) {
+   } else if (!title && opt.Contains("jpg")) {
       gtype = TImage::kJpeg;
       image = kTRUE;
-   } else if (!title && strstr(opt, "tiff")) {
+   } else if (!title && opt.Contains("tiff")) {
       gtype = TImage::kTiff;
       image = kTRUE;
-   } else if (!title && strstr(opt, "xpm")) {
+   } else if (!title && opt.Contains("xpm")) {
       gtype = TImage::kXpm;
       image = kTRUE;
-   } else if (!title && strstr(opt, "bmp")) {
+   } else if (!title && opt.Contains("bmp")) {
       gtype = TImage::kBmp;
       image = kTRUE;
+   } else if (!title && opt.Contains("svg")) {
+      gtype = TImage::kSvg;
+   } else if (!title && opt.Contains("pdf")) {
+      gtype = TImage::kPdf;
+   } else if (!title && opt.Contains("html")) {
+      gtype = TImage::kHtml;
    }
 
-   if (GetCanvas()->IsWeb() && GetPainter() &&
-       (strstr(opt,"svg") || strstr(opt,"pdf") || (gtype == TImage::kJpeg) || (gtype == TImage::kPng))) {
-      GetPainter()->SaveImage(this, psname.Data(), gtype);
-      return;
-   }
+   auto pp = GetPainter();
+   Bool_t isweb = canv->IsWeb();
+   Bool_t isbatch = gROOT->IsBatch() || canv->IsBatch();
 
-   if (!GetCanvas()->IsBatch() && GetPainter())
-      GetPainter()->SelectDrawable(GetCanvasID());
-
-
-   if (!gROOT->IsBatch() && image) {
-      if ((gtype == TImage::kGif) && !ContainsTImage(fPrimitives)) {
-         Int_t wid = (this == GetCanvas()) ? GetCanvas()->GetCanvasID() : GetPixmapID();
-         Color_t hc = gPad->GetCanvas()->GetHighLightColor();
-         gPad->GetCanvas()->SetHighLightColor(-1);
-         gPad->Modified();
-         gPad->Update();
-         if (GetPainter()) {
-            GetPainter()->SelectDrawable(wid);
-            GetPainter()->SaveImage(this, psname.Data(), gtype);
-         }
-         if (!gSystem->AccessPathName(psname.Data())) {
-            Info("Print", "GIF file %s has been created", psname.Data());
-         }
-         gPad->GetCanvas()->SetHighLightColor(hc);
+   // for a moment special handling of web canvas - check if can save directly
+   if (isweb && pp)
+      if (pp->SaveAsImage(this, psname.Data(), gtype) != TVirtualPadPainter::kSaveNotImplemented)
          return;
-      }
-      if (gtype != TImage::kUnknown) {
-         Color_t hc = gPad->GetCanvas()->GetHighLightColor();
-         gPad->GetCanvas()->SetHighLightColor(-1);
-         gPad->Modified();
-         gPad->Update();
-         gPad->GetCanvasImp()->UpdateDisplay(1, kTRUE);
-         if (GetPainter())
-            GetPainter()->SaveImage(this, psname, gtype);
-         if (!gSystem->AccessPathName(psname)) {
-            Info("Print", "file %s has been created", psname.Data());
-         }
-         gPad->GetCanvas()->SetHighLightColor(hc);
-      } else {
-         Warning("Print", "Unsupported image format %s", psname.Data());
-      }
+
+   // to create HTML file web-based canvas functionality is invoked
+   if (gtype == TImage::kHtml) {
+      auto cmd = TString::Format("TWebCanvas::ProduceImage((TPad *) 0x%zx, \"%s\");", (size_t) this, psname.Data());
+      Long_t res = gROOT->ProcessLine(cmd);
+      if (!res)
+         Error("Print", "Fail create HTML file %s", psname.Data());
       return;
+   }
+
+   if (((!isbatch && image) || isweb) && pp) {
+      Color_t hc = canv->GetHighLightColor();
+
+      if (!isweb) {
+         canv->SetHighLightColor(-1);
+         Modified();
+      }
+      canv->Update();
+
+      auto res = pp->SaveAsImage(this, psname.Data(), gtype);
+
+      if (!isweb)
+         canv->SetHighLightColor(hc);
+
+      if (res == TVirtualPadPainter::kSaveNotImplemented)
+         Warning("Print", "Unsupported image format %s, fallback to TImageDump", psname.Data());
+      else if ((res == TVirtualPadPainter::kSaveOk) && !gSystem->AccessPathName(psname.Data()))
+         Info("Print", "file %s has been created", psname.Data());
+
+      if (res != TVirtualPadPainter::kSaveNotImplemented)
+         return;
    }
 
    //==============Save pad/canvas as a C++ script==============================
-   if (!title && strstr(opt,"cxx")) {
+   if (!title && opt.Contains("cxx")) {
       GetCanvas()->SaveSource(psname, "");
       return;
    }
 
    //==============Save pad/canvas as a root file===============================
-   if (!title && strstr(opt,"root")) {
+   if (!title && opt.Contains("root")) {
       if (gDirectory) gDirectory->SaveObjectAs(this,psname.Data(),"");
       return;
    }
 
    //==============Save pad/canvas as a XML file================================
-   if (!title && strstr(opt,"xml")) {
+   if (!title && opt.Contains("xml")) {
       // Plugin XML driver
       if (gDirectory) gDirectory->SaveObjectAs(this,psname.Data(),"");
       return;
    }
 
    //==============Save pad/canvas as a JSON file================================
-   if (!title && strstr(opt,"json")) {
+   if (!title && opt.Contains("json")) {
       if (gDirectory) gDirectory->SaveObjectAs(this,psname.Data(),"");
       return;
    }
 
    //==============Save pad/canvas as a SVG file================================
-   if (!title && strstr(opt,"svg")) {
+   if (gtype == TImage::kSvg) {
       gVirtualPS = (TVirtualPS*)gROOT->GetListOfSpecials()->FindObject(psname);
 
       Bool_t noScreen = kFALSE, wasModified = IsModified();
@@ -5162,7 +5133,7 @@ void TPad::Print(const char *filename, Option_t *option)
    }
 
    //==============Save pad/canvas as a TeX file================================
-   if (!title && (strstr(opt,"tex") || strstr(opt,"Standalone"))) {
+   if (!title && (opt.Contains("tex") || opt.Contains("Standalone"))) {
       gVirtualPS = (TVirtualPS*)gROOT->GetListOfSpecials()->FindObject(psname);
 
       Bool_t noScreen = kFALSE, wasModified = IsModified();
@@ -5253,7 +5224,7 @@ void TPad::Print(const char *filename, Option_t *option)
    if (!gVirtualPS || mustOpen) {
 
       const char *pluginName = "ps"; // Plugin Postscript driver
-      if (strstr(opt,"pdf") || title || strstr(opt,"EmbedFonts"))
+      if (opt.Contains("pdf") || title || opt.Contains("EmbedFonts"))
          pluginName = "pdf";
       else if (image)
          pluginName = "image"; // Plugin TImageDump driver
@@ -5278,7 +5249,7 @@ void TPad::Print(const char *filename, Option_t *option)
       if (gVirtualPS)
          gVirtualPS->SetBit(kPrintingPS);
       if (!copenb) {
-         if (!strstr(opt,"pdf") || image) {
+         if (!opt.Contains("pdf") || image) {
             if (gVirtualPS) gVirtualPS->NewPage();
          }
          Paint();
@@ -5306,8 +5277,8 @@ void TPad::Print(const char *filename, Option_t *option)
       }
       const Ssiz_t titlePos = opt.Index("Title:");
       if (titlePos != kNPOS) {
-         gVirtualPS->SetTitle(opt.Data()+titlePos+6);
-         opt.Replace(titlePos,opt.Length(),"pdf");
+         gVirtualPS->SetTitle(opt.Data() + titlePos + 6);
+         opt.Replace(titlePos, opt.Length(), "pdf");
       } else if (!ccloseb) {
          gVirtualPS->SetTitle("PDF");
       }
@@ -5326,9 +5297,9 @@ void TPad::Print(const char *filename, Option_t *option)
    if (wasModified && !IsBatch())
       Modified(kTRUE);
 
-   if (strstr(opt,"Preview"))
+   if (opt.Contains("Preview"))
       gSystem->Exec(TString::Format("epstool --quiet -t6p %s %s", psname.Data(), psname.Data()).Data());
-   if (strstr(opt,"EmbedFonts")) {
+   if (opt.Contains("EmbedFonts")) {
       gSystem->Exec(TString::Format("gs -quiet -dSAFER -dNOPLATFONTS -dNOPAUSE -dBATCH -sDEVICE=pdfwrite -dCompatibilityLevel=1.4 -dPDFSETTINGS=/printer -dCompatibilityLevel=1.4 -dMaxSubsetPct=100 -dSubsetFonts=true -dEmbedAllFonts=true -sOutputFile=pdf_temp.pdf -f %s",
                           psname.Data()).Data());
       gSystem->Rename("pdf_temp.pdf", psname.Data());
@@ -5676,7 +5647,7 @@ void TPad::ResizePad(Option_t *option)
    Double_t pyrange = -fAbsHNDC*wh;
 
    // Linear X axis
-   Double_t rounding = 0.; // was used before to adjust somehow wrong int trunctation by coordiantes transformation
+   Double_t rounding = 0.; // was used before to adjust somehow wrong int truncation by coordinates transformation
    Double_t xrange  = fX2 - fX1;
    fXtoAbsPixelk = rounding + pxlow - pxrange*fX1/xrange;      //origin at left
    fXtoPixelk = rounding +  -pxrange*fX1/xrange;
@@ -5822,17 +5793,11 @@ void TPad::SaveAs(const char *filename, Option_t * /*option*/) const
       ((TPad*)this)->Print(psname,"xml");
    else if (psname.EndsWith(".json"))
       ((TPad*)this)->Print(psname,"json");
+   else if (psname.EndsWith(".html"))
+      ((TPad*)this)->Print(psname,"html");
    else if (psname.EndsWith(".eps"))
       ((TPad*)this)->Print(psname,"eps");
-   else if (psname.EndsWith(".pdf"))
-      ((TPad*)this)->Print(psname,"pdf");
-   else if (psname.EndsWith(".pdf["))
-      ((TPad*)this)->Print(psname,"pdf");
-   else if (psname.EndsWith(".pdf]"))
-      ((TPad*)this)->Print(psname,"pdf");
-   else if (psname.EndsWith(".pdf("))
-      ((TPad*)this)->Print(psname,"pdf");
-   else if (psname.EndsWith(".pdf)"))
+   else if (psname.EndsWith(".pdf") || psname.EndsWith(".pdf[") || psname.EndsWith(".pdf]") || psname.EndsWith(".pdf("))
       ((TPad*)this)->Print(psname,"pdf");
    else if (psname.EndsWith(".svg"))
       ((TPad*)this)->Print(psname,"svg");
@@ -5842,9 +5807,7 @@ void TPad::SaveAs(const char *filename, Option_t * /*option*/) const
       ((TPad*)this)->Print(psname,"xpm");
    else if (psname.EndsWith(".png"))
       ((TPad*)this)->Print(psname,"png");
-   else if (psname.EndsWith(".jpg"))
-      ((TPad*)this)->Print(psname,"jpg");
-   else if (psname.EndsWith(".jpeg"))
+   else if (psname.EndsWith(".jpg") || psname.EndsWith(".jpeg"))
       ((TPad*)this)->Print(psname,"jpg");
    else if (psname.EndsWith(".bmp"))
       ((TPad*)this)->Print(psname,"bmp");

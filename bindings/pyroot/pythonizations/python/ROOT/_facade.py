@@ -35,7 +35,7 @@ class _gROOTWrapper(object):
         return gROOT
 
     def __getattr__(self, name):
-        if name != "SetBatch" and self._facade.__dict__["gROOT"] != self._gROOT:
+        if name != "SetBatch" and self._facade.__dict__["gROOT"] is not self._gROOT:
             self._facade._finalSetup()
         return getattr(self._gROOT, name)
 
@@ -234,30 +234,6 @@ class ROOTFacade(types.ModuleType):
                 return res
         raise AttributeError("Failed to get attribute {} from ROOT".format(name))
 
-    def _register_converters_and_executors(self):
-        converter_aliases = {
-            "Float16_t": "float",
-            "const Float16_t&": "const float&",
-            "Double32_t": "double",
-            "Double32_t&": "double&",
-            "const Double32_t&": "const double&",
-        }
-
-        executor_aliases = {
-            "Float16_t": "float",
-            "Float16_t&": "float&",
-            "Double32_t": "double",
-            "Double32_t&": "double&",
-        }
-
-        from ROOT.libROOTPythonizations import CPyCppyyRegisterConverterAlias, CPyCppyyRegisterExecutorAlias
-
-        for name, target in converter_aliases.items():
-            CPyCppyyRegisterConverterAlias(name, target)
-
-        for name, target in executor_aliases.items():
-            CPyCppyyRegisterExecutorAlias(name, target)
-
     def _finalSetup(self):
         """
         Perform the final ROOT initialization.
@@ -304,7 +280,15 @@ class ROOTFacade(types.ModuleType):
         self.__dict__["gROOT"] = self._cppyy.gbl.ROOT.GetROOT()
 
         # Make sure the interpreter is initialized once gROOT has been initialized
-        self._cppyy.gbl.TInterpreter.Instance()
+        self.__dict__["gInterpreter"] = self._cppyy.gbl.TInterpreter.Instance()
+
+        # Release the GIL on the heavy TInterpreter functions. This lets
+        # background Python threads make progress - in particular, JupyROOT's
+        # StreamCapture polling thread can drain stdout/stderr live to the
+        # notebook frontend instead of waiting for the cell to finish.
+        TInterpreter = self._cppyy.gbl.TInterpreter
+        for name in ("ProcessLine", "ProcessLineSynch", "Declare", "LoadFile", "LoadMacro", "ExecuteMacro"):
+            getattr(TInterpreter, name).__release_gil__ = True
 
         # Release the GIL on the heavy TInterpreter functions. This lets
         # background Python threads make progress - in particular, JupyROOT's
@@ -331,9 +315,6 @@ class ROOTFacade(types.ModuleType):
         # Redirect lookups to cppyy's global namespace
         self.__class__.__getattr__ = self._fallback_getattr
         self.__class__.__setattr__ = lambda self, name, val: setattr(self._cppyy.gbl, name, val)
-
-        # Register custom converters and executors
-        self._register_converters_and_executors()
 
         # Run rootlogon if exists
         self._run_rootlogon()
@@ -564,14 +545,6 @@ class ROOTFacade(types.ModuleType):
             # This line is needed to import the pythonizations in _tmva directory.
             # The comment suppresses linter errors about unused imports.
             from ._pythonization import _tmva  # noqa: F401
-            from ._pythonization._tmva._rtensor import _AsRTensor
-            from ._pythonization._tmva._sofie._parser._keras.parser import PyKeras
-            from ._pythonization._tmva._tree_inference import SaveXGBoost
-
-            setattr(ns.Experimental.SOFIE, "PyKeras", PyKeras)
-
-            ns.Experimental.AsRTensor = _AsRTensor
-            ns.Experimental.SaveXGBoost = SaveXGBoost
         except ImportError:
             # _tmva submodule not available (expected for tmva=OFF)
             pass
@@ -601,14 +574,6 @@ class ROOTFacade(types.ModuleType):
 
         # Return something as it is a property function
         return self
-
-    # Get TPyDispatcher for programming GUI callbacks
-    @property
-    def TPyDispatcher(self):
-        self._cppyy.include("ROOT/TPyDispatcher.h")
-        tpd = self._cppyy.gbl.TPyDispatcher
-        type(self).TPyDispatcher = tpd
-        return tpd
 
     # Create the uhi namespace
     @property

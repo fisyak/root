@@ -31,31 +31,6 @@ to the requester. The actual work is done via the TSystem class
 #include "TROOT.h"
 #include "TError.h"
 #include <string>
-#include "TVirtualMutex.h"
-
-// Hook to server authentication wrapper
-ROOT::Deprecated::SrvAuth_t TServerSocket::fgSrvAuthHook = 0;
-ROOT::Deprecated::SrvClup_t TServerSocket::fgSrvAuthClupHook = 0;
-
-// Defaul options for accept
-UChar_t TServerSocket::fgAcceptOpt = ROOT::Deprecated::kSrvNoAuth;
-
-TVirtualMutex *gSrvAuthenticateMutex = 0;
-
-
-////////////////////////////////////////////////////////////////////////////////
-/// Kind of macro to parse input options
-/// Modify opt according to modifier mod.
-
-static void SetAuthOpt(UChar_t &opt, UChar_t mod)
-{
-   R__LOCKGUARD2(gSrvAuthenticateMutex);
-
-   if (!mod) return;
-
-   if ((mod & ROOT::Deprecated::kSrvAuth))   opt |= ROOT::Deprecated::kSrvAuth;
-   if ((mod & ROOT::Deprecated::kSrvNoAuth)) opt &= ~ROOT::Deprecated::kSrvAuth;
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Create a server socket object for a named service. Set reuse to true
@@ -85,9 +60,6 @@ TServerSocket::TServerSocket(const char *service, Bool_t reuse, Int_t backlog,
    R__ASSERT(gSystem);
 
    SetName("ServerSocket");
-
-   fSecContext = 0;
-   fSecContexts = new TList;
 
    // If this is a local path, try announcing a UNIX socket service
    ResetBit(TSocket::kIsUnix);
@@ -151,8 +123,6 @@ TServerSocket::TServerSocket(Int_t port, Bool_t reuse, Int_t backlog, Int_t tcpw
 
    SetName("ServerSocket");
 
-   fSecContext = 0;
-   fSecContexts = new TList;
    fService = gSystem->GetServiceByPort(port);
    SetTitle(fService);
 
@@ -164,22 +134,10 @@ TServerSocket::TServerSocket(Int_t port, Bool_t reuse, Int_t backlog, Int_t tcpw
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Destructor: cleanup authentication stuff (if any) and close
+/// Destructor: close connection
 
 TServerSocket::~TServerSocket()
 {
-   R__LOCKGUARD2(gSrvAuthenticateMutex);
-   if (fSecContexts) {
-      if (fgSrvAuthClupHook) {
-         // Cleanup the security contexts
-         (*fgSrvAuthClupHook)(fSecContexts);
-      }
-      // Remove the list
-      fSecContexts->Delete();
-      SafeDelete(fSecContexts);
-      fSecContexts = 0;
-   }
-
    Close();
 }
 
@@ -193,8 +151,9 @@ TServerSocket::~TServerSocket()
 /// any open sockets are properly closed on program termination.
 /// In case of error 0 is returned and in case non-blocking I/O is
 /// enabled and no connections are available -1 is returned.
+/// Note: opt used to pass authentication options but is currently unused.
 
-TSocket *TServerSocket::Accept(UChar_t opt)
+TSocket *TServerSocket::Accept(UChar_t /* opt */)
 {
    if (fSocket == -1) { return 0; }
 
@@ -204,27 +163,13 @@ TSocket *TServerSocket::Accept(UChar_t opt)
    if (soc == -1) { delete socket; return 0; }
    if (soc == -2) { delete socket; return (TSocket*) -1; }
 
-   // Parse Opt
-   UChar_t acceptOpt = fgAcceptOpt;
-   SetAuthOpt(acceptOpt, opt);
-   Bool_t auth = (Bool_t)(acceptOpt & ROOT::Deprecated::kSrvAuth);
-
    socket->fSocket  = soc;
-   socket->fSecContext = 0;
    socket->fService = fService;
    if (!TestBit(TSocket::kIsUnix))
       socket->fAddress = gSystem->GetPeerName(socket->fSocket);
    if (socket->fSocket >= 0) {
       R__LOCKGUARD(gROOTMutex);
       gROOT->GetListOfSockets()->Add(socket);
-   }
-
-   // Perform authentication, if required
-   if (auth) {
-      if (!Authenticate(socket)) {
-         delete socket;
-         socket = 0;
-      }
    }
 
    return socket;
@@ -256,107 +201,4 @@ Int_t TServerSocket::GetLocalPort()
       return fAddress.GetPort();
    }
    return -1;
-}
-
-
-////////////////////////////////////////////////////////////////////////////////
-/// Return default options for Accept
-
-UChar_t TServerSocket::GetAcceptOptions()
-{
-   return fgAcceptOpt;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Set default options for Accept according to modifier 'mod'.
-/// Use:
-///   kSrvAuth                 require client authentication
-///   kSrvNoAuth               do not require client authentication
-
-void TServerSocket::SetAcceptOptions(UChar_t mod)
-{
-   SetAuthOpt(fgAcceptOpt, mod);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Print default options for Accept.
-
-void TServerSocket::ShowAcceptOptions()
-{
-   ::Info("ShowAcceptOptions", "Use authentication: %s", (fgAcceptOpt & ROOT::Deprecated::kSrvAuth) ? "yes" : "no");
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Check authentication request from the client on new
-/// open connection
-
-Bool_t TServerSocket::Authenticate(TSocket *sock)
-{
-   if (!fgSrvAuthHook) {
-      R__LOCKGUARD2(gSrvAuthenticateMutex);
-
-      // Load libraries needed for (server) authentication ...
-      TString srvlib = "libSrvAuth";
-      char *p = 0;
-      // The generic one
-      if ((p = gSystem->DynamicPathName(srvlib, kTRUE))) {
-         delete[] p;
-         if (gSystem->Load(srvlib) == -1) {
-            Error("Authenticate", "can't load %s",srvlib.Data());
-            return kFALSE;
-         }
-      } else {
-         Error("Authenticate", "can't locate %s",srvlib.Data());
-         return kFALSE;
-      }
-      //
-      // Locate SrvAuthenticate
-      Func_t f = gSystem->DynFindSymbol(srvlib,"SrvAuthenticate");
-      if (f)
-         fgSrvAuthHook = (ROOT::Deprecated::SrvAuth_t)(f);
-      else {
-         Error("Authenticate", "can't find SrvAuthenticate");
-         return kFALSE;
-      }
-      //
-      // Locate SrvAuthCleanup
-      f = gSystem->DynFindSymbol(srvlib,"SrvAuthCleanup");
-      if (f)
-         fgSrvAuthClupHook = (ROOT::Deprecated::SrvClup_t)(f);
-      else {
-         Warning("Authenticate", "can't find SrvAuthCleanup");
-      }
-   }
-
-   TString confdir = TROOT::GetRootSys();
-   if (!confdir.Length()) {
-      Error("Authenticate", "config dir undefined");
-      return kFALSE;
-   }
-
-   // dir for temporary files
-   TString tmpdir = TString(gSystem->TempDirectory());
-   if (gSystem->AccessPathName(tmpdir, kWritePermission))
-      tmpdir = TString("/tmp");
-
-   // Get Host name
-   TString openhost(sock->GetInetAddress().GetHostName());
-   if (gDebug > 2)
-      Info("Authenticate","OpenHost = %s", openhost.Data());
-
-   // Run Authentication now
-   std::string user;
-   Int_t meth = -1;
-   Int_t auth = 0;
-   Int_t type = 0;
-   std::string ctkn = "";
-   if (fgSrvAuthHook)
-      auth = (*fgSrvAuthHook)(sock, confdir, tmpdir, user,
-                              meth, type, ctkn, fSecContexts);
-
-   if (gDebug > 2)
-      Info("Authenticate","auth = %d, type= %d, ctkn= %s",
-            auth, type, ctkn.c_str());
-
-   return auth;
 }

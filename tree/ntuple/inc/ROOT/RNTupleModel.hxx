@@ -1,5 +1,4 @@
 /// \file ROOT/RNTupleModel.hxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2018-10-04
 
@@ -214,8 +213,8 @@ public:
    /// Creates a "bare model", i.e. an RNTupleModel with no default entry, with the given field zero.
    static std::unique_ptr<RNTupleModel> CreateBare(std::unique_ptr<ROOT::RFieldZero> fieldZero);
 
-   /// Creates a new field given a `name` or `{name, description}` pair and a
-   /// corresponding, default-constructed value that is managed by a shared pointer.
+   /// Given a `name` and an optional description, creates a new field with a
+   /// corresponding default-constructed value that is managed by a shared pointer.
    ///
    /// **Example: create some fields and fill an %RNTuple**
    /// ~~~ {.cpp}
@@ -315,7 +314,7 @@ public:
    /// ~~~
    ///
    /// Creating projections for fields containing `std::variant` or fixed-size arrays is unsupported.
-   RResult<void> AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, FieldMappingFunc_t mapping);
+   RResult<void> AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, const FieldMappingFunc_t &mapping);
 
    /// Transitions an RNTupleModel from the *building* state to the *frozen* state, disabling adding additional fields
    /// and enabling creating entries from it. Freezing an already-frozen model is a no-op. Throws an RException if the
@@ -419,7 +418,7 @@ struct RNTupleModelChangeset {
 
    /// \see RNTupleModel::AddProjectedField()
    ROOT::RResult<void>
-   AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, RNTupleModel::FieldMappingFunc_t mapping);
+   AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, const RNTupleModel::FieldMappingFunc_t &mapping);
 };
 
 } // namespace Internal
@@ -460,7 +459,7 @@ public:
    void AddField(std::unique_ptr<ROOT::RFieldBase> field, std::string_view parentName = "");
 
    /// \see RNTupleModel::AddProjectedField()
-   RResult<void> AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, FieldMappingFunc_t mapping);
+   RResult<void> AddProjectedField(std::unique_ptr<ROOT::RFieldBase> field, const FieldMappingFunc_t &mapping);
 };
 
 } // namespace ROOT

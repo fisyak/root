@@ -1,6 +1,7 @@
 #include <ROOT/RError.hxx>
 #include <ROOT/RField.hxx>
 #include <ROOT/RFieldUtils.hxx>
+#include <ROOT/RFieldVisitor.hxx>
 #include <ROOT/RNTupleModel.hxx>
 #include <ROOT/RNTupleReader.hxx>
 #include <ROOT/RNTupleView.hxx>
@@ -15,12 +16,11 @@
 #include <TVirtualStreamerInfo.h>
 
 #include <memory>
+#include <sstream>
 #include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-
-using ROOT::Experimental::RSoAField;
 
 TEST(RNTuple, SoADict)
 {
@@ -43,87 +43,74 @@ TEST(RNTuple, SoADict)
 
 TEST(RNTuple, SoACheck)
 {
-   ROOT::TestSupport::CheckDiagsRAII diagRAII;
-   diagRAII.requiredDiag(kWarning, "[ROOT.NTuple]", "The SoA field is experimental and still under development.",
-                         true /* matchFullMessage */);
-
    try {
-      auto f = std::make_unique<RSoAField>("f", "Record");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "Record");
       FAIL() << "creating SoA field for untagged class should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("not marked with the rntupleSoARecord dictionary option"));
    }
 
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoAUnknownRecord");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoAUnknownRecord");
       FAIL() << "creating SoA field with unknown underlying record type should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("invalid record type of SoA field SoAUnknownRecord"));
    }
 
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoAVersionMismatch");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoAVersionMismatch");
       FAIL() << "creating SoA field with a class version different from the underlying record type's should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("version mismatch between SoA type and underlying record type"));
    }
 
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoAOnDerivedRecord");
-      FAIL() << "creating SoA field on derived record should fail";
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoAUnversioned");
+      FAIL() << "creating unversioned SoA field should fail";
    } catch (const ROOT::RException &e) {
-      EXPECT_THAT(e.what(), ::testing::HasSubstr("SoA fields with inheritance are currently unsupported"));
-   }
-   try {
-      auto f = std::make_unique<RSoAField>("f", "SoADerivedOnBaseRecord");
-      FAIL() << "creating a derived SoA field should fail";
-   } catch (const ROOT::RException &e) {
-      EXPECT_THAT(e.what(), ::testing::HasSubstr("SoA fields with inheritance are currently unsupported"));
-   }
-   {
-      EXPECT_NO_THROW(auto f = std::make_unique<RSoAField>("f", "SoABase"));
+      EXPECT_THAT(e.what(), ::testing::HasSubstr("is transient or unversioned"));
    }
 
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoASimpleBadArray");
-      FAIL() << "creating SoA field with arrays fail";
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimpleBadArray");
+      FAIL() << "creating SoA field with arrays should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("unsupported array type in SoA class: fY"));
    }
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoASimpleBadType");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimpleBadType");
       FAIL() << "creating SoA field with vectors instead of RVecs should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("invalid field type in SoA class: std::vector<float>"));
    }
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoASimpleUnexpectedMember");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimpleUnexpectedMember");
       FAIL() << "creating SoA field with an unexpected member should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("unexpected SoA member: fZ"));
    }
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoASimpleMissingMember");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimpleMissingMember");
       FAIL() << "creating SoA field with a missing member should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("missing SoA members"));
    }
    try {
-      auto f = std::make_unique<RSoAField>("f", "SoASimpleWrongMember");
+      auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimpleWrongMember");
       FAIL() << "creating SoA field with a member of wrong type should fail";
    } catch (const ROOT::RException &e) {
       EXPECT_THAT(e.what(), ::testing::HasSubstr("SoA member type mismatch: fY (double [Double32_t] vs. float)"));
    }
 
    {
-      EXPECT_NO_THROW(auto f = std::make_unique<RSoAField>("f", "SoASimple"));
+      EXPECT_NO_THROW(auto f = std::make_unique<ROOT::RSoAField>("f", "SoASimple"));
    }
 
    try {
       auto f = std::make_unique<ROOT::RField<SoA>>("f");
       FAIL() << "creating an RClassField on a SoA type should fail";
    } catch (const ROOT::RException &e) {
-      EXPECT_THAT(e.what(), ::testing::HasSubstr("SoA is a SoA field and connot be used through RClassField"));
+      EXPECT_THAT(e.what(), ::testing::HasSubstr("SoA is a SoA field and cannot be used through RClassField"));
    }
 }
 
@@ -133,7 +120,7 @@ TEST(RNTuple, SoADescriptor)
 
    {
       auto model = ROOT::RNTupleModel::Create();
-      auto f1 = std::make_unique<RSoAField>("f1", "SoA");
+      auto f1 = std::make_unique<ROOT::RSoAField>("f1", "SoA");
       EXPECT_TRUE(f1->GetTraits() & ROOT::RFieldBase::kTraitSoACollection);
       model->AddField(std::move(f1));
       auto f2 = ROOT::RFieldBase::Create("f2", "SoA").Unwrap();
@@ -169,7 +156,7 @@ TEST(RNTuple, SoAStreamerInfo)
    ROOT::TestSupport::FileRaii fileGuard("test_ntuple_soa_streamer_info.root");
 
    auto model = ROOT::RNTupleModel::Create();
-   model->AddField(std::make_unique<ROOT::Experimental::RSoAField>("f", "SoASimple"));
+   model->AddField(std::make_unique<ROOT::RSoAField>("f", "SoASimple"));
    auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
    writer.reset();
 
@@ -183,7 +170,7 @@ TEST(RNTuple, SoAEmpty)
 
    {
       auto model = ROOT::RNTupleModel::Create();
-      model->AddField(std::make_unique<RSoAField>("f", "SoA"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("f", "SoA"));
       auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
       writer->Fill();
       writer->CommitCluster();
@@ -205,7 +192,7 @@ TEST(RNTuple, SoASimple)
 
    {
       auto model = ROOT::RNTupleModel::Create();
-      model->AddField(std::make_unique<RSoAField>("f", "SoASimple"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("f", "SoASimple"));
       auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
       auto soa = writer->GetModel().GetDefaultEntry().GetPtr<SoASimple>("f");
       soa->fX.push_back(1.0);
@@ -249,7 +236,7 @@ TEST(RNTuple, SoASimpleSwapped)
 
    {
       auto model = ROOT::RNTupleModel::Create();
-      model->AddField(std::make_unique<RSoAField>("f", "SoASimpleSwapped"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("f", "SoASimpleSwapped"));
       auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
       auto soa = writer->GetModel().GetDefaultEntry().GetPtr<SoASimpleSwapped>("f");
       soa->fX.push_back(1.0);
@@ -263,4 +250,478 @@ TEST(RNTuple, SoASimpleSwapped)
    EXPECT_EQ(1u, v(0).size());
    EXPECT_FLOAT_EQ(1.0, v(0).at(0).fX);
    EXPECT_FLOAT_EQ(2.0, v(0).at(0).fY);
+}
+
+TEST(RNTuple, SoABasicWriteRead)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_write_read.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("simple", "SoASimple"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("empty", "SoA"));
+
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      auto simpleSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoASimple>("simple");
+      auto emptySoA = writer->GetModel().GetDefaultEntry().GetPtr<SoA>("empty");
+
+      simpleSoA->fX.push_back(1.0);
+      simpleSoA->fY.push_back(2.0);
+      writer->Fill();
+      writer->CommitCluster();
+
+      simpleSoA->fX.clear();
+      simpleSoA->fY.clear();
+      writer->Fill();
+
+      simpleSoA->fX.push_back(3.0);
+      simpleSoA->fY.push_back(4.0);
+      simpleSoA->fX.push_back(5.0);
+      simpleSoA->fY.push_back(6.0);
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   EXPECT_EQ(3u, reader->GetNEntries());
+   auto simpleSoA = reader->GetModel().GetDefaultEntry().GetPtr<SoASimple>("simple");
+
+   reader->LoadEntry(0);
+   EXPECT_EQ(1U, simpleSoA->fX.size());
+   EXPECT_EQ(1U, simpleSoA->fY.size());
+   EXPECT_FLOAT_EQ(1.0, simpleSoA->fX[0]);
+   EXPECT_FLOAT_EQ(2.0, simpleSoA->fY[0]);
+
+   reader->LoadEntry(1);
+   EXPECT_TRUE(simpleSoA->fX.empty());
+   EXPECT_TRUE(simpleSoA->fY.empty());
+
+   reader->LoadEntry(2);
+   EXPECT_EQ(2U, simpleSoA->fX.size());
+   EXPECT_EQ(2U, simpleSoA->fY.size());
+   EXPECT_FLOAT_EQ(3.0, simpleSoA->fX[0]);
+   EXPECT_FLOAT_EQ(4.0, simpleSoA->fY[0]);
+   EXPECT_FLOAT_EQ(5.0, simpleSoA->fX[1]);
+   EXPECT_FLOAT_EQ(6.0, simpleSoA->fY[1]);
+}
+
+TEST(RNTuple, SoAReadAdopted)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_read_adopted.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("simple", "SoASimple"));
+
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      auto simpleSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoASimple>("simple");
+
+      simpleSoA->fX.push_back(1.0);
+      simpleSoA->fY.push_back(2.0);
+      simpleSoA->fX.push_back(3.0);
+      simpleSoA->fY.push_back(4.0);
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   EXPECT_EQ(1u, reader->GetNEntries());
+
+   auto viewSize = reader->GetView<ROOT::RNTupleCardinality<std::uint64_t>>("simple");
+   EXPECT_EQ(2u, viewSize(0));
+
+   float x[2] = {.0, .0};
+   float y[2] = {.0, .0};
+   SoASimple soa;
+   soa.fX = ROOT::RVec<float>(x, 2);
+   soa.fY = ROOT::RVec<float>(y, 2);
+   auto viewSoA = reader->GetView("simple", &soa, "SoASimple");
+   viewSoA(0);
+   EXPECT_FLOAT_EQ(1.0, x[0]);
+   EXPECT_FLOAT_EQ(2.0, y[0]);
+   EXPECT_FLOAT_EQ(3.0, x[1]);
+   EXPECT_FLOAT_EQ(4.0, y[1]);
+}
+
+TEST(RNTuple, SoAReadComplex)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_read_complex.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("complex", "SoAComplex"));
+
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      auto complexSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoAComplex>("complex");
+
+      complexSoA->fA.resize(2);
+      writer->Fill();
+      complexSoA->fA.clear();
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   EXPECT_EQ(2u, reader->GetNEntries());
+
+   auto complexSoA = reader->GetModel().GetDefaultEntry().GetPtr<SoAComplex>("complex");
+   ComplexMember::gNCallConstructor = 0;
+   ComplexMember::gNCallDestructor = 0;
+
+   reader->LoadEntry(0);
+   EXPECT_EQ(2U, complexSoA->fA.size());
+   EXPECT_EQ(2, ComplexMember::gNCallConstructor);
+   EXPECT_EQ(0, ComplexMember::gNCallDestructor);
+
+   reader->LoadEntry(1);
+   EXPECT_TRUE(complexSoA->fA.empty());
+   EXPECT_EQ(2, ComplexMember::gNCallConstructor);
+   EXPECT_EQ(2, ComplexMember::gNCallDestructor);
+}
+
+TEST(RNTuple, SoAFromVector)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_from_vector.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      auto v = model->MakeField<std::vector<RecordSimple>>("simple");
+
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      v->emplace_back(RecordSimple{1.0, 2.0});
+      v->emplace_back(RecordSimple{3.0, 4.0});
+
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   SoASimple soa;
+
+   std::ostringstream os;
+   reader->Show(0, os);
+   // clang-format off
+   std::string expected{
+R"({
+  "simple": [{"fX": 1, "fY": 2}, {"fX": 3, "fY": 4}]
+}
+)"};
+   // clang-format on
+   EXPECT_EQ(expected, os.str());
+}
+
+TEST(RNTuple, SoAShow)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_show.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("simple", "SoASimple"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("empty", "SoA"));
+
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      auto simpleSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoASimple>("simple");
+      auto emptySoA = writer->GetModel().GetDefaultEntry().GetPtr<SoA>("empty");
+
+      simpleSoA->fX.push_back(1.0);
+      simpleSoA->fY.push_back(2.0);
+      simpleSoA->fX.push_back(3.0);
+      simpleSoA->fY.push_back(4.0);
+      writer->Fill();
+
+      simpleSoA->fX.clear();
+      simpleSoA->fY.clear();
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+
+   std::ostringstream os;
+   reader->Show(0, os);
+   reader->Show(1, os);
+
+   // clang-format off
+   std::string expected{
+R"({
+  "simple": {
+    "fX": [1, 3],
+    "fY": [2, 4]
+  },
+  "empty": {  }
+}
+{
+  "simple": {
+    "fX": [],
+    "fY": []
+  },
+  "empty": {  }
+}
+)" };
+   // clang-format on
+   EXPECT_EQ(expected, os.str());
+}
+
+TEST(RNTuple, SoANested)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_nested.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      try {
+         model->AddField(std::make_unique<ROOT::RSoAField>("dot", "SoADotBadNestedType"));
+         FAIL() << "SoADotBadNestedType should fail";
+      } catch (const ROOT::RException &e) {
+         EXPECT_THAT(e.what(), testing::HasSubstr("nested SoA field fProperties [SoA] does not match underlying type "
+                                                  "RecordProperties"));
+      }
+
+      model->AddField(std::make_unique<ROOT::RSoAField>("dot", "SoADot"));
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      auto dotSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoADot>("dot");
+      dotSoA->fX = {1.0, 2.0};
+      dotSoA->fY = {3.0, 4.0};
+      dotSoA->fProperties.fColor = {5, 6};
+      dotSoA->fProperties.fSize = {7.0, 8.0};
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+
+   std::ostringstream os;
+   reader->Show(0, os);
+
+   // clang-format off
+   std::string expected{
+R"({
+  "dot": {
+    "fX": [1, 2],
+    "fY": [3, 4],
+    "fProperties": {
+      "fColor": [5, 6],
+      "fSize": [7, 8]
+    }
+  }
+}
+)" };
+   // clang-format on
+   EXPECT_EQ(expected, os.str());
+}
+
+TEST(RNTuple, SoADerived)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_derived.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+
+      try {
+         model->AddField(std::make_unique<ROOT::RSoAField>("x", "SoADerivedFail1"));
+         FAIL() << "SoADerivedFail1 should fail";
+      } catch (const ROOT::RException &e) {
+         EXPECT_THAT(e.what(),
+                     testing::HasSubstr("inheritance of SoA class x does not match its underlying record type"));
+      }
+      try {
+         model->AddField(std::make_unique<ROOT::RSoAField>("x", "SoADerivedFail2"));
+         FAIL() << "SoADerivedFail2 should fail";
+      } catch (const ROOT::RException &e) {
+         EXPECT_THAT(e.what(), testing::HasSubstr("missing SoA members"));
+      }
+
+      model->AddField(std::make_unique<ROOT::RSoAField>("derived", "SoADerived"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("multi", "SoADerivedMulti"));
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+
+      auto derivedSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoADerived>("derived");
+      derivedSoA->fBase = {1.0, 2.0};
+      derivedSoA->fDerived = {3.0, 4.0};
+
+      auto derivedMultiSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoADerivedMulti>("multi");
+      derivedMultiSoA->fBase = {5.0, 6.0};
+      derivedMultiSoA->fDerived = {7.0, 8.0};
+      derivedMultiSoA->fX = {9.0, 10.0};
+      derivedMultiSoA->fY = {11.0, 12.0};
+      derivedMultiSoA->fProperties.fColor = {13, 14};
+      derivedMultiSoA->fProperties.fSize = {15.0, 16.0};
+      derivedMultiSoA->fMulti = {17.0, 18.0};
+
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+
+   std::ostringstream os;
+   reader->Show(0, os);
+
+   // clang-format off
+   std::string expected{
+R"({
+  "derived": {
+    ":_0": {
+      "fBase": [1, 2]
+    },
+    "fDerived": [3, 4]
+  },
+  "multi": {
+    ":_0": {
+      ":_0": {
+        "fBase": [5, 6]
+      },
+      "fDerived": [7, 8]
+    },
+    ":_1": {
+      "fX": [9, 10],
+      "fY": [11, 12],
+      "fProperties": {
+        "fColor": [13, 14],
+        "fSize": [15, 16]
+      }
+    },
+    "fMulti": [17, 18]
+  }
+}
+)" };
+   // clang-format on
+   EXPECT_EQ(expected, os.str());
+}
+
+TEST(RNTuple, SoARename)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_rename.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+
+      model->AddField(std::make_unique<ROOT::RSoAField>("leaf", "SoALeafOld"));
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+
+      auto leafSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoALeafOld>("leaf");
+      leafSoA->fBase = {1.0, 2.0};
+      leafSoA->fIntermediate = {3.0, 4.0};
+      leafSoA->fLeaf = {5.0, 6.0};
+
+      writer->Fill();
+   }
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("leaf", "SoALeafNew"));
+      auto reader = ROOT::RNTupleReader::Open(std::move(model), "ntpl", fileGuard.GetPath());
+
+      // We cannot use "Show()" because that will reconstruct the original model as a display model, it will not
+      // use the imposed model.
+
+      auto leafSoA = reader->GetModel().GetDefaultEntry().GetPtr<SoALeafNew>("leaf");
+      reader->LoadEntry(0);
+
+      EXPECT_EQ(2u, leafSoA->fBase.size());
+      EXPECT_EQ(2u, leafSoA->fNew.size());
+      EXPECT_EQ(2u, leafSoA->fIntermediate.size());
+      EXPECT_EQ(2u, leafSoA->fLeaf.size());
+      EXPECT_FLOAT_EQ(1.0, leafSoA->fBase[0]);
+      EXPECT_FLOAT_EQ(2.0, leafSoA->fBase[1]);
+      EXPECT_FLOAT_EQ(0.0, leafSoA->fNew[0]);
+      EXPECT_FLOAT_EQ(0.0, leafSoA->fNew[1]);
+      EXPECT_FLOAT_EQ(3.0, leafSoA->fIntermediate[0]);
+      EXPECT_FLOAT_EQ(4.0, leafSoA->fIntermediate[1]);
+      EXPECT_FLOAT_EQ(5.0, leafSoA->fLeaf[0]);
+      EXPECT_FLOAT_EQ(6.0, leafSoA->fLeaf[1]);
+   }
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("leaf", "SoALeafNewNoRenameRule"));
+      auto reader = ROOT::RNTupleReader::Open(std::move(model), "ntpl", fileGuard.GetPath());
+
+      // We cannot use "Show()" because that will reconstruct the original model as a display model, it will not
+      // use the imposed model.
+
+      auto leafSoA = reader->GetModel().GetDefaultEntry().GetPtr<SoALeafNewNoRenameRule>("leaf");
+      reader->LoadEntry(0);
+
+      EXPECT_EQ(2u, leafSoA->fBase.size());
+      EXPECT_EQ(2u, leafSoA->fNew.size());
+      EXPECT_EQ(2u, leafSoA->fIntermediate.size());
+      EXPECT_EQ(2u, leafSoA->fLeaf.size());
+      EXPECT_FLOAT_EQ(1.0, leafSoA->fBase[0]);
+      EXPECT_FLOAT_EQ(2.0, leafSoA->fBase[1]);
+      EXPECT_FLOAT_EQ(0.0, leafSoA->fNew[0]);
+      EXPECT_FLOAT_EQ(0.0, leafSoA->fNew[1]);
+      EXPECT_FLOAT_EQ(3.0, leafSoA->fIntermediate[0]);
+      EXPECT_FLOAT_EQ(4.0, leafSoA->fIntermediate[1]);
+      EXPECT_FLOAT_EQ(5.0, leafSoA->fLeaf[0]);
+      EXPECT_FLOAT_EQ(6.0, leafSoA->fLeaf[1]);
+   }
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+      model->AddField(std::make_unique<ROOT::RSoAField>("leaf", "SoALeafLikeNew"));
+      try {
+         auto reader = ROOT::RNTupleReader::Open(std::move(model), "ntpl", fileGuard.GetPath());
+         FAIL() << "mismatch in underlying record field should fail";
+      } catch (const ROOT::RException &e) {
+         EXPECT_THAT(e.what(), testing::HasSubstr("RecordLeafLikeNew vs. RecordLeafOld"));
+      }
+   }
+}
+
+TEST(RNTuple, SoARuleFailures)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_whole_object_rule.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+
+      model->AddField(std::make_unique<ROOT::RSoAField>("source", "SoARuleFailSource"));
+      model->AddField(std::make_unique<ROOT::RSoAField>("target", "SoARuleFailSource"));
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+
+   SoARuleFailSource source;
+   try {
+      auto viewSoASource = reader->GetView("source", &source, "SoARuleFailSource");
+   } catch (const ROOT::RException &e) {
+      EXPECT_THAT(e.what(), testing::HasSubstr("rules with sources are currently unsupported for SoA fields"));
+   }
+
+   SoARuleFailTarget target;
+   try {
+      auto viewSoASource = reader->GetView("target", &target, "SoARuleFailTarget");
+   } catch (const ROOT::RException &e) {
+      EXPECT_THAT(e.what(), testing::HasSubstr("rules with targets are currently unsupported for SoA fields"));
+   }
+}
+
+TEST(RNTuple, SoAWholeObjectRule)
+{
+   ROOT::TestSupport::FileRaii fileGuard("test_rntuple_soa_whole_object_rule.root");
+
+   {
+      auto model = ROOT::RNTupleModel::Create();
+
+      model->AddField(std::make_unique<ROOT::RSoAField>("outer", "SoAOuter"));
+      auto writer = ROOT::RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+
+      auto outerSoA = writer->GetModel().GetDefaultEntry().GetPtr<SoAOuter>("outer");
+      outerSoA->fNested.fInner = {1.0, 2.0};
+      outerSoA->fOuter = {3.0, 4.0};
+
+      writer->Fill();
+   }
+
+   auto reader = ROOT::RNTupleReader::Open("ntpl", fileGuard.GetPath());
+
+   std::ostringstream os;
+   reader->Show(0, os);
+   // clang-format off
+   std::string expected{
+R"({
+  "outer": {
+    "fOuter": [12, 16],
+    "fNested": {
+      "fInner": [2, 4]
+    }
+  }
+}
+)" };
+   // clang-format on
+   EXPECT_EQ(expected, os.str());
 }

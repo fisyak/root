@@ -35,7 +35,8 @@ if(FTGL_FOUND)
       LINK_LIBRARIES ${FTGL_LIBRARY}
       OUTPUT_VARIABLE FTGL_VERSION_API_LOG
   )
-  if (FTGL_VERSION_API)
+  # try_run cannot be used when cross-compiling
+  if (FTGL_VERSION_API AND NOT CMAKE_CROSSCOMPILING)
     try_run(RUN_RESULT COMPILE_RESULT
       "${CMAKE_BINARY_DIR}"
       "${FTGL_VERSION_SRC}"
@@ -69,4 +70,11 @@ if(FTGL_FOUND)
     endif()
   endif()
   set(FTGL_VERSION "${FTGL_VERSION}" CACHE INTERNAL "FTGL version")
+
+  if(NOT TARGET FTGL::FTGL)
+    add_library(FTGL::FTGL UNKNOWN IMPORTED)
+    set_target_properties(FTGL::FTGL PROPERTIES
+      IMPORTED_LOCATION "${FTGL_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${FTGL_INCLUDE_DIRS}")
+  endif()
 endif()

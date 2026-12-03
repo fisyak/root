@@ -57,42 +57,10 @@ if(tmva)
         ROOT/_pythonization/_tmva/_factory.py
         ROOT/_pythonization/_tmva/__init__.py
         ROOT/_pythonization/_tmva/_rbdt.py
-        ROOT/_pythonization/_tmva/_rtensor.py
-        ROOT/_pythonization/_tmva/_tree_inference.py
-        ROOT/_pythonization/_tmva/_utils.py
-        ROOT/_pythonization/_tmva/_gnn.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/__init__.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/parser.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/__init__.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/batchnorm.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/binary.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/concat.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/conv.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/dense.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/elu.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/flatten.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/identity.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/layernorm.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/leaky_relu.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/permute.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/pooling.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/reshape.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/relu.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/rnn.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/selu.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/sigmoid.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/softmax.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/swish.py
-        ROOT/_pythonization/_tmva/_sofie/_parser/_keras/layers/tanh.py)
+        ROOT/_pythonization/_tmva/_utils.py)
 endif()
 
 set(py_sources
-  #ROOT/JsMVA/DataLoader.py
-  #ROOT/JsMVA/Factory.py
-  #ROOT/JsMVA/JPyInterface.py
-  #ROOT/JsMVA/JsMVAMagic.py
-  #ROOT/JsMVA/OutputTransformer.py
-  #ROOT/JsMVA/__init__.py
   ROOT/_application.py
   ROOT/_asan.py
   ROOT/_facade.py
@@ -156,6 +124,7 @@ set(py_sources
   ROOT/_pythonization/_titer.py
   ROOT/_pythonization/_tobject.py
   ROOT/_pythonization/_tobjstring.py
+  ROOT/_pythonization/_tqobject.py
   ROOT/_pythonization/_tscatter.py
   ROOT/_pythonization/_tseqcollection.py
   ROOT/_pythonization/_tstring.py
@@ -172,6 +141,9 @@ set(py_sources
 )
 
 ROOT_PYTHON_PACKAGE(ROOT SOURCES ${py_sources})
+
+# Compatibility alias package: `import cppyy` resolves to cppjit.
+ROOT_PYTHON_PACKAGE(cppyy SOURCES cppyy/__init__.py)
 
 # The Python version at build time should be easy to figure out from Python, so
 # we can raise an exception if the used Python version is not compatible.

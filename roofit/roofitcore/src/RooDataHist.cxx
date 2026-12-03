@@ -44,7 +44,6 @@ See RooAbsDataHelper, rf408_RDataFrameToRooFit.C
 
 #include "RooDataHist.h"
 
-#include "Riostream.h"
 #include "RooMsgService.h"
 #include "RooDataHistSliceIter.h"
 #include "RooAbsLValue.h"
@@ -59,9 +58,8 @@ See RooAbsDataHelper, rf408_RDataFrameToRooFit.C
 #include "RooLinkedListIter.h"
 #include "RooTreeDataStore.h"
 #include "RooVectorDataStore.h"
-#include "RooTrace.h"
 #include "RooFormulaVar.h"
-#include "RooFormula.h"
+#include "RooFormulaUtils.h"
 #include "RooUniformBinning.h"
 
 #include "RooFitImplHelpers.h"
@@ -73,8 +71,10 @@ See RooAbsDataHelper, rf408_RDataFrameToRooFit.C
 #include "TH1.h"
 #include "TTree.h"
 #include "TBuffer.h"
-#include "TMath.h"
 #include "Math/Util.h"
+
+#include <string>
+#include <ostream>
 
 using std::string, std::ostream;
 
@@ -85,7 +85,6 @@ using std::string, std::ostream;
 
 RooDataHist::RooDataHist()
 {
-  TRACE_CREATE;
 }
 
 
@@ -124,7 +123,6 @@ RooDataHist::RooDataHist(RooStringView name, RooStringView title, const RooArgSe
 
   registerWeightArraysToDataStore();
 
-  TRACE_CREATE;
 }
 
 
@@ -176,7 +174,6 @@ RooDataHist::RooDataHist(RooStringView name, RooStringView title, const RooArgLi
   importTH1Set(vars, indexCat, histMap, wgt, false) ;
 
   registerWeightArraysToDataStore();
-  TRACE_CREATE;
 }
 
 
@@ -200,7 +197,6 @@ RooDataHist::RooDataHist(RooStringView name, RooStringView title, const RooArgLi
   importDHistSet(vars, indexCat, dhistMap, wgt) ;
 
   registerWeightArraysToDataStore();
-  TRACE_CREATE;
 }
 
 
@@ -230,7 +226,6 @@ RooDataHist::RooDataHist(RooStringView name, RooStringView title, const RooArgLi
   importTH1(vars,*hist,wgt, false) ;
 
   registerWeightArraysToDataStore();
-  TRACE_CREATE;
 }
 
 
@@ -368,7 +363,6 @@ RooDataHist::RooDataHist(RooStringView name, RooStringView title, const RooArgLi
   }
 
   registerWeightArraysToDataStore();
-  TRACE_CREATE;
 
 }
 
@@ -798,6 +792,17 @@ void RooDataHist::initialize(const char* binningName, bool fillTree)
       }
     }
 
+    // If the variable has no binning explicitly set (the default for a
+    // freshly-constructed RooRealVar, which reports zero bins), materialize the
+    // historical default binning. _vars holds this dataset's own clones (see
+    // RooAbsData::initializeVars, which addClone's the input variables), so this
+    // does not affect the user's original variable.
+    if (RooRealVar* rrv = dynamic_cast<RooRealVar*>(_vars[i])) {
+      if (rrv->getBins() == 0) {
+        rrv->setBinning(RooUniformBinning(rrv->getMin(), rrv->getMax(), RooAbsRealLValue::DefaultNBins));
+      }
+    }
+
     auto lvarg = dynamic_cast<RooAbsLValue*>(_vars[i]);
     assert(lvarg);
     _lvvars.push_back(lvarg);
@@ -976,7 +981,6 @@ RooDataHist::~RooDataHist()
    delete[] _binv;
 
    removeFromDir(this) ;
-  TRACE_DESTROY;
 }
 
 
@@ -1485,7 +1489,14 @@ double RooDataHist::weightInterpolated(const RooArgSet& bin, int intOrder, bool 
     double xval = realX.getVal() ;
     double yval = realY.getVal() ;
 
-    RooAbsBinning const& binningY = realY.getBinning();
+    // Use the internal binning of the y variable, not the binning of the
+    // variable passed in `bin`. The latter may be a different object than the
+    // one owned by this RooDataHist (e.g. the histogram observable clone of a
+    // RooHistPdf), with an unrelated default binning. The bin indexing below
+    // relies on `_idxMult` and `centralIdx`, which are both expressed in terms
+    // of the internal binning, so the y binning must match it too. This mirrors
+    // what calcTreeIndex() and interpolateDim() do for the other dimensions.
+    RooAbsBinning const& binningY = static_cast<RooRealVar const&>(*_vars[varInfo.realVarIdx2]).getBinning();
 
     int ybinC = binningY.binNumber(yval) ;
     int ybinLo = ybinC-intOrder/2 - ((yval<binningY.binCenter(ybinC))?1:0) ;
@@ -2123,18 +2134,18 @@ double RooDataHist::sumEntries(const char* cutSpec, const char* cutRange) const
     return sumEntries();
   } else {
 
-    // Setup RooFormulaVar for cutSpec if it is present
-    std::unique_ptr<RooFormula> select;
-    if (cutSpec) {
-      select = std::make_unique<RooFormula>("select",cutSpec,*get());
-    }
+     // Setup a formula evaluator for cutSpec if it is present
+     std::unique_ptr<RooFormulaEvaluator> select;
+     if (cutSpec) {
+        select = RooFormulaUtils::makeFormulaEvaluator("select", cutSpec, *get());
+     }
 
     // Otherwise sum the weights in the event
     ROOT::Math::KahanSum<> kahanSum;
     for (Int_t i=0; i < _arrSize; i++) {
       get(i) ;
-      if ((select && select->eval() == 0.) || (cutRange && !_vars.allInRange(cutRange)))
-          continue;
+      if ((select && RooFormulaUtils::evalFormula(*select, _vars) == 0.) || (cutRange && !_vars.allInRange(cutRange)))
+         continue;
 
       kahanSum += weight(i);
     }

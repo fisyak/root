@@ -7,15 +7,18 @@ import { getColor, addColor } from './colors.mjs';
 const prSVG = 'data:image/svg+xml;charset=utf-8,',
 /** @summary Standard prefix for JSON file context as data url
  * @private */
-      prJSON = 'data:application/json;charset=utf-8,';
+      prJSON = 'data:application/json;charset=utf-8,',
+   /** @summary Standard prefix for HTML file context as data url
+    * @private */
+      prHTML = 'data:text/html;charset=utf-8,';
 
 
 /** @summary Returns visible rect of element
   * @param {object} elem - d3.select object with element
-  * @param {string} [kind] - which size method is used
-  * @desc kind = 'bbox' use getBBox, works only with SVG
-  * kind = 'full' - full size of element, using getBoundingClientRect function
-  * kind = 'nopadding' - excludes padding area
+  * @param {string} [sizearg] - which size method is used
+  * @desc sizearg = 'bbox' use getBBox, works only with SVG
+  * sizearg = 'full' - full size of element, using getBoundingClientRect function
+  * sizearg = 'nopadding' - excludes padding area
   * With node.js can use 'width' and 'height' attributes when provided in element
   * @private */
 function getElementRect(elem, sizearg) {
@@ -81,10 +84,14 @@ function getAbsPosInCanvas(sel, pos) {
   * @return {string|Array} - converted value or array with value and actual format
   * @private */
 function floatToString(value, fmt, ret_fmt) {
-   if (!fmt)
-      fmt = '6.4g';
+   if ((fmt === true) || (fmt === 'double'))
+      fmt = settings.DoubleFormat || '10.8g';
+   else if ((fmt === false) || (fmt === 'float'))
+      fmt = settings.FloatFormat || '8.6g';
    else if (fmt === 'g')
       fmt = '7.5g';
+   else if (!fmt || !isStr(fmt))
+      fmt = '6.4g';
 
    fmt = fmt.trim();
    const len = fmt.length;
@@ -992,6 +999,6 @@ function getBoxDecorations(xx, yy, ww, hh, bmode, pww, phh) {
 }
 
 
-export { prSVG, prJSON, getElementRect, getAbsPosInCanvas, getTDatime, convertDate,
+export { prSVG, prJSON, prHTML, getElementRect, getAbsPosInCanvas, getTDatime, convertDate,
          DrawOptions, TRandom, floatToString, buildSvgCurve, compressSVG, getBoxDecorations,
          BasePainter, _loadJSDOM, makeTranslate, addHighlightStyle, svgToImage };

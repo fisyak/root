@@ -1,5 +1,4 @@
 /// \file ROOT/REntry.hxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2018-07-19
 
@@ -42,6 +41,10 @@ struct RNTupleAttrEntry;
 }
 } // namespace Experimental
 
+namespace Internal {
+class RNTupleMergeStrategySlow;
+}
+
 // clang-format off
 /**
 \class ROOT::REntry
@@ -57,6 +60,7 @@ class REntry {
    friend class RNTupleModel;
    friend class RNTupleReader;
    friend class Experimental::RNTupleAttrSetReader;
+   friend class Internal::RNTupleMergeStrategySlow;
    friend struct Experimental::Internal::RNTupleAttrEntry;
 
 private:
@@ -216,7 +220,7 @@ public:
    template <typename T>
    void BindRawPtr(std::string_view fieldName, T *rawPtr)
    {
-      BindRawPtr<void>(GetToken(fieldName), rawPtr);
+      BindRawPtr<T>(GetToken(fieldName), rawPtr);
    }
 
    /// Get the (typed) pointer to the value for the field referenced by `token`.

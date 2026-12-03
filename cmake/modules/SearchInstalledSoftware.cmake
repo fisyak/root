@@ -84,18 +84,23 @@ string(REPLACE "-Werror " "" ROOT_EXTERNAL_CXX_FLAGS "${CMAKE_CXX_FLAGS} ")
 #--- Search for packages that are absolutely necessary--------------------------
 
 #----------------------------------------------------------------------------
-# ROOT_FIND_REQUIRED_DEP(PACKAGE_NAME BUILTIN_CONFIG_OPTION)
+# ROOT_FIND_REQUIRED_DEP(PACKAGE_NAME BUILTIN_CONFIG_OPTION [MIN_REQUIRED_VERSION])
 # Search for a required dependency, unless it's meant to be a built-in.
 # A list of all missing required packages will be printed in case they could
-# not be found.
+# not be found as well as a hotfix to turn builtins ON.
 macro(ROOT_FIND_REQUIRED_DEP PACKAGE_NAME BUILTIN_CONFIG_OPTION)
   if(NOT ${BUILTIN_CONFIG_OPTION})
-    find_package(${PACKAGE_NAME})
+    set(MIN_REQUIRED_VERSION "")
+    if (${ARGC} GREATER 2) # ARGC: extra arguments + named ones
+      set(MIN_REQUIRED_VERSION ${ARGV2}) # ARGV0 and ARGV1 are named required args
+    endif()
+    find_package(${PACKAGE_NAME} ${MIN_REQUIRED_VERSION})
     if(NOT ${PACKAGE_NAME}_FOUND)
       message(SEND_ERROR "The required package ${PACKAGE_NAME} was not found. "
       "Please install it in the system (preferred), set the corresponding CMake search variable, "
-      "or opt in to downloading it using '-D${BUILTIN_CONFIG_OPTION}=ON'.")
+      "or opt in to downloading and auto-build it from externally provided source tarball using '-D${BUILTIN_CONFIG_OPTION}=ON'.")
       list(APPEND MISSING_PACKAGES ${PACKAGE_NAME})
+      list(APPEND HOTFIX_BUILD_FLAGS -D${BUILTIN_CONFIG_OPTION}=ON)
     endif()
   endif()
 endmacro()
@@ -110,32 +115,202 @@ endforeach()
 
 # Request explicit user opt-in for required "easy to self-install" dependencies
 # This purposely ignores the fail-on-missing=OFF behavior
-if(asimage)
-  ROOT_FIND_REQUIRED_DEP(GIF builtin_gif)
-  ROOT_FIND_REQUIRED_DEP(JPEG builtin_jpeg)
-  # We cannot PNG here because while searching PNG, CMake will also find ZLIB.
-  # If found, CMake will define the default variables and target:
-  # see https://cmake.org/cmake/help/latest/module/FindZLIB.html).
-  # For this reason, the check has to be put below, after ZLIB is searched for.
-  #ROOT_FIND_REQUIRED_DEP(PNG builtin_png)
-endif()
 ROOT_FIND_REQUIRED_DEP(LZ4 builtin_lz4)
 ROOT_FIND_REQUIRED_DEP(LibLZMA builtin_lzma)
 ROOT_FIND_REQUIRED_DEP(ZLIB builtin_zlib)
-ROOT_FIND_REQUIRED_DEP(ZSTD builtin_zstd)
+ROOT_FIND_REQUIRED_DEP(ZSTD builtin_zstd 1.0.0)
 ROOT_FIND_REQUIRED_DEP(xxHash builtin_xxhash)
-
-if(NOT "${MISSING_PACKAGES}" STREQUAL "")
-  message(FATAL_ERROR "The following packages need to be installed or enabled to build ROOT: ${MISSING_PACKAGES}")
+if(builtin_zlib) # We advance the builtin ZLIB creation to avoid error later in PNG/TIFF
+  add_subdirectory(builtins/zlib)
+endif()
+if(asimage)
+  ROOT_FIND_REQUIRED_DEP(GIF builtin_gif)
+  ROOT_FIND_REQUIRED_DEP(JPEG builtin_jpeg)
+  # PNG/TIFF must go after ZLIB builtin
+  ROOT_FIND_REQUIRED_DEP(PNG builtin_png)
+  ROOT_FIND_REQUIRED_DEP(TIFF builtin_tiff)
+endif()
+if (testing OR testsupport)
+  ROOT_FIND_REQUIRED_DEP(GTest builtin_gtest 1.10)
+endif()
+ROOT_FIND_REQUIRED_DEP(nlohmann_json builtin_nlohmannjson 3.9)
+if(unuran)
+  ROOT_FIND_REQUIRED_DEP(Unuran builtin_unuran)
+endif()
+ROOT_FIND_REQUIRED_DEP(Freetype builtin_freetype) # needed for asimage, but also outside of it (for "graf" target)
+if(opengl)
+  ROOT_FIND_REQUIRED_DEP(gl2ps builtin_gl2ps)
+  ROOT_FIND_REQUIRED_DEP(FTGL builtin_ftgl)
+elseif(builtin_ftgl)
+  message(SEND_ERROR "FTGL features enabled with \"builtin_ftgl=ON\" require \"opengl=ON\"")
+  list(APPEND HOTFIX_BUILD_FLAGS '-Dopengl=ON')
+endif()
+if(webgui AND root7 AND geom)
+  ROOT_FIND_REQUIRED_DEP(OpenGL builtin_glu)
+  if (NOT builtin_glu AND OpenGL_FOUND AND NOT TARGET OpenGL::GLU)
+    message(SEND_ERROR "OpenGL found but missing GLU feature, consider enabling -Dbuiltin_glu=ON")
+    list(APPEND MISSING_PACKAGES 'GLU')
+    list(APPEND HOTFIX_BUILD_FLAGS '-Dbuiltin_glu=ON')
+  endif()
+endif()
+if (geom)
+  ROOT_FIND_REQUIRED_DEP(bvh builtin_bvh)
+  if (bvh_FOUND AND CMAKE_CXX_STANDARD LESS 20 AND NOT builtin_bvh)
+    message(SEND_ERROR "'bvh' found but needs C++20, either bump CXX standard or fall back to -Dbuiltin_bvh=ON")
+    list(APPEND MISSING_PACKAGES 'bvh')
+    list(APPEND HOTFIX_BUILD_FLAGS '-Dbuiltin_bvh=ON')
+  endif()
+endif()
+foreach(suffix FOUND INCLUDE_DIR INCLUDE_DIRS LIBRARY LIBRARIES VERSION)
+  unset(OPENSSL_${suffix} CACHE)
+endforeach()
+if(ssl)
+  if (APPLE) # builtin OpenSSL is only supported on macOS
+    ROOT_FIND_REQUIRED_DEP(OpenSSL builtin_openssl)
+    if (NOT builtin_openssl)
+      find_package(OpenSSL COMPONENTS SSL) # extra search for components not done before
+      if(NOT OPENSSL_FOUND)
+        message(SEND_ERROR "OpenSSL found but missing required component SSL. Install it on the system (preferred), or explicitly request the builtin version. Or turn off ssl option.")
+        list(APPEND MISSING_PACKAGES 'OpenSSL')
+        list(APPEND HOTFIX_BUILD_FLAGS '-Dssl=OFF')
+      endif()
+    else()
+      ROOT_CHECK_CONNECTION("builtin_openssl=OFF")
+      if(NO_CONNECTION)
+        message(SEND_ERROR "No internet connection, disable the 'ssl' and 'builtin_openssl' options")
+        list(APPEND MISSING_PACKAGES 'OpenSSL')
+        list(APPEND HOTFIX_BUILD_FLAGS '-Dssl=OFF')
+        list(APPEND HOTFIX_BUILD_FLAGS '-Dbuiltin_openssl=OFF')
+      endif()
+    endif()
+  else()
+    find_package(OpenSSL COMPONENTS SSL)
+    if(NOT OPENSSL_FOUND)
+      message(SEND_ERROR "OpenSSL found but missing required component SSL. Install it on the system (preferred), or explicitly request the builtin version. Or turn off ssl option.")
+      list(APPEND MISSING_PACKAGES 'OpenSSL')
+      list(APPEND HOTFIX_BUILD_FLAGS '-Dssl=OFF')
+    endif()
+  endif()
+endif()
+if(http) # Must go after SSL
+  ROOT_FIND_REQUIRED_DEP(civetweb builtin_civetweb 1.15)
+endif()
+if(fftw3)
+  ROOT_FIND_REQUIRED_DEP(FFTW builtin_fftw3)
+endif()
+if(vdt)
+  ROOT_FIND_REQUIRED_DEP(Vdt builtin_vdt 0.4)
+endif()
+if(fitsio)
+  ROOT_FIND_REQUIRED_DEP(CFITSIO builtin_cfitsio)
+endif()
+if(xrootd) # Must go after SSL
+  foreach(suffix FOUND INCLUDE_DIR INCLUDE_DIRS LIBRARY LIBRARIES)
+    unset(XROOTD_${suffix} CACHE)
+  endforeach()
+  ROOT_FIND_REQUIRED_DEP(XRootD builtin_xrootd)
+  if(NOT builtin_xrootd)
+    if(NOT XROOTD_FOUND)
+       message(SEND_ERROR "You can also set environment variable XRDSYS to point to your XROOTD installation, "
+                          "or include the installation of XROOTD in the CMAKE_PREFIX_PATH. Or turn off xrootd.")
+    else()
+      # XROOTD was found. Check now for required components
+      foreach (component CLIENT UTILS) # ROOT requires XrdCl and XrdUtils
+        if("${XROOTD_${component}_LIBRARIES}" STREQUAL "XROOTD_${component}_LIBRARIES-NOTFOUND")
+          message(SEND_ERROR "XROOTD found but missing component ${component}. Install missing package on your system (preferred). "
+                             "Alternatively, you can also enable the option 'builtin_xrootd' to build XROOTD internally; or turn off xrootd.")
+          list(APPEND HOTFIX_BUILD_FLAGS '-Dxrootd=OFF')
+        endif()
+      endforeach()
+    endif()
+  endif()
+endif()
+if(builtin_xrootd)
+  if(NOT ssl AND NOT builtin_openssl)
+    message(SEND_ERROR "Building XRootD ('builtin_xrootd'=On) requires ssl support.")
+    list(APPEND HOTFIX_BUILD_FLAGS '-Dssl=ON')
+  endif()
+endif()
+if(xrootd AND NOT builtin_xrootd AND builtin_openssl)
+  message(SEND_ERROR "Non-builtin XROOTD must not be used with builtin OpenSSL. If you want to use non-builtin XROOTD, please use the system OpenSSL")
+  list(APPEND HOTFIX_BUILD_FLAGS '-Dxrootd=OFF')
+endif()
+if(imt)
+  ROOT_FIND_REQUIRED_DEP(TBB builtin_tbb 2020)
+  # Check that the found TBB does not use captured exceptions. If the header
+  # <tbb/tbb_config.h> does not exist, assume that we have oneTBB newer than
+  # version 2021, which does not have captured exceptions anyway.
+  if(TBB_FOUND AND EXISTS "${TBB_INCLUDE_DIRS}/tbb/tbb_config.h")
+    set(CMAKE_REQUIRED_INCLUDES "${TBB_INCLUDE_DIRS}")
+    check_cxx_source_compiles("
+#include <tbb/tbb_config.h>
+#if TBB_USE_CAPTURED_EXCEPTION == 1
+#error TBB uses tbb::captured_exception, not suitable for ROOT!
+#endif
+int main() { return 0; }" tbb_exception_result)
+    if(NOT tbb_exception_result)
+      message(SEND_ERROR "Found TBB uses tbb::captured_exception, not suitable for ROOT!, enable 'builtin_tbb' option or turn off 'imt'")
+      list(APPEND HOTFIX_BUILD_FLAGS '-Dbuiltin_tbb=ON')
+    endif()
+  endif()
+elseif(builtin_tbb)
+  message(SEND_ERROR "TBB features enabled with \"builtin_tbb=ON\" require \"imt=ON\"")
+  list(APPEND HOTFIX_BUILD_FLAGS '-Dimt=ON')
 endif()
 
-#--- Redefine find_package for LLVM to pick up ROOT's builtins ----------------------
-# TODO: Make this only local to LLVM?
-macro(find_package)
-  if(NOT "${ARGV0}" IN_LIST ROOT_BUILTINS) # ROOT_BUILTINS are the variable names, not the same as ROOT_BUILTIN_TARGETS used for move-header dependency
-    _find_package(${ARGV})
+# Double package name call, needs special manual treatment, cannot call ROOT_FIND_REQUIRED_DEP:
+if(NOT builtin_pcre)
+  message(STATUS "Looking for PCRE")
+  # Clear cache before calling find_package(PCRE),
+  # necessary to be able to toggle builtin_pcre and
+  # not have find_package(PCRE) find builtin pcre.
+  foreach(suffix FOUND INCLUDE_DIR PCRE_LIBRARY)
+    unset(PCRE_${suffix} CACHE)
+  endforeach()
+  find_package(PCRE2)
+  if(NOT PCRE2_FOUND)
+    find_package(PCRE)
+    if(NOT PCRE_FOUND)
+      message(SEND_ERROR "The required package PCRE2 was not found. "
+      "Please install it in the system (preferred), set the corresponding CMake search variable, "
+      "or opt in to downloading and auto-build it from externally provided source tarball using '-Dbuiltin_pcre=ON'.")
+      list(APPEND MISSING_PACKAGES PCRE2)
+      list(APPEND HOTFIX_BUILD_FLAGS '-Dbuiltin_pcre=ON')
+    endif()
   endif()
-endmacro()
+endif()
+if(mathmore OR (tmva-cpu AND use_gsl_cblas))
+  if(builtin_gsl)
+    ROOT_CHECK_CONNECTION_AND_DISABLE_OPTION("builtin_gsl")
+  endif()
+  message(STATUS "Looking for GSL")
+  ROOT_FIND_REQUIRED_DEP(GSL builtin_gsl 1.10)
+  if(NOT builtin_gsl)
+    if(NOT GSL_FOUND)
+      message(SEND_ERROR "GSL package not found and 'mathmore' or 'tmva-cpu' and 'use_gsl_cblas' component is required. Either disable those, or enable the option 'builtin_gsl'")
+    endif()
+  endif()
+endif()
+ROOT_FIND_REQUIRED_DEP(mathtext builtin_mathtext)
+ROOT_FIND_REQUIRED_DEP(CDT builtin_cdt)
+
+if(NOT "${MISSING_PACKAGES}" STREQUAL "")
+  list(REMOVE_DUPLICATES MISSING_PACKAGES)
+  message(SEND_ERROR "The following packages need to be installed system-wide to build ROOT: ${MISSING_PACKAGES}")
+endif()
+if(NOT "${HOTFIX_BUILD_FLAGS}" STREQUAL "")
+  list(REMOVE_DUPLICATES HOTFIX_BUILD_FLAGS)
+  set(HOTFIX_BUILD_FLAGS_MESSAGE "Alternatively, a hotfix would be to add these flags to your CMake call:\n")
+
+  foreach(_item IN LISTS HOTFIX_BUILD_FLAGS)
+    string(APPEND HOTFIX_BUILD_FLAGS_MESSAGE "  ${_item} \\\n")
+  endforeach()
+
+  # Remove final trailing backslash and newline
+  string(REGEX REPLACE "\\\\\n$" "" HOTFIX_BUILD_FLAGS_MESSAGE "${HOTFIX_BUILD_FLAGS_MESSAGE}")
+
+  message(FATAL_ERROR "${HOTFIX_BUILD_FLAGS_MESSAGE}")
+endif()
 
 #---On MacOSX, try to find frameworks after standard libraries or headers------------
 set(CMAKE_FIND_FRAMEWORK LAST)
@@ -152,8 +327,7 @@ endif()
 
 #---Check for Zlib ------------------------------------------------------------------
 if(builtin_zlib)
-  list(APPEND ROOT_BUILTINS ZLIB)
-  add_subdirectory(builtins/zlib)
+  # add_subdirectory(builtins/zlib) Already done above to prevent conflicts
 else()
   # If not built-in, check if this is zlib-ng
   set(CMAKE_REQUIRED_INCLUDES ${ZLIB_INCLUDE_DIRS})
@@ -173,28 +347,8 @@ else()
   message(STATUS "Zlib detected")
 endif()
 
-if(asimage)
-  # This check can be added only now because of the reasons explained above, where all
-  # other required dependencies are checked.
-  ROOT_FIND_REQUIRED_DEP(PNG builtin_png)
-endif()
-
 #---Check for nlohmann/json.hpp---------------------------------------------------------
 if(NOT builtin_nlohmannjson)
-  message(STATUS "Looking for nlohmann/json.hpp")
-  if(fail-on-missing)
-    find_package(nlohmann_json 3.9 REQUIRED)
-  else()
-    find_package(nlohmann_json 3.9 QUIET)
-    if(nlohmann_json_FOUND)
-      get_target_property(_nlohmann_json_incl nlohmann_json::nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
-      message(STATUS "Found nlohmann/json.hpp in ${_nlohmann_json_incl} (found version ${nlohmann_json_VERSION})")
-    else()
-      message(STATUS "nlohmann/json.hpp not found. Switching on builtin_nlohmannjson option")
-      set(builtin_nlohmannjson ON CACHE BOOL "Enabled because nlohmann/json.hpp not found" FORCE)
-    endif()
-  endif()
-
   # ROOTEve wants to know if it comes with json_fwd.hpp:
   if(TARGET nlohmann_json::nlohmann_json)
     get_target_property(inc_dirs nlohmann_json::nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
@@ -204,54 +358,22 @@ if(NOT builtin_nlohmannjson)
       endif()
     endforeach()
   endif()
-endif()
-
-if(builtin_nlohmannjson)
-  list(APPEND ROOT_BUILTINS BUILTIN_NLOHMANN)
+else()
   add_subdirectory(builtins/nlohmann)
 endif()
 
-#--- Check for civetweb ---------------------------------------------------------
-if(http AND NOT builtin_civetweb)
-  message(STATUS "Looking for civetweb")
-  if(NOT "$ENV{CIVETWEB_BUILD}" STREQUAL "" AND NOT "$ENV{CIVETWEB_SRC}" STREQUAL "")
-     set(civetweb_LIBRARIES $ENV{CIVETWEB_BUILD}/src/libcivetweb.so)
-     set(civetweb_INCLUDE_DIR $ENV{CIVETWEB_SRC}/include)
-     message(STATUS "Use civetweb ${civetweb_LIBRARIES} and ${civetweb_INCLUDE_DIR}")
-  else()
-    if(fail-on-missing)
-      find_package(civetweb 1.15 REQUIRED)
-    else()
-      find_package(civetweb 1.15 QUIET)
-      if(civetweb_FOUND)
-        message(STATUS "Found civetweb version ${civetweb_VERSION}")
-      else()
-        message(STATUS "civetweb not found. Switching on builtin_civetweb option")
-        set(builtin_civetweb ON CACHE BOOL "Enabled because civetweb not found" FORCE)
-      endif()
-    endif()
-  endif()
-endif()
-
 #---Check for Unuran ------------------------------------------------------------------
-if(unuran AND NOT builtin_unuran)
-  message(STATUS "Looking for Unuran")
-  if(fail-on-missing)
-    find_Package(Unuran REQUIRED)
-  else()
-    find_Package(Unuran)
-    if(NOT UNURAN_FOUND)
-      message(STATUS "Unuran not found. Switching on builtin_unuran option")
-      set(builtin_unuran ON CACHE BOOL "Enabled because Unuran not found (${builtin_unuran_description})" FORCE)
-    endif()
-  endif()
+if (builtin_unuran)
+  add_subdirectory(builtins/unuran)
 endif()
 
 #---Check for Freetype---------------------------------------------------------------
-ROOT_FIND_REQUIRED_DEP(Freetype builtin_freetype) # needed for asimage, but also outside of it (for "graf" target)
 if(builtin_freetype)
-  list(APPEND ROOT_BUILTINS BUILTIN_FREETYPE)
   add_subdirectory(builtins/freetype)
+elseif(NOT Freetype_VERSION AND FREETYPE_VERSION_STRING)
+  # on mac brew installed freetype version_string is returned
+  message(STATUS "Found legacy freetype ${FREETYPE_VERSION_STRING}")
+  set(Freetype_VERSION ${FREETYPE_VERSION_STRING})
 endif()
 
 #---Check for Cocoa/Quartz graphics backend (MacOS X only)---------------------------
@@ -267,54 +389,27 @@ if(cocoa)
 endif()
 
 #---Check for PCRE-------------------------------------------------------------------
-if(NOT builtin_pcre)
-  message(STATUS "Looking for PCRE")
-  # Clear cache before calling find_package(PCRE),
-  # necessary to be able to toggle builtin_pcre and
-  # not have find_package(PCRE) find builtin pcre.
-  foreach(suffix FOUND INCLUDE_DIR PCRE_LIBRARY)
-    unset(PCRE_${suffix} CACHE)
-  endforeach()
-  find_package(PCRE2)
-  if(NOT PCRE2_FOUND)
-    find_package(PCRE)
-    if(NOT PCRE_FOUND)
-      message(SEND_ERROR "PCRE2 required but not found. Install it on the system (preferred), or explicitly request the builtin version.")
-    endif()
-  endif()
-endif()
-
 if(builtin_pcre)
   add_subdirectory(builtins/pcre)
-  list(APPEND ROOT_BUILTINS BUILTIN_PCRE)
 endif()
 
 #---Check for LZMA-------------------------------------------------------------------
 if(builtin_lzma)
-  list(APPEND ROOT_BUILTINS LZMA)
   add_subdirectory(builtins/lzma)
 endif()
 
 #---Check for xxHash-----------------------------------------------------------------
 if(builtin_xxhash)
-  list(APPEND ROOT_BUILTINS xxHash)
   add_subdirectory(builtins/xxhash)
 endif()
 
 #---Check for ZSTD-------------------------------------------------------------------
-if(ZSTD_FOUND AND ZSTD_VERSION VERSION_LESS 1.0.0)
-  message(FATAL "Version of installed ZSTD is too old: ${ZSTD_VERSION}. Please install newer version (>1.0.0)")
-endif()
-
 if(builtin_zstd)
-  list(APPEND ROOT_BUILTINS zstd)
-  list(APPEND ROOT_BUILTINS ZSTD)
   add_subdirectory(builtins/zstd)
 endif()
 
 #---Check for LZ4--------------------------------------------------------------------
 if(builtin_lz4)
-  list(APPEND ROOT_BUILTINS LZ4)
   add_subdirectory(builtins/lz4)
 endif()
 
@@ -367,25 +462,19 @@ if(asimage)
     get_target_property(JPEG_LIBRARY_LOCATION JPEG::JPEG IMPORTED_LOCATION)
   endif()
   list(APPEND ASEXTRA_LIBRARIES JPEG::JPEG)
-  
-  if(asimage_tiff)
-    find_Package(TIFF)
-    if(TIFF_FOUND)
-      list(APPEND ASEXTRA_LIBRARIES TIFF::TIFF)
-    else()
-      if(fail-on-missing)
-          message(SEND_ERROR "libtiff required but not found. Please make sure it's installed on the system, or disable TIFF support with '-Dasimage_tiff=OFF', or set '-Dfail-on-missing=OFF' to automatically disable features")
-      else()
-        set(asimage_tiff OFF CACHE BOOL "Disabled because libtiff was not found" FORCE)
-      endif()
-    endif()
+
+  if(builtin_tiff)
+    add_subdirectory(builtins/libtiff)
+    get_target_property(TIFF_INCLUDE_DIR TIFF::TIFF INTERFACE_INCLUDE_DIRECTORIES)
+    get_target_property(TIFF_LIBRARY_LOCATION TIFF::TIFF IMPORTED_LOCATION)
   endif()
+  list(APPEND ASEXTRA_LIBRARIES TIFF::TIFF)
+
+  add_subdirectory(builtins/libAfterImage) # It's a hard-coded builtin, was forked in 2008, system-wide version misses many patches
 endif()
 
 #---Check for Python installation-------------------------------------------------------
-
 message(STATUS "Looking for Python")
-
 # On macOS, prefer user-provided Pythons.
 set(Python3_FIND_FRAMEWORK LAST)
 
@@ -398,10 +487,37 @@ if(pyroot AND NOT (tpython OR tmva-pymva))
 elseif(tpython OR tmva-pymva)
   list(APPEND python_components Development)
 endif()
-if(tmva-pymva OR tmva-sofie)
+if(tmva-pymva)
   list(APPEND python_components NumPy)
 endif()
-find_package(Python3 3.10 COMPONENTS ${python_components})
+find_package(Python3 3.11 COMPONENTS ${python_components})
+
+# Detect whether the found Python interpreter is a free-threaded build
+# (Py_GIL_DISABLED is defined in pyconfig.h). The limited C API is not
+# supported in free-threaded builds; including Python.h with Py_LIMITED_API
+# defined produces a hard error there
+# (https://docs.python.org/3/howto/free-threading-extensions.html).
+# Checking the preprocessor symbol directly is more reliable than asking the
+# interpreter (e.g. sysconfig.get_config_var may misreport, and
+# sys._is_gil_enabled() can be overridden at runtime via PYTHON_GIL=1).
+set(Python3_GIL_DISABLED FALSE)
+if(Python3_Development_FOUND OR Python3_Development.Module_FOUND)
+  include(CheckCXXSourceCompiles)
+  set(_old_required_includes ${CMAKE_REQUIRED_INCLUDES})
+  set(CMAKE_REQUIRED_INCLUDES ${Python3_INCLUDE_DIRS})
+  check_cxx_source_compiles("
+    #include <Python.h>
+    #ifndef Py_GIL_DISABLED
+    #error \"GIL is not disabled\"
+    #endif
+    int main() { return 0; }
+  " ROOT_PYTHON_GIL_DISABLED)
+  set(CMAKE_REQUIRED_INCLUDES ${_old_required_includes})
+  if(ROOT_PYTHON_GIL_DISABLED)
+    set(Python3_GIL_DISABLED TRUE)
+    message(STATUS "Python ${Python3_VERSION} is a free-threaded build (Py_GIL_DISABLED defined); the limited C API will not be used")
+  endif()
+endif()
 
 #---Check for OpenGL installation-------------------------------------------------------
 # OpenGL is required by various graf3d features that are enabled with opengl=ON,
@@ -442,14 +558,13 @@ if(opengl AND NOT asimage)
 endif()
 
 #---Check for gl2ps ------------------------------------------------------------------
-if(opengl)
-  ROOT_FIND_REQUIRED_DEP(gl2ps builtin_gl2ps)
-  if (builtin_gl2ps)
-    add_subdirectory(builtins/gl2ps)
-    list(APPEND ROOT_BUILTINS BUILTIN_GL2PS)
-  endif()
-elseif(builtin_gl2ps)
-  message(SEND_ERROR "gl2ps features enabled with \"builtin_gl2ps=ON\" require \"opengl=ON\"")
+if(opengl AND builtin_gl2ps)
+  add_subdirectory(builtins/gl2ps)
+endif()
+
+#---Check for glu ------------------------------------------------------------------
+if(webgui AND root7 AND geom AND builtin_glu)
+  add_subdirectory(builtins/libtess)
 endif()
 
 #---Check for Graphviz installation-------------------------------------------------------
@@ -457,12 +572,7 @@ if(gviz)
   message(STATUS "Looking for Graphviz")
   find_package(Graphviz)
   if(NOT GRAPHVIZ_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "Graphviz package not found and gviz option required")
-    else()
-      message(STATUS "Graphviz not found. Switching off gviz option")
-      set(gviz OFF CACHE BOOL "Disabled because Graphviz not found (${gviz_description})" FORCE)
-    endif()
+    message(SEND_ERROR "Graphviz libraries not found while -Dgviz=On.")
   endif()
 endif()
 
@@ -472,7 +582,7 @@ if(xml)
   find_package(LibXml2)
   if(NOT LIBXML2_FOUND)
     if(fail-on-missing)
-      message(SEND_ERROR "LibXml2 libraries not found and they are required (xml option enabled)")
+      message(SEND_ERROR "LibXml2 libraries not while -Dxml=ON")
     else()
       message(STATUS "LibXml2 not found. Switching off xml option")
       set(xml OFF CACHE BOOL "Disabled because LibXml2 not found (${xml_description})" FORCE)
@@ -481,42 +591,8 @@ if(xml)
 endif()
 
 #---Check for OpenSSL------------------------------------------------------------------
-foreach(suffix FOUND INCLUDE_DIR INCLUDE_DIRS LIBRARY LIBRARIES VERSION)
-  unset(OPENSSL_${suffix} CACHE)
-endforeach()
-
-if(ssl AND NOT builtin_openssl)
-  if(fail-on-missing)
-    find_package(OpenSSL REQUIRED)
-  else()
-    find_package(OpenSSL COMPONENTS SSL)
-    if(NOT OPENSSL_FOUND)
-      if(NOT APPLE) # builtin OpenSSL is only supported on macOS
-        message(STATUS "Switching OFF 'ssl' option.")
-        set(ssl OFF CACHE BOOL "Disabled because OpenSSL not found and builtin version only works on macOS (${ssl_description})" FORCE)
-      else()
-        ROOT_CHECK_CONNECTION("ssl=OFF")
-        if(NO_CONNECTION)
-          message(STATUS "OpenSSL not found, and no internet connection. Disabling the 'ssl' option.")
-          set(ssl OFF CACHE BOOL "Disabled because ssl requested and OpenSSL not found (${builtin_openssl_description}) and there is no internet connection" FORCE)
-        else()
-          message(SEND_ERROR "OpenSSL required but not found. Install it on the system (preferred), or explicitly request the builtin version.")
-        endif()
-      endif()
-    endif()
-  endif()
-endif()
-
 if(builtin_openssl)
-  ROOT_CHECK_CONNECTION("builtin_openssl=OFF")
-  if(NO_CONNECTION)
-    message(STATUS "No internet connection, disabling the 'ssl' and 'builtin_openssl' options")
-    set(builtin_openssl OFF CACHE BOOL "Disabled because there is no internet connection" FORCE)
-    set(ssl OFF CACHE BOOL "Disabled because there is no internet connection" FORCE)
-  else()
-    list(APPEND ROOT_BUILTINS OpenSSL)
-    add_subdirectory(builtins/openssl)
-  endif()
+  add_subdirectory(builtins/openssl)
 endif()
 
 #---Check for FastCGI-----------------------------------------------------------
@@ -524,13 +600,50 @@ if(fcgi)
   message(STATUS "Looking for FastCGI")
   find_package(FastCGI)
   if(NOT FASTCGI_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "FastCGI library not found and they are required (fcgi option enabled)")
+    message(SEND_ERROR "FastCGI library not found while -Dfcgi=On")
+  endif()
+endif()
+
+#--- Check for civetweb - (has to go after SSL) ---------------------------------------
+if(http AND NOT builtin_civetweb)
+  if(civetweb_FOUND)
+    try_compile(CIVETWEB_FEATURE_API
+      SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/civetweb_check_features.c"
+      LINK_LIBRARIES civetweb::civetweb
+      OUTPUT_VARIABLE CIVETWEB_FEATURE_API_LOG
+    )
+    if (CIVETWEB_FEATURE_API)
+      try_run(RUN_RESULT COMPILE_RESULT
+        SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/civetweb_check_features.c"
+        LINK_LIBRARIES civetweb::civetweb
+        COMPILE_OUTPUT_VARIABLE BUILD_LOG
+        RUN_OUTPUT_VARIABLE CIVETWEB_FEATURES
+      )
+      if(COMPILE_RESULT)
+        message(STATUS "Detected civetweb feature mask: ${CIVETWEB_FEATURES}")
+      else()
+        message(FATAL_ERROR "Could not run civetweb features: ${BUILD_LOG}")
+      endif()
+      math(EXPR CIVETWEB_HAS_WEBSOCKET "(${CIVETWEB_FEATURES} >> 4) & 0x1")
+      math(EXPR CIVETWEB_HAS_ZLIB "(${CIVETWEB_FEATURES} >> 9) & 0x1")
+      math(EXPR CIVETWEB_HAS_X_DOM_SOCKET "(${CIVETWEB_FEATURES} >> 11) & 0x1")
+      message(STATUS "civetweb websocket ; zlib ; xdomsocket support: ${CIVETWEB_HAS_WEBSOCKET} ; ${CIVETWEB_HAS_ZLIB} ; ${CIVETWEB_HAS_X_DOM_SOCKET}")
     else()
-      message(STATUS "FastCGI not found. Switching off fcgi option")
-      set(fcgi OFF CACHE BOOL "Disabled because FastCGI not found" FORCE)
+      message(FATAL_ERROR "Could not check for civetweb features: ${CIVETWEB_FEATURE_API_LOG}")
+    endif()
+
+    if(NOT "${CIVETWEB_HAS_WEBSOCKET}" STREQUAL "1" OR NOT "${CIVETWEB_HAS_ZLIB}" STREQUAL "1" OR NOT "${CIVETWEB_HAS_X_DOM_SOCKET}" STREQUAL "1")
+      # Clear cache vars by find_package system-civetweb
+      foreach(var CIVETWEB_LIBRARIES CIVETWEB_LIBRARY CIVETWEB_LIBRARY_DEBUG CIVETWEB_LIBRARY_RELEASE CIVETWEB_FOUND CIVETWEB_VERSION CIVETWEB_INCLUDE_DIR CIVETWEB_LIBRARY CIVETWEB_LIBRARIES)
+        unset(${var})
+        unset(${var} CACHE)
+      endforeach()
+      message(SEND_ERROR "System-wide civetweb found but does not include websocket or zlib or xdomsocket components (-DCIVETWEB_ENABLE_WEBSOCKETS=ON -DCIVETWEB_ENABLE_ZLIB=ON -DCIVETWEB_ENABLE_X_DOM_SOCKET=ON). Set `-Dbuiltin_civetweb=ON` as workaround or switch `-Dhttp=OFF`.")
     endif()
   endif()
+endif()
+if(http AND builtin_civetweb)
+  add_subdirectory(builtins/civetweb)
 endif()
 
 
@@ -554,7 +667,7 @@ if(sqlite)
   find_package(Sqlite)
   if(NOT SQLITE_FOUND)
     if(fail-on-missing)
-      message(SEND_ERROR "SQLite libraries not found and they are required (sqlite option enabled)")
+      message(SEND_ERROR "SQLite libraries not found while -Dsqlite=ON")
     else()
       message(STATUS "SQLite not found. Switching off sqlite option")
       set(sqlite OFF CACHE BOOL "Disabled because SQLite not found (${sqlite_description})" FORCE)
@@ -567,54 +680,16 @@ if(pythia8)
   message(STATUS "Looking for Pythia8")
   find_package(Pythia8)
   if(NOT PYTHIA8_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "Pythia8 libraries not found and they are required (pythia8 option enabled)")
-    else()
-      message(STATUS "Pythia8 not found. Switching off pythia8 option")
-      set(pythia8 OFF CACHE BOOL "Disabled because Pythia8 not found (${pythia8_description})" FORCE)
-    endif()
+    message(SEND_ERROR "Pythia8 libraries not found while -Dpythia8=ON")
   endif()
-endif()
-
-if(builtin_fftw3)
-  ROOT_CHECK_CONNECTION_AND_DISABLE_OPTION("builtin_fftw3")
 endif()
 
 #---Check for FFTW3-------------------------------------------------------------------
-if(fftw3)
-  if(NOT builtin_fftw3)
-    message(STATUS "Looking for FFTW3")
-    find_package(FFTW)
-    if(NOT FFTW_FOUND)
-      if(fail-on-missing)
-        message(SEND_ERROR "FFTW3 libraries not found and they are required (fftw3 option enabled)")
-      else()
-        message(STATUS "FFTW3 not found. Set [environment] variable FFTW_DIR to point to your FFTW3 installation")
-        message(STATUS "                 Alternatively, you can also enable the option 'builtin_fftw3' to build FFTW3 internally'")
-        message(STATUS "                 For the time being switching OFF 'fftw3' option")
-        set(fftw3 OFF CACHE BOOL "Disabled because FFTW3 not found and builtin_fftw3 disabled (${fftw3_description})" FORCE)
-      endif()
-    endif()
-  endif()
+if(builtin_fftw3)
+  ROOT_CHECK_CONNECTION_AND_DISABLE_OPTION("builtin_fftw3")
 endif()
 if(builtin_fftw3)
-  set(FFTW_VERSION 3.3.10)
-  message(STATUS "Downloading and building FFTW version ${FFTW_VERSION}")
-  set(FFTW_LIBRARIES ${CMAKE_BINARY_DIR}/lib/libfftw3.a)
-  ExternalProject_Add(
-    FFTW3
-    URL ${lcgpackages}/fftw-${FFTW_VERSION}.tar.gz
-    URL_HASH SHA256=56c932549852cddcfafdab3820b0200c7742675be92179e59e6215b340e26467
-    INSTALL_DIR ${CMAKE_BINARY_DIR}
-    CONFIGURE_COMMAND ./configure --prefix=<INSTALL_DIR>
-    BUILD_COMMAND make CFLAGS=-fPIC
-    LOG_DOWNLOAD 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1 LOG_OUTPUT_ON_FAILURE 1
-    BUILD_IN_SOURCE 1
-    BUILD_BYPRODUCTS ${FFTW_LIBRARIES}
-    TIMEOUT 600
-  )
-  set(FFTW_INCLUDE_DIR ${CMAKE_BINARY_DIR}/include)
-  set(FFTW3_TARGET FFTW3)
+  add_subdirectory(builtins/fftw3)
   set(fftw3 ON CACHE BOOL "Enabled because builtin_fftw3 requested (${fftw3_description})" FORCE)
 endif()
 
@@ -626,66 +701,14 @@ if(fitsio OR builtin_cfitsio)
   if(builtin_cfitsio)
     add_library(CFITSIO::CFITSIO STATIC IMPORTED GLOBAL)
     add_subdirectory(builtins/cfitsio)
-    set(fitsio ON CACHE BOOL "Enabled because builtin_cfitsio requested (${fitsio_description})" FORCE)
-  else()
-    message(STATUS "Looking for CFITSIO")
-    if(fail-on-missing)
-      find_package(CFITSIO REQUIRED)
-    else()
-      find_package(CFITSIO)
-      if(NOT CFITSIO_FOUND)
-        message(STATUS "CFITSIO not found. You can enable the option 'builtin_cfitsio' to build the library internally'")
-        message(STATUS "                   For the time being switching off 'fitsio' option")
-        set(fitsio OFF CACHE BOOL "Disabled because CFITSIO not found and builtin_cfitsio disabled (${fitsio_description})" FORCE)
-      endif()
-    endif()
-  endif()
-endif()
-
-#---Check Shadow password support----------------------------------------------------
-if(shadowpw)
-  if(NOT EXISTS /etc/shadow)  #---TODO--The test always succeeds because the actual file is protected
-    if(NOT CMAKE_SYSTEM_NAME MATCHES Linux)
-      message(STATUS "Support Shadow password not found. Switching off shadowpw option")
-      set(shadowpw OFF CACHE BOOL "Disabled because /etc/shadow not found (${shadowpw_description})" FORCE)
+    if(NOT fitsio)
+      set(fitsio ON CACHE BOOL "Enabled because builtin_cfitsio requested (${fitsio_description})" FORCE)
     endif()
   endif()
 endif()
 
 #---Configure Xrootd support---------------------------------------------------------
-
-foreach(suffix FOUND INCLUDE_DIR INCLUDE_DIRS LIBRARY LIBRARIES)
-  unset(XROOTD_${suffix} CACHE)
-endforeach()
-
 if(xrootd AND NOT builtin_xrootd)
-  message(STATUS "Looking for XROOTD")
-  find_package(XRootD)
-  if(NOT XROOTD_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "XROOTD not found. Set environment variable XRDSYS to point to your XROOTD installation, "
-                          "or include the installation of XROOTD in the CMAKE_PREFIX_PATH. "
-                          "Alternatively, you can also enable the option 'builtin_xrootd' to build XROOTD internally")
-    else()
-      ROOT_CHECK_CONNECTION("xrootd=OFF")
-      if(NO_CONNECTION)
-        message(FATAL_ERROR "No internet connection. Please check your connection, or either disable the 'builtin_xrootd'"
-          " option or the 'fail-on-missing' to automatically disable options requiring internet access")
-      else()
-        message(STATUS "XROOTD not found, enabling 'builtin_xrootd' option")
-        set(builtin_xrootd ON CACHE BOOL "Enabled because xrootd is enabled, but external xrootd was not found (${xrootd_description})" FORCE)
-      endif()
-    endif()
-  else()
-    # XROOTD was found. Check now for required components
-    foreach (component CLIENT UTILS) # ROOT requires XrdCl and XrdUtils
-      if("${XROOTD_${component}_LIBRARIES}" STREQUAL "XROOTD_${component}_LIBRARIES-NOTFOUND")
-        message(SEND_ERROR "XROOTD found but missing component ${component}. Install missing package on your system (preferred). "
-                           "Alternatively, you can also enable the option 'builtin_xrootd' to build XROOTD internally")
-      endif()
-    endforeach()
-  endif()
-
   if(XRootD_VERSION VERSION_LESS 5.8.4)
     # Remove -D from XRootD's exported compile definitions. https://github.com/xrootd/xrootd/issues/2543
     foreach(XRDTarget XRootD::XrdCl XRootD::XrdUtils)
@@ -701,13 +724,9 @@ endif()
 if(builtin_xrootd)
   ROOT_CHECK_CONNECTION("builtin_xrootd=OFF")
   if(NO_CONNECTION)
-    message(FATAL_ERROR "No internet connection. Please check your connection, or either disable the 'builtin_xrootd'"
-      " option or the 'fail-on-missing' to automatically disable options requiring internet access")
+    message(SEND_ERROR "No internet connection. Please check your connection, or disable the 'builtin_xrootd'"
+      " option")
   endif()
-  if(NOT ssl AND NOT builtin_openssl)
-    message(FATAL_ERROR "Building XRootD ('builtin_xrootd'=On) requires ssl support ('ssl' or 'builtin_openssl').")
-  endif()
-  list(APPEND ROOT_BUILTINS BUILTIN_XROOTD)
   add_subdirectory(builtins/xrootd)
   set(xrootd ON CACHE BOOL "Enabled because builtin_xrootd requested (${xrootd_description})" FORCE)
 endif()
@@ -728,92 +747,38 @@ if(xrootd AND NOT TARGET XRootD::XrdCl)
   set_target_properties(XRootD::XrdUtils PROPERTIES IMPORTED_LOCATION ${XROOTD_UTILS_LIBRARIES})
 endif()
 
-#---make sure non-builtin xrootd is not using builtin_openssl-----------
-if(xrootd AND NOT builtin_xrootd AND builtin_openssl)
-  if(fail-on-missing)
-    message(SEND_ERROR "Non-builtin XROOTD must not be used with builtin OpenSSL. If you want to use non-builtin XROOTD, please use the system OpenSSL")
-  else()
-    message(STATUS "Non-builtin XROOTD must not be used with builtin OpenSSL. Disabling the 'xrootd' option.")
-    set(xrootd OFF CACHE BOOL "Disabled because non-builtin xrootd cannot be used with builtin OpenSSL" FORCE)
-  endif()
-endif()
-
 #---Check for Apache Arrow
 if(arrow)
   find_package(Arrow)
   if(NOT ARROW_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "Apache Arrow not found. Please set ARROW_HOME to point to your Arrow installation, "
-                          "or include the installation of Arrow in the CMAKE_PREFIX_PATH.")
-    else()
-      message(STATUS "Apache Arrow API not found. Set variable ARROW_HOME to point to your Arrow installation, "
-                     "or include the installation of Arrow in the CMAKE_PREFIX_PATH.")
-      message(STATUS "For the time being switching OFF 'arrow' option")
-      set(arrow OFF CACHE BOOL "Disabled because Apache Arrow API not found (${arrow_description})" FORCE)
-    endif()
+    message(SEND_ERROR "Apache Arrow not found but is required. Please set ARROW_ROOT to point to your Arrow installation, "
+                          "or include the installation of Arrow in the CMAKE_PREFIX_PATH. Or disable option 'arrow'.")
   endif()
-
 endif()
 
 #---Check for dCache-------------------------------------------------------------------
 if(dcache)
   find_package(DCAP)
   if(NOT DCAP_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "dCap library not found and is required (dcache option enabled)")
-    else()
-      message(STATUS "dCap library not found. Set variable DCAP_DIR to point to your dCache installation")
-      message(STATUS "For the time being switching OFF 'dcache' option")
-      set(dcache OFF CACHE BOOL "Disabled because dCap not found (${dcache_description})" FORCE)
-    endif()
+    message(SEND_ERROR "dCap library not found while -Ddcache=ON"
+      " Set variable DCAP_ROOT to point to your dCache installation. Or disable option 'dcache'.")
   endif()
 endif()
 
 #---Check for ftgl if needed----------------------------------------------------------
-if(opengl AND NOT builtin_ftgl)
-  find_package(FTGL)
-  if(NOT FTGL_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "ftgl library not found and is required ('builtin_ftgl' is OFF). Set variable FTGL_ROOT_DIR to installation location")
-    else()
-      message(STATUS "ftgl library not found. Set variable FTGL_ROOT_DIR to point to your installation")
-      message(STATUS "For the time being switching ON 'builtin_ftgl' option")
-      set(builtin_ftgl ON CACHE BOOL "Enabled because ftgl not found but opengl requested (${builtin_ftgl_description})" FORCE)
-    endif()
-  endif()
+if(opengl AND builtin_ftgl)
+  add_subdirectory(builtins/ftgl)
 endif()
 
-if(builtin_ftgl)
-  # clear variables set to NOTFOUND to allow builtin FTGL to override them
-  foreach(var FTGL_LIBRARIES FTGL_LIBRARY FTGL_LIBRARY_DEBUG FTGL_LIBRARY_RELEASE)
-    unset(${var})
-    unset(${var} CACHE)
-  endforeach()
-  set(FTGL_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/graf3d/ftgl/inc)
-  set(FTGL_INCLUDE_DIRS ${CMAKE_SOURCE_DIR}/graf3d/ftgl/inc)
-  set(FTGL_CFLAGS -DBUILTIN_FTGL)
-  set(FTGL_LIBRARIES FTGL)
-  set(FTGL_VERSION 2.1.2)
+if (builtin_mathtext)
+  add_subdirectory (builtins/libmathtext) # hard coded builtin for graf2d
 endif()
 
-#---Check for R/Rcpp/RInside--------------------------------------------------------------------
-#added search of R packages here to remove multiples searches
-if(r)
-  message(STATUS "Looking for R")
-  find_package(R COMPONENTS Rcpp RInside)
-  if(NOT R_FOUND)
-    if(fail-on-missing)
-       message(SEND_ERROR "R installation not found and is required ('r' option enabled)")
-    else()
-       message(STATUS "R installation not found. Set variable R_DIR to point to your R installation")
-       message(STATUS "For the time being switching OFF 'r' option")
-       set(r OFF CACHE BOOL "Disabled because R not found (${r_description})" FORCE)
-    endif()
-  endif()
+if (builtin_cdt)
+  add_subdirectory (builtins/CDT) # hard coded builtin for math/mathcore
 endif()
 
 #---Check for Davix library-----------------------------------------------------------
-
 foreach(suffix FOUND INCLUDE_DIR INCLUDE_DIRS LIBRARY LIBRARIES)
   unset(DAVIX_${suffix} CACHE)
 endforeach()
@@ -872,12 +837,7 @@ if (uring)
     message(STATUS "Looking for liburing")
     find_package(liburing)
     if(NOT LIBURING_FOUND)
-      if(fail-on-missing)
-        message(SEND_ERROR "liburing not found and uring option required")
-      else()
-        message(STATUS "liburing not found. Switching off uring option")
-        set(uring OFF CACHE BOOL "Disabled because liburing was not found (${uring_description})" FORCE)
-      endif()
+      message(SEND_ERROR "liburing not found and uring option required. Install it on the system or disable option 'uring'.")
     endif()
   endif()
 endif()
@@ -891,64 +851,20 @@ if (testing AND NOT daos AND NOT WIN32)
 endif()
 
 if (daos OR daos_mock)
-  message(STATUS "Looking for libuuid")
-  if(fail-on-missing)
-    find_package(libuuid REQUIRED)
-  else()
-    find_package(libuuid)
-    if(NOT libuuid_FOUND)
-      message(STATUS "libuuid not found. Disabling DAOS support")
-      set(daos OFF CACHE BOOL "Disabled (libuuid not found)" FORCE)
-      set(daos_mock OFF CACHE BOOL "Disabled (libuuid not found)" FORCE)
-    endif()
+  find_package(libuuid)
+  if(NOT libuuid_FOUND)
+    message(SEND_ERROR "libuuid not found and it is required (daos or daos_mock option enabled). Install it on the system, or disable options 'daos' and 'daos_mock'")
   endif()
 endif()
 if (daos)
-  message(STATUS "Looking for DAOS")
-  if(fail-on-missing)
-    find_package(DAOS REQUIRED)
-  else()
-    find_package(DAOS)
-    if(NOT DAOS_FOUND)
-      message(STATUS "libdaos not found. Disabling DAOS support")
-      set(daos OFF CACHE BOOL "Disabled (libdaos not found)" FORCE)
-    endif()
+  find_package(DAOS)
+  if(NOT DAOS_FOUND)
+    message(SEND_ERROR "libdaos not found while -Ddaos=ON. Install it on the system, or disable option 'daos'")
   endif()
 endif()
 
 #---Check for TBB---------------------------------------------------------------------
 if(imt AND NOT builtin_tbb)
-  message(STATUS "Looking for TBB")
-  if(fail-on-missing)
-    find_package(TBB 2020 REQUIRED)
-  else()
-    find_package(TBB 2020)
-    if(NOT TBB_FOUND)
-      message(STATUS "TBB not found, enabling 'builtin_tbb' option")
-      set(builtin_tbb ON CACHE BOOL "Enabled because imt is enabled, but TBB was not found" FORCE)
-    endif()
-  endif()
-
-  # Check that the found TBB does not use captured exceptions. If the header
-  # <tbb/tbb_config.h> does not exist, assume that we have oneTBB newer than
-  # version 2021, which does not have captured exceptions anyway.
-  if(TBB_FOUND AND EXISTS "${TBB_INCLUDE_DIRS}/tbb/tbb_config.h")
-    set(CMAKE_REQUIRED_INCLUDES "${TBB_INCLUDE_DIRS}")
-    check_cxx_source_compiles("
-#include <tbb/tbb_config.h>
-#if TBB_USE_CAPTURED_EXCEPTION == 1
-#error TBB uses tbb::captured_exception, not suitable for ROOT!
-#endif
-int main() { return 0; }" tbb_exception_result)
-    if(NOT tbb_exception_result)
-      if(fail-on-missing)
-        message(SEND_ERROR "Found TBB uses tbb::captured_exception, not suitable for ROOT!")
-      endif()
-      message(STATUS "Found TBB uses tbb::captured_exception, enabling 'builtin_tbb' option")
-      set(builtin_tbb ON CACHE BOOL "Enabled because imt is enabled and found TBB is not suitable" FORCE)
-    endif()
-  endif()
-
   if(MSVC)
     set(TBB_CXXFLAGS "-D__TBB_NO_IMPLICIT_LINKAGE=1 -DTBB_SUPPRESS_DEPRECATED_MESSAGES=1")
   else()
@@ -966,74 +882,7 @@ if(builtin_tbb)
 endif()
 
 if(builtin_tbb)
-  set(tbb_url ${lcgpackages}/oneTBB-2021.9.0.tar.gz)
-  set(tbb_sha256 1ce48f34dada7837f510735ff1172f6e2c261b09460e3bf773b49791d247d24e)
-
-  if(MSVC)
-    if(CMAKE_GENERATOR MATCHES Ninja)
-      if(CMAKE_BUILD_TYPE MATCHES Debug)
-        set(tbbsuffix "_debug")
-      endif()
-    else()
-      set(tbb_build Release)
-      if(winrtdebug)
-        set(tbb_build Debug)
-        set(tbbsuffix "_debug")
-      endif()
-    endif()
-    set(TBB_LIBRARIES ${CMAKE_BINARY_DIR}/lib/tbb12${tbbsuffix}.lib)
-    set(TBB_CXXFLAGS "-D__TBB_NO_IMPLICIT_LINKAGE=1")
-    install(DIRECTORY ${CMAKE_BINARY_DIR}/bin/ DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT libraries FILES_MATCHING PATTERN "tbb*.dll")
-    install(DIRECTORY ${CMAKE_BINARY_DIR}/lib/ DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT libraries FILES_MATCHING PATTERN "tbb*.lib")
-  else()
-    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(tbbsuffix "_debug")
-    endif()
-    set(TBB_LIBRARIES ${CMAKE_BINARY_DIR}/lib/libtbb${tbbsuffix}${CMAKE_SHARED_LIBRARY_SUFFIX})
-    install(DIRECTORY ${CMAKE_BINARY_DIR}/lib/ DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT libraries FILES_MATCHING PATTERN "libtbb*")
-  endif()
-  if(tbb_build)
-    set(TBB_EXTRA_BUILD_ARGS --config ${tbb_build})
-  endif()
-
-  ExternalProject_Add(
-    TBB
-    URL ${tbb_url}
-    URL_HASH SHA256=${tbb_sha256}
-    INSTALL_DIR ${CMAKE_BINARY_DIR}
-    CMAKE_ARGS -G ${CMAKE_GENERATOR}
-               -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-               -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-               -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-               -DCMAKE_CXX_FLAGS=${ROOT_EXTERNAL_CXX_FLAGS}
-               -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-               -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
-               -DCMAKE_INSTALL_INCLUDEDIR=${CMAKE_BINARY_DIR}/include
-               -DCMAKE_INSTALL_LIBDIR=${CMAKE_BINARY_DIR}/lib
-               -DCMAKE_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}
-               -DTBBMALLOC_BUILD=OFF
-               -DTBBMALLOC_PROXY_BUILD=OFF
-               -DTBB_ENABLE_IPO=OFF
-               -DTBB_STRICT=OFF
-               -DTBB_TEST=OFF
-    BUILD_COMMAND ${CMAKE_COMMAND} --build . ${TBB_EXTRA_BUILD_ARGS}
-    INSTALL_COMMAND ${CMAKE_COMMAND}  --install . ${TBB_EXTRA_BUILD_ARGS}
-    LOG_DOWNLOAD 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1 LOG_OUTPUT_ON_FAILURE 1
-    BUILD_BYPRODUCTS ${TBB_LIBRARIES}
-    TIMEOUT 600
-  )
-
-  ExternalProject_Add_Step(
-     TBB tbb2externals
-     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_BINARY_DIR}/include/tbb ${CMAKE_BINARY_DIR}/ginclude/tbb
-     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_BINARY_DIR}/include/oneapi ${CMAKE_BINARY_DIR}/ginclude/oneapi
-     DEPENDEES install
-  )
-  set(TBB_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/ginclude)
-  set(TBB_CXXFLAGS "-DTBB_SUPPRESS_DEPRECATED_MESSAGES=1")
-  # The following line is needed to generate the proper dependency with: BUILTINS TBB (in Imt)
-  # and generated with this syntax: add_dependencies(${library} ${${arg1}_TARGET})
-  set(TBB_TARGET TBB)
+  add_subdirectory(builtins/tbb)
 endif()
 
 if(builtin_vdt)
@@ -1042,82 +891,22 @@ endif()
 
 #---Check for Vdt--------------------------------------------------------------------
 if(vdt OR builtin_vdt)
-  if(NOT builtin_vdt)
-    message(STATUS "Looking for VDT")
-    find_package(Vdt 0.4)
-    if(NOT VDT_FOUND)
-      if(fail-on-missing)
-        message(SEND_ERROR "VDT not found. Ensure that the installation of VDT is in the CMAKE_PREFIX_PATH")
-      else()
-        message(STATUS "VDT not found. Ensure that the installation of VDT is in the CMAKE_PREFIX_PATH")
-        ROOT_CHECK_CONNECTION("vdt=OFF")
-        if(NO_CONNECTION)
-          set(vdt OFF CACHE BOOL "Disabled because not found and no internet connection" FORCE)
-        else()
-          message(STATUS "               Switching ON 'builtin_vdt' option")
-          set(builtin_vdt ON CACHE BOOL "Enabled because external vdt not found (${vdt_description})" FORCE)
-        endif()
-      endif()
-    endif()
-  endif()
   if(builtin_vdt)
-    set(vdt_version 0.4.6)
-    set(VDT_FOUND True)
-    set(VDT_LIBRARIES ${CMAKE_BINARY_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}vdt${CMAKE_SHARED_LIBRARY_SUFFIX})
-    ExternalProject_Add(
-      BUILTIN_VDT
-      URL ${lcgpackages}/vdt-${vdt_version}.tar.gz
-      URL_HASH SHA256=1820feae446780763ec8bbb60a0dbcf3ae1ee548bdd01415b1fb905fd4f90c54
-      INSTALL_DIR ${CMAKE_BINARY_DIR}
-      CMAKE_ARGS
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-        -DSSE=OFF # breaks on ARM without this
-        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-        -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-        -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-        -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
-        -DCMAKE_CXX_FLAGS=${ROOT_EXTERNAL_CXX_FLAGS}
-        -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
-      LOG_DOWNLOAD 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1 LOG_OUTPUT_ON_FAILURE 1
-      BUILD_BYPRODUCTS ${VDT_LIBRARIES}
-      TIMEOUT 600
-    )
-    ExternalProject_Add_Step(
-       BUILTIN_VDT copy2externals
-       COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_BINARY_DIR}/include/vdt ${CMAKE_BINARY_DIR}/ginclude/vdt
-       DEPENDEES install
-    )
-    set(VDT_INCLUDE_DIR ${CMAKE_BINARY_DIR}/ginclude)
-    set(VDT_INCLUDE_DIRS ${CMAKE_BINARY_DIR}/ginclude)
-
-    add_library(VDT::VDT SHARED IMPORTED GLOBAL)
-    add_dependencies(VDT::VDT BUILTIN_VDT)
-    set_target_properties(VDT::VDT PROPERTIES IMPORTED_LOCATION "${VDT_LIBRARIES}")
-    target_include_directories(VDT::VDT INTERFACE $<BUILD_INTERFACE:${VDT_INCLUDE_DIR}> $<INSTALL_INTERFACE:include/>)
-
-    install(FILES ${VDT_LIBRARIES}
-            DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT libraries)
-    install(DIRECTORY ${CMAKE_BINARY_DIR}/include/vdt
-            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT extra-headers)
-    set_property(GLOBAL APPEND PROPERTY ROOT_BUILTIN_TARGETS VDT::VDT)
-  else()
-    BUILD_ROOT_INCLUDE_PATH("${VDT_INCLUDE_DIR}")
+    add_subdirectory(builtins/vdt)
   endif()
+endif()
+
+#---Check for bvh--------------------------------------------------------------------
+if(geom AND builtin_bvh)
+  add_subdirectory (builtins/bvh) # hard coded builtin for geom/geom TODO mv to full builtin ROOT build option
 endif()
 
 #---Check for VecGeom--------------------------------------------------------------------
 if (vecgeom)
   message(STATUS "Looking for VecGeom")
   find_package(VecGeom 1.2 CONFIG)
-  if(NOT VecGeom_FOUND )
-    if(fail-on-missing)
-      message(SEND_ERROR "VecGeom not found. Ensure that the installation of VecGeom is in the CMAKE_PREFIX_PATH")
-    else()
-      message(STATUS "VecGeom not found. Ensure that the installation of VecGeom is in the CMAKE_PREFIX_PATH")
-      message(STATUS "              example: CMAKE_PREFIX_PATH=<VecGeom_install_path>/lib/cmake/VecGeom")
-      message(STATUS "              For the time being switching OFF 'vecgeom' option")
-      set(vecgeom OFF CACHE BOOL "Disabled because VecGeom not found (${vecgeom_description})" FORCE)
-    endif()
+  if(NOT VecGeom_FOUND)
+    message(SEND_ERROR "VecGeom not found. Ensure that the installation of VecGeom is in the CMAKE_PREFIX_PATH, or disable 'vecgeom'")
   else()
     message(STATUS "   Found VecGeom " ${VecGeom_VERSION})
   endif()
@@ -1152,60 +941,19 @@ if(experimental_adaptivecpp)
     endfunction()
     message(STATUS "AdaptiveCpp sycl enabled")
   else()
-    if(fail-on-missing)
-      message(FATAL_ERROR "AdaptiveCpp library not found")
-    else()
-      message(STATUS "AdaptiveCpp library not found")
-      set(sycl OFF CACHE BOOL "Disabled because no SYCL implementation is not found" FORCE)
-    endif()
+    message(SEND_ERROR "AdaptiveCpp library not found, install it or disable 'experimental_adaptivecpp'")
   endif()
 endif()
 
-#---Check for protobuf-------------------------------------------------------------------
+#---Check for optional TMVA-SOFIE testing dependency (BLAS)-------------------------------
+# SOFIE itself has no external dependencies: ONNX models are read with a small
+# self-contained protobuf wire-format decoder (tmva/sofie_parsers/src/onnx.hxx).
 
-if(tmva-sofie)
-  if(testing)
-    message(STATUS "Looking for BLAS as an optional testing dependency of TMVA-SOFIE")
-    find_package(BLAS)
-    if(NOT BLAS_FOUND)
-      if(fail-on-missing)
-        message(FATAL_ERROR "BLAS not found, but it's required for TMVA-SOFIE testing")
-      else()
-        message(WARNING "BLAS not found: TMVA-SOFIE will not be fully tested")
-      endif()
-    endif()
-  endif()
-  message(STATUS "Looking for Protobuf")
-  set(protobuf_MODULE_COMPATIBLE TRUE)
-  find_package(Protobuf CONFIG)
-  if(NOT Protobuf_FOUND)
-    find_package(Protobuf MODULE)
-  endif()
-  if(NOT Protobuf_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "Protobuf libraries not found and they are required (tmva-sofie option enabled)")
-    else()
-      message(STATUS "Protobuf not found. Switching off tmva-sofie option")
-      set(tmva-sofie OFF CACHE BOOL "Disabled because Protobuf not found" FORCE)
-    endif()
-  else()
-    if(Protobuf_VERSION LESS 3.0)
-      if(fail-on-missing)
-        message(SEND_ERROR "Protobuf libraries found but is less than the version required (3.0) (tmva-sofie option enabled)")
-      else()
-        message(STATUS "Protobuf found but its version is not high enough (>3.0). Switching off tmva-sofie option")
-        set(tmva-sofie OFF CACHE BOOL "Disabled because found Protobuf version is not enough" FORCE)
-      endif()
-    else()
-      if(NOT TARGET protobuf::protoc)
-        if(fail-on-missing)
-          message(SEND_ERROR "Protobuf compiler not found (tmva-sofie option enabled)")
-        else()
-          message(STATUS "Protobuf compiler not found. Switching off tmva-sofie option")
-          set(tmva-sofie OFF CACHE BOOL "Disabled because Protobuf compiler not found" FORCE)
-        endif()
-      endif()
-    endif()
+if(tmva AND testing AND test_tmva_sofie)
+  message(STATUS "Looking for BLAS as an optional testing dependency of TMVA-SOFIE")
+  find_package(BLAS)
+  if(NOT BLAS_FOUND)
+    message(SEND_ERROR "BLAS not found, but it's required for TMVA-SOFIE testing. Please install BLAS or configure with test_tmva_sofie=OFF")
   endif()
 endif()
 
@@ -1239,60 +987,8 @@ if(mathmore OR builtin_gsl OR (tmva-cpu AND use_gsl_cblas))
   if(builtin_gsl)
     ROOT_CHECK_CONNECTION_AND_DISABLE_OPTION("builtin_gsl")
   endif()
-  message(STATUS "Looking for GSL")
-  if(NOT builtin_gsl)
-    find_package(GSL 1.10)
-    if(NOT GSL_FOUND)
-      if(fail-on-missing)
-        message(SEND_ERROR "GSL package not found and 'mathmore' component is required ('fail-on-missing' enabled). "
-                            "Alternatively, you can enable the option 'builtin_gsl' to build the GSL libraries internally.")
-      else()
-        message(STATUS "GSL not found. Set variable GSL_ROOT_DIR to point to your GSL installation")
-        message(STATUS "               Alternatively, you can also enable the option 'builtin_gsl' to build the GSL libraries internally'")
-        if (mathmore)
-          message(STATUS "               For the time being switching OFF 'mathmore' option")
-          set(mathmore OFF CACHE BOOL "Disable because builtin_gsl disabled and external GSL not found (${mathmore_description})" FORCE)
-        endif()
-        if (tmva-cpu AND use_gsl_cblas)
-          message(STATUS "               For the time being switching OFF 'tmva-cpu' option")
-          set(tmva-cpu OFF CACHE BOOL "Disable because use_gsl_cblas enabled, builtin_gsl disabled and external GSL not found (${tmva-cpu_description})" FORCE)
-        endif()
-      endif()
-    endif()
-  else()
-    set(gsl_version 2.8)
-    message(STATUS "Downloading and building GSL version ${gsl_version}")
-    foreach(l gsl gslcblas)
-      list(APPEND GSL_LIBRARIES ${CMAKE_BINARY_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}${l}${CMAKE_STATIC_LIBRARY_SUFFIX})
-    endforeach()
-    set(GSL_CBLAS_LIBRARY ${CMAKE_BINARY_DIR}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}gslcblas${CMAKE_STATIC_LIBRARY_SUFFIX})
-    if(CMAKE_OSX_SYSROOT)
-      set(_gsl_cppflags "-isysroot ${CMAKE_OSX_SYSROOT}")
-      set(_gsl_ldflags  "-isysroot ${CMAKE_OSX_SYSROOT}")
-    endif()
-    ExternalProject_Add(
-      GSL
-      # http://mirror.switch.ch/ftp/mirror/gnu/gsl/gsl-${gsl_version}.tar.gz
-      URL ${lcgpackages}/gsl-${gsl_version}.tar.gz
-      URL_HASH SHA256=6a99eeed15632c6354895b1dd542ed5a855c0f15d9ad1326c6fe2b2c9e423190
-      SOURCE_DIR GSL-src # prevent "<gsl/...>" vs GSL/ macOS warning
-      INSTALL_DIR ${CMAKE_BINARY_DIR}
-      CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix <INSTALL_DIR>
-                        --libdir=<INSTALL_DIR>/lib
-                        --enable-shared=no --with-pic
-                        CC=${CMAKE_C_COMPILER}
-                        CFLAGS=${CMAKE_C_FLAGS}
-                        CPPFLAGS=${_gsl_cppflags}
-                        LDFLAGS=${_gsl_ldflags}
-      LOG_DOWNLOAD 1 LOG_CONFIGURE 1 LOG_BUILD 1 LOG_INSTALL 1 LOG_OUTPUT_ON_FAILURE 1
-      BUILD_BYPRODUCTS ${GSL_LIBRARIES}
-      TIMEOUT 600
-    )
-    set(GSL_TARGET GSL)
-    # FIXME: one need to find better way to extract path with GSL include files
-    set(GSL_INCLUDE_DIR ${CMAKE_BINARY_DIR}/GSL-prefix/src/GSL-build)
-    set(GSL_FOUND ON)
-    set(mathmore ON CACHE BOOL "Enabled because builtin_gsl requested (${mathmore_description})" FORCE)
+  if(builtin_gsl)
+    add_subdirectory(builtins/gsl)
   endif()
 endif()
 
@@ -1303,16 +999,14 @@ if(tmva-cpu)
   add_library(ROOT::BLAS ALIAS Blas)
   if (NOT use_gsl_cblas AND BLAS_FOUND)
     target_link_libraries(Blas INTERFACE BLAS::BLAS)
-  elseif(use_gsl_cblas AND builtin_gsl)
-    message(STATUS "Using builtin GSL CBLAS for optional parts of TMVA")
-    add_dependencies(Blas GSL)
-    target_include_directories(Blas INTERFACE ${GSL_INCLUDE_DIR})
-    target_link_libraries(Blas INTERFACE ${GSL_CBLAS_LIBRARY})
-    target_compile_definitions(Blas INTERFACE -DR__USE_CBLAS)
   elseif(use_gsl_cblas AND GSL_FOUND)
-    message(STATUS "Using GSL CBLAS for optional parts of TMVA")
-    target_link_libraries(Blas INTERFACE GSL::gslcblas)
+    if (builtin_gsl)
+      message(STATUS "Using builtin GSL CBLAS for optional parts of TMVA")
+    else()
+      message(STATUS "Using system GSL CBLAS for optional parts of TMVA")
+    endif()
     target_compile_definitions(Blas INTERFACE -DR__USE_CBLAS)
+    target_link_libraries(Blas INTERFACE GSL::gslcblas)
   else()
     if(fail-on-missing)
       message(SEND_ERROR "tmva-cpu can't be built because BLAS was not found!")
@@ -1334,11 +1028,7 @@ if(tmva)
 
     ### Look for package CuDNN.
     if (tmva-cudnn)
-      if (fail-on-missing)
-        find_package(CUDNN REQUIRED)
-      else()
-        find_package(CUDNN)
-      endif()
+      find_package(CUDNN)
       if (CUDNN_FOUND)
         message(STATUS "CuDNN library found: " ${CUDNN_LIBRARIES})
         # Once proper cuDNN support in CMake, replace this with an alias target:
@@ -1346,32 +1036,22 @@ if(tmva)
         set_property(TARGET ROOT::cuDNN PROPERTY IMPORTED_LOCATION ${CUDNN_LIBRARIES})
         target_include_directories(ROOT::cuDNN INTERFACE ${CUDNN_INCLUDE_DIR})
       else()
-        message(STATUS "CuDNN library not found")
-        set(tmva-cudnn OFF CACHE BOOL "Disabled because cuDNN not found" FORCE)
+        message(SEND_ERROR "cudnn not found  while -Dtmva-cudnn=ON. Install it on the system, or disable option 'tmva-cudnn'")
       endif()
     endif()
+  else()
+    set(tmva-cudnn OFF CACHE BOOL "Disabled because 'tmva-gpu' unavailable (${tmva-cudnn_description})" FORCE)
   endif()
-  if(tmva-pymva OR tmva-sofie)
-    if(fail-on-missing AND (NOT Python3_NumPy_FOUND OR NOT Python3_Development_FOUND))
+  if(tmva-pymva)
+    if(NOT Python3_NumPy_FOUND OR NOT Python3_Development_FOUND)
       message(SEND_ERROR "TMVA: numpy python package or Python development package not found and tmva-pymva component required"
                           " (python executable: ${Python3_EXECUTABLE})")
-    elseif(NOT Python3_NumPy_FOUND OR NOT Python3_Development_FOUND)
-      message(STATUS "TMVA: Numpy or Python development package not found for python ${Python3_EXECUTABLE}. Switching off tmva-pymva option")
-      set(tmva-pymva OFF CACHE BOOL "Disabled because Numpy or Python development package were not found (${tmva-pymva_description})" FORCE)
     endif()
-  endif()
-  if (R_FOUND)
-    #Rmva is enable when r is found and tmva is on
-    set(tmva-rmva ON)
-  endif()
-  if(tmva-rmva AND NOT R_FOUND)
-    set(tmva-rmva  OFF CACHE BOOL "Disabled because R was not found (${tmva-rmva_description})"  FORCE)
   endif()
 else()
   set(tmva-gpu   OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-gpu_description})"   FORCE)
-  set(tmva-cudnn OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-rmva_description})"  FORCE)
+  set(tmva-cudnn OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-cudnn_description})"  FORCE)
   set(tmva-pymva OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-pymva_description})" FORCE)
-  set(tmva-rmva  OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-rmva_description})"  FORCE)
 endif(tmva)
 
 #---Check for PyROOT---------------------------------------------------------------------
@@ -1411,201 +1091,53 @@ if (mpi)
   message(STATUS "Looking for MPI")
   find_package(MPI)
   if(NOT MPI_FOUND)
-    if(fail-on-missing)
-      message(SEND_ERROR "MPI not found. Ensure that the installation of MPI is in the CMAKE_PREFIX_PATH."
-        " Example: CMAKE_PREFIX_PATH=<MPI_install_path> (e.g. \"/usr/local/mpich\")")
-    else()
-      message(STATUS "MPI not found. Ensure that the installation of MPI is in the CMAKE_PREFIX_PATH")
-      message(STATUS "     Example: CMAKE_PREFIX_PATH=<MPI_install_path> (e.g. \"/usr/local/mpich\")")
-      message(STATUS "     For the time being switching OFF 'mpi' option")
-      set(mpi OFF CACHE BOOL "Disabled because MPI not found (${mpi_description})" FORCE)
-    endif()
+    message(SEND_ERROR "MPI not found. Ensure that the installation of MPI is in the CMAKE_PREFIX_PATH."
+      " Example: CMAKE_PREFIX_PATH=<MPI_install_path> (e.g. \"/usr/local/mpich\"). Or disable option 'mpi'")
   endif()
 endif()
 
-#---Check for ZeroMQ when building RooFit::MultiProcess--------------------------------------------
-
-if (roofit_multiprocess)
-    message(STATUS "Looking for ZeroMQ (libzmq)")
-
-    # Temporarily prefer config mode over module mode, so that a CMake-installed system version
-    # gets detected before looking for an autotools-installed system version (which the
-    # FindZeroMQ.cmake module does).
-    set(CMAKE_FIND_PACKAGE_PREFER_CONFIG_ORIGINAL_VALUE ${CMAKE_FIND_PACKAGE_PREFER_CONFIG})
-    set(CMAKE_FIND_PACKAGE_PREFER_CONFIG TRUE)
-
-    find_package(ZeroMQ 4.3.5 REQUIRED)
-
-    # Reset default find_package mode
-    set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ${CMAKE_FIND_PACKAGE_PREFER_CONFIG_ORIGINAL_VALUE})
-    unset(CMAKE_FIND_PACKAGE_PREFER_CONFIG_ORIGINAL_VALUE)
-
-    message(STATUS "Looking for ZeroMQ C++ bindings (cppzmq)")
-    find_package(cppzmq REQUIRED)
-endif (roofit_multiprocess)
-
 #---Check for googletest---------------------------------------------------------------
 if (testing OR testsupport)
-  if (NOT builtin_gtest)
-    if(fail-on-missing)
-      find_package(GTest 1.10 REQUIRED)
-    else()
-      find_package(GTest 1.10)
-      if(NOT GTEST_FOUND)
-        ROOT_CHECK_CONNECTION("testing=OFF")
-        if(NO_CONNECTION)
-          message(STATUS "GTest not found, and no internet connection. Disabling the 'testing' and 'testsupport' options.")
-          set(testing OFF CACHE BOOL "Disabled because testing requested and GTest not found (${builtin_gtest_description}) and there is no internet connection" FORCE)
-          set(testsupport OFF CACHE BOOL "Disabled because testsupport requested and GTest not found (${builtin_gtest_description}) and there is no internet connection" FORCE)
-        else()
-          message(STATUS "GTest not found, switching ON 'builtin_gtest' option.")
-          set(builtin_gtest ON CACHE BOOL "Enabled because testing requested and GTest not found (${builtin_gtest_description})" FORCE)
-        endif()
-      endif()
-    endif()
-  else()
+  if (builtin_gtest)
     ROOT_CHECK_CONNECTION("testing=OFF")
     if(NO_CONNECTION)
       message(STATUS "No internet connection, disabling the 'testing', 'testsupport' and 'builtin_gtest' options")
       set(testing OFF CACHE BOOL "Disabled because there is no internet connection" FORCE)
       set(testsupport OFF CACHE BOOL "Disabled because there is no internet connection" FORCE)
       set(builtin_gtest OFF CACHE BOOL "Disabled because there is no internet connection" FORCE)
+    else()
+      add_subdirectory(builtins/gtest)
     endif()
   endif()
 endif()
 
-if (builtin_gtest)
-  # Add googletest
-  # http://stackoverflow.com/questions/9689183/cmake-googletest
-
-  set(_gtest_byproduct_binary_dir
-    ${CMAKE_CURRENT_BINARY_DIR}/googletest-prefix/src/googletest-build)
-  set(_gtest_byproducts
-    ${_gtest_byproduct_binary_dir}/lib/libgtest.a
-    ${_gtest_byproduct_binary_dir}/lib/libgtest_main.a
-    ${_gtest_byproduct_binary_dir}/lib/libgmock.a
-    ${_gtest_byproduct_binary_dir}/lib/libgmock_main.a
-    )
-
-  set(GTEST_CXX_FLAGS "${ROOT_EXTERNAL_CXX_FLAGS}")
-  if(MSVC)
-     if(winrtdebug)
-      set(GTEST_BUILD_TYPE Debug)
-    else()
-      set(GTEST_BUILD_TYPE Release)
-    endif()
-    set(_gtest_byproducts
-      ${_gtest_byproduct_binary_dir}/lib/gtest.lib
-      ${_gtest_byproduct_binary_dir}/lib/gtest_main.lib
-      ${_gtest_byproduct_binary_dir}/lib/gmock.lib
-      ${_gtest_byproduct_binary_dir}/lib/gmock_main.lib
-    )
-    if(CMAKE_GENERATOR MATCHES Ninja)
-      set(GTEST_BUILD_COMMAND "BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR>")
-    else()
-      set(GTEST_BUILD_COMMAND "BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${GTEST_BUILD_TYPE}")
-    endif()
-    if(asan)
-      if(NOT winrtdebug)
-        set(gtestbuild "RelWithDebInfo")
-      endif()
-      set(GTEST_CXX_FLAGS "${ROOT_EXTERNAL_CXX_FLAGS} ${ASAN_EXTRA_CXX_FLAGS}")
-    endif()
-    set(EXTRA_GTEST_OPTS
-      -DCMAKE_CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG}
-      -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG:PATH=${_gtest_byproduct_binary_dir}/lib/
-      -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_MINSIZEREL:PATH=${_gtest_byproduct_binary_dir}/lib/
-      -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE:PATH=${_gtest_byproduct_binary_dir}/lib/
-      -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO:PATH=${_gtest_byproduct_binary_dir}/lib/
-      -Dgtest_force_shared_crt=ON
-      ${GTEST_BUILD_COMMAND})
-  else()
-    set(GTEST_BUILD_TYPE Release)
-  endif()
-  if(APPLE)
-    set(EXTRA_GTEST_OPTS
-      -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT})
-  endif()
-  set(ROOT_GOOGLETEST_VERSION 1.17.0) # https://github.com/google/googletest/releases/tag/v1.17.0 Date: Apr 30, 2025
-  set(ROOT_GOOGLETEST_HASH "65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c")
-  ExternalProject_Add(
-    googletest
-    # GIT_REPOSITORY https://github.com/google/googletest.git
-    # GIT_SHALLOW 1
-    # GIT_TAG v1.17.0
-    URL ${lcgpackages}/googletest-${ROOT_GOOGLETEST_VERSION}.tar.gz
-    URL_HASH SHA256=${ROOT_GOOGLETEST_HASH}
-    UPDATE_COMMAND ""
-    # # Force separate output paths for debug and release builds to allow easy
-    # # identification of correct lib in subsequent TARGET_LINK_LIBRARIES commands
-    # CMAKE_ARGS -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG:PATH=DebugLibs
-    #            -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE:PATH=ReleaseLibs
-    #            -Dgtest_force_shared_crt=ON
-    CMAKE_ARGS -G ${CMAKE_GENERATOR}
-                  -DCMAKE_BUILD_TYPE=${GTEST_BUILD_TYPE}
-                  -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-                  -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
-                  -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
-                  -DCMAKE_CXX_FLAGS=${GTEST_CXX_FLAGS}
-                  -DCMAKE_AR=${CMAKE_AR}
-                  -DCMAKE_INSTALL_PREFIX=${CMAKE_INSTALL_PREFIX}
-                  ${EXTRA_GTEST_OPTS}
-    # Disable install step
-    INSTALL_COMMAND ""
-    BUILD_BYPRODUCTS ${_gtest_byproducts}
-    # Wrap download, configure and build steps in a script to log output
-    LOG_DOWNLOAD ON LOG_CONFIGURE ON LOG_BUILD ON LOG_OUTPUT_ON_FAILURE ON
-    TIMEOUT 600
-  )
-
-  # Specify include dirs for gtest and gmock
-  ExternalProject_Get_Property(googletest source_dir)
-  set(GTEST_INCLUDE_DIR ${source_dir}/googletest/include)
-  set(GMOCK_INCLUDE_DIR ${source_dir}/googlemock/include)
-  # Create the directories. Prevents bug https://gitlab.kitware.com/cmake/cmake/issues/15052
-  file(MAKE_DIRECTORY ${GTEST_INCLUDE_DIR} ${GMOCK_INCLUDE_DIR})
-
-  # Libraries
-  ExternalProject_Get_Property(googletest binary_dir)
-  set(_G_LIBRARY_PATH ${binary_dir}/lib/)
-
-  # Use gmock_main instead of gtest_main because it initializes gtest as well.
-  # Note: The libraries are listed in reverse order of their dependencies.
-  foreach(lib gtest gtest_main gmock gmock_main)
-    add_library(${lib} IMPORTED STATIC GLOBAL)
-    set_target_properties(${lib} PROPERTIES
-      IMPORTED_LOCATION "${_G_LIBRARY_PATH}${CMAKE_STATIC_LIBRARY_PREFIX}${lib}${CMAKE_STATIC_LIBRARY_SUFFIX}"
-    )
-    add_dependencies(${lib} googletest)
-    if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND
-        ${CMAKE_CXX_COMPILER_VERSION} VERSION_GREATER_EQUAL 9)
-      target_compile_options(${lib} INTERFACE -Wno-deprecated-copy)
+if (testing OR testsupport)
+  # Verify that all GTest subcomponents are installed
+  foreach(LIBNAME gtest_main gmock_main gtest gmock)
+    if(NOT TARGET GTest::${LIBNAME} AND NOT TARGET ${LIBNAME})
+      message(SEND_ERROR "Missing installation of GTest subcomponent ${LIBNAME}")
     endif()
   endforeach()
-  target_include_directories(gtest INTERFACE ${GTEST_INCLUDE_DIR})
-  target_include_directories(gmock INTERFACE ${GMOCK_INCLUDE_DIR})
-
-  set_property(TARGET gtest PROPERTY IMPORTED_LOCATION ${_G_LIBRARY_PATH}/${CMAKE_STATIC_LIBRARY_PREFIX}gtest${CMAKE_STATIC_LIBRARY_SUFFIX})
-  set_property(TARGET gtest_main PROPERTY IMPORTED_LOCATION ${_G_LIBRARY_PATH}/${CMAKE_STATIC_LIBRARY_PREFIX}gtest_main${CMAKE_STATIC_LIBRARY_SUFFIX})
-  set_property(TARGET gmock PROPERTY IMPORTED_LOCATION ${_G_LIBRARY_PATH}/${CMAKE_STATIC_LIBRARY_PREFIX}gmock${CMAKE_STATIC_LIBRARY_SUFFIX})
-  set_property(TARGET gmock_main PROPERTY IMPORTED_LOCATION ${_G_LIBRARY_PATH}/${CMAKE_STATIC_LIBRARY_PREFIX}gmock_main${CMAKE_STATIC_LIBRARY_SUFFIX})
-
+  # Starting from cmake 3.23, the GTest targets will have stable names.
+  # ROOT was updated to use those, but for older CMake versions, we have to declare the aliases:
+  foreach(LIBNAME gtest_main gmock_main gtest gmock)
+    if(NOT TARGET GTest::${LIBNAME} AND TARGET ${LIBNAME})
+      add_library(GTest::${LIBNAME} ALIAS ${LIBNAME})
+    endif()
+  endforeach()
 endif()
 
-# Starting from cmake 3.23, the GTest targets will have stable names.
-# ROOT was updated to use those, but for older CMake versions, we have to declare the aliases:
-foreach(LIBNAME gtest_main gmock_main gtest gmock)
-  if(NOT TARGET GTest::${LIBNAME} AND TARGET ${LIBNAME})
-    add_library(GTest::${LIBNAME} ALIAS ${LIBNAME})
-  endif()
-endforeach()
-
 #------------------------------------------------------------------------------------
-if(webgui AND NOT builtin_openui5)
-  ROOT_CHECK_CONNECTION("builtin_openui5=ON")
-  if(NO_CONNECTION)
-    message(STATUS "No internet connection, switching to 'builtin_openui5' option")
-    set(builtin_openui5 ON CACHE BOOL "Enabled because there is no internet connection" FORCE)
+if(http)
+  if(builtin_mathjax)
+    ROOT_CHECK_CONNECTION("builtin_mathjax=OFF")
+    if (NO_CONNECTION)
+      message(SEND_ERROR "builtin_mathjax=ON requires internet connection, check it or disable feature")
+      list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_mathjax=OFF)
+    endif()
+    add_subdirectory(builtins/mathjax)
+  else()
+    message(WARNING "Without builtin_mathjax option TMathText rendering will not work in jsroot")
   endif()
 endif()
 
@@ -1621,51 +1153,18 @@ if(webgui)
         $ENV{OPENUI5DIR} ${CMAKE_BINARY_DIR}/ui5/distribution)
   else()
     if(builtin_openui5)
-      ExternalProject_Add(
-        OPENUI5
-        URL ${CMAKE_SOURCE_DIR}/builtins/openui5/openui5.tar.gz
-        URL_HASH SHA256=b9e6495d8640302d9cf2fe3c99331311335aaab0f48794565ebd69ecc7449e58
-        CONFIGURE_COMMAND ""
-        BUILD_COMMAND ""
-        INSTALL_COMMAND ""
-        SOURCE_DIR ${CMAKE_BINARY_DIR}/ui5/distribution
-        TIMEOUT 600
-      )
+      ROOT_CHECK_CONNECTION("builtin_openui5=OFF")
+      if (NO_CONNECTION)
+         message(SEND_ERROR "builtin_openui5=ON requires internet connection, check it or disable feature")
+         list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_openui5=OFF)
+      endif()
+      add_subdirectory(builtins/openui5)
     else()
-      ExternalProject_Add(
-        OPENUI5
-        URL https://github.com/SAP/openui5/releases/download/1.135.0/openui5-runtime-1.135.0.zip
-        URL_HASH SHA256=13acdb88a7f3f1d4afef6d1d500b53bccc4b593e7acf442721bb4e3da4e2690b
-        CONFIGURE_COMMAND ""
-        BUILD_COMMAND ""
-        INSTALL_COMMAND ""
-        SOURCE_DIR ${CMAKE_BINARY_DIR}/ui5/distribution
-        TIMEOUT 600
-      )
+      message(SEND_ERROR "Without builtin_openui5 option most of webgui components will not work, either disable webgui or enable builtin_openui5")
+      list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_openui5=ON)
     endif()
-    install(DIRECTORY ${CMAKE_BINARY_DIR}/ui5/distribution/ DESTINATION ${CMAKE_INSTALL_OPENUI5DIR}/distribution/ COMPONENT libraries FILES_MATCHING PATTERN "*")
   endif()
-  ExternalProject_Add(
-    RENDERCORE
-    URL ${CMAKE_SOURCE_DIR}/builtins/rendercore/RenderCore-1.9.tar.gz
-    URL_HASH SHA256=7728f00ee5e907c36b25aad56fbc73881c7c9faf47a36bee5efd2054bc4ecc6c
-    CONFIGURE_COMMAND ""
-    BUILD_COMMAND ""
-    INSTALL_COMMAND ""
-    SOURCE_DIR ${CMAKE_BINARY_DIR}/ui5/eve7/rcore
-    TIMEOUT 600
-  )
-  ExternalProject_Add(
-     MATHJAX
-     URL ${CMAKE_SOURCE_DIR}/documentation/doxygen/mathjax.tar.gz
-     URL_HASH SHA256=c5e22e60430a65963a87ab4dcc8856b9be5bd434d3b3871f27ee65b584c3c3ea
-     CONFIGURE_COMMAND ""
-     BUILD_COMMAND ""
-     INSTALL_COMMAND ""
-     SOURCE_DIR ${CMAKE_BINARY_DIR}/js/mathjax/
-     TIMEOUT 600
-  )
-  install(DIRECTORY ${CMAKE_BINARY_DIR}/ui5/eve7/rcore/ DESTINATION ${CMAKE_INSTALL_OPENUI5DIR}/eve7/rcore/ COMPONENT libraries FILES_MATCHING PATTERN "*")
+  add_subdirectory(builtins/rendercore)
 endif()
 
 #------------------------------------------------------------------------------------
@@ -1730,6 +1229,52 @@ else()
           return 0;
       }
   " ROOT_HAVE_EXPERIMENTAL_SIMD)
+endif()
+
+# On platforms with AVX-512, the libstdc++ implementation of
+# <experimental/simd> (from GCC up to at least 16) fails to compile with
+# non-GCC front ends (Clang, Intel icpx) because of a static_assert in the
+# _VecBltnBtmsk (AVX-512 mask) ABI that requires `long long` and `long` to be
+# the same type. The bug fires only for the AVX-512 mask ABI path, so we work
+# around it by pinning ROOT's simd alias (Math/Types.h) to the 256-bit AVX2
+# ABI variant instead of the platform-native ABI. That keeps the ABI of
+# Float_v/Double_v/... consistent across all TUs (no `-mno-avx512f` needed)
+# and lets the rest of ROOT keep its native AVX-512 codegen.
+set(ROOT_EXPERIMENTAL_SIMD_PIN_AVX_ABI FALSE CACHE INTERNAL
+    "Pin <experimental/simd> alias to the 256-bit ABI to dodge libstdc++ AVX-512 bug")
+if(ROOT_HAVE_EXPERIMENTAL_SIMD)
+  set(_simd_realistic_test "
+      #include <experimental/simd>
+      int main() {
+          std::experimental::native_simd<double> a(1.0), b(2.0);
+          where(a > b, a) = b;
+          return 0;
+      }
+  ")
+  check_cxx_source_compiles("${_simd_realistic_test}"
+                            ROOT_EXPERIMENTAL_SIMD_FULL_USAGE_OK)
+  if(NOT ROOT_EXPERIMENTAL_SIMD_FULL_USAGE_OK)
+    set(_simd_pinned_abi_test "
+        #include <experimental/simd>
+        namespace stx = std::experimental;
+        int main() {
+            stx::simd<double, stx::simd_abi::__avx> a(1.0), b(2.0);
+            where(a > b, a) = b;
+            return 0;
+        }
+    ")
+    check_cxx_source_compiles("${_simd_pinned_abi_test}"
+                              ROOT_EXPERIMENTAL_SIMD_AVX_ABI_OK)
+    if(ROOT_EXPERIMENTAL_SIMD_AVX_ABI_OK)
+      set(ROOT_EXPERIMENTAL_SIMD_PIN_AVX_ABI TRUE CACHE INTERNAL "" FORCE)
+      message(STATUS "Working around libstdc++ <experimental/simd> AVX-512 bug "
+                     "by pinning Math/Types.h to the 256-bit AVX ABI")
+    else()
+      message(STATUS "Disabling experimental/simd-based features: libstdc++ "
+                     "header fails to compile in this configuration")
+      set(ROOT_HAVE_EXPERIMENTAL_SIMD FALSE CACHE INTERNAL "" FORCE)
+    endif()
+  endif()
 endif()
 
 #------------------------------------------------------------------------------------

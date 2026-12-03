@@ -9,8 +9,6 @@
  * For the list of contributors see $ROOTSYS/README/CREDITS.             *
  *************************************************************************/
 
-#include <iostream>
-#include "Strlen.h"
 #include "TROOT.h"
 #include "TAttText.h"
 #include "TVirtualPad.h"
@@ -21,6 +19,8 @@
 #include "TError.h"
 #include "TColor.h"
 
+#include <iostream>
+#include <cstring>
 
 /** \class TAttText
 \ingroup Base
@@ -316,7 +316,7 @@ void TAttText::Copy(TAttText &atttext) const
 
 Float_t TAttText::GetTextSizePercent(Float_t size)
 {
-   if ((GetTextFont() % 2 < 3) || !gPad)
+   if ((GetTextFont() % 10 < 3) || !gPad)
       return size;
 
    auto size0 = fTextSize;
@@ -426,7 +426,7 @@ void TAttText::SetTextAttributes()
 /// Set a transparent text color.
 /// \param tcolor defines the text color
 /// \param talpha defines the percentage of opacity from 0. (fully transparent) to 1. (fully opaque).
-/// \note talpha is ignored (treated as 1) if the TCanvas has no GL support activated.
+/// \note talpha is used only on the [supported platforms](\ref col_trans_available).
 
 void TAttText::SetTextColorAlpha(Color_t tcolor, Float_t talpha)
 {

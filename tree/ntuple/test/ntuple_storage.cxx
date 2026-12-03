@@ -214,13 +214,15 @@ TEST(RNTuple, PageFilling)
          writer->Fill();
    }
 
-   auto reader = RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   RNTupleReadOptions opts;
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+   auto reader = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
    const auto &desc = reader->GetDescriptor();
    EXPECT_EQ(1u, desc.GetNClusters());
    const auto colIdX = desc.FindLogicalColumnId(desc.FindFieldId("x"), 0, 0);
    const auto colIdY = desc.FindLogicalColumnId(desc.FindFieldId("y"), 0, 0);
 
-   const auto &clusterDesc = desc.GetClusterDescriptor(desc.FindClusterId(0, 0));
+   const auto &clusterDesc = *desc.GetActiveClusterIterable().begin();
    const auto &prX = clusterDesc.GetPageRange(colIdX);
    const auto &prY = clusterDesc.GetPageRange(colIdY);
    ASSERT_EQ(1u, prX.GetPageInfos().size());
@@ -262,7 +264,9 @@ TEST(RNTuple, PageFillingString)
       ntuple->Fill(); // main write page is half full here; RColumn::AppendV should flush the shadow page
    }
 
-   auto ntuple = RNTupleReader::Open("ntpl", fileGuard.GetPath());
+   RNTupleReadOptions opts;
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+   auto ntuple = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
    auto viewX = ntuple->GetView<std::string>("x");
    ASSERT_EQ(5u, ntuple->GetNEntries());
    EXPECT_EQ("01234567890123456", viewX(0));
@@ -273,19 +277,24 @@ TEST(RNTuple, PageFillingString)
 
    const auto &desc = ntuple->GetDescriptor();
    EXPECT_EQ(4u, desc.GetNClusters());
-   const auto &cd1 = desc.GetClusterDescriptor(desc.FindClusterId(1, 0));
+   auto clusterIter = desc.GetActiveClusterIterable().begin();
+   const auto &cd1 = *clusterIter;
+   ++clusterIter;
    const auto &pr1 = cd1.GetPageRange(1);
    ASSERT_EQ(2u, pr1.GetPageInfos().size());
    EXPECT_EQ(16u, pr1.GetPageInfos()[0].GetNElements());
    EXPECT_EQ(1u, pr1.GetPageInfos()[1].GetNElements());
-   const auto &cd2 = desc.GetClusterDescriptor(desc.FindNextClusterId(cd1.GetId()));
+   const auto &cd2 = *clusterIter;
+   ++clusterIter;
    const auto &pr2 = cd2.GetPageRange(1);
    ASSERT_EQ(1u, pr2.GetPageInfos().size());
    EXPECT_EQ(16u, pr2.GetPageInfos()[0].GetNElements());
-   const auto &cd3 = desc.GetClusterDescriptor(desc.FindNextClusterId(cd2.GetId()));
+   const auto &cd3 = *clusterIter;
+   ++clusterIter;
    const auto &pr3 = cd3.GetPageRange(1);
    ASSERT_EQ(0u, pr3.GetPageInfos().size());
-   const auto &cd4 = desc.GetClusterDescriptor(desc.FindNextClusterId(cd3.GetId()));
+   const auto &cd4 = *clusterIter;
+   ++clusterIter;
    const auto &pr4 = cd4.GetPageRange(1);
    ASSERT_EQ(2u, pr4.GetPageInfos().size());
    EXPECT_EQ(16u, pr4.GetPageInfos()[0].GetNElements());
@@ -312,7 +321,9 @@ TEST(RNTuple, FlushColumns)
    }
 
    // If FlushColumns() worked, there will be two pages with one element each.
-   auto reader = RNTupleReader::Open("f", fileGuard.GetPath());
+   RNTupleReadOptions opts;
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+   auto reader = RNTupleReader::Open("f", fileGuard.GetPath(), opts);
    const auto &descriptor = reader->GetDescriptor();
 
    auto fieldId = descriptor.FindFieldId("pt");
@@ -919,8 +930,10 @@ TEST(RPageStorageFile, MultiKeyBlob_Pages)
       auto iU = modelUcmp->MakeField<std::uint32_t>("i");
       auto fC = modelComp->MakeField<double>("f");
       auto iC = modelComp->MakeField<std::uint32_t>("i");
-      auto ntupleUcmp = RNTupleReader::Open(std::move(modelUcmp), "myNTuple", fileGuardUcmp.GetPath());
-      auto ntupleComp = RNTupleReader::Open(std::move(modelComp), "myNTuple", fileGuardComp.GetPath());
+      RNTupleReadOptions opts;
+      opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+      auto ntupleUcmp = RNTupleReader::Open(std::move(modelUcmp), "myNTuple", fileGuardUcmp.GetPath(), opts);
+      auto ntupleComp = RNTupleReader::Open(std::move(modelComp), "myNTuple", fileGuardComp.GetPath(), opts);
 
       // Verify that the pages are larger than maxKeySize
       EXPECT_GT(ntupleComp->GetDescriptor()
@@ -1094,14 +1107,15 @@ TEST(RPageSink, SamePageMerging)
       writer->Fill();
       writer.reset();
 
-      auto reader = RNTupleReader::Open("ntpl", fileGuard.GetPath());
+      RNTupleReadOptions opts;
+      opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+      auto reader = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
       EXPECT_EQ(1u, reader->GetNEntries());
 
       const auto &desc = reader->GetDescriptor();
       const auto pxColId = desc.FindPhysicalColumnId(desc.FindFieldId("px"), 0, 0);
       const auto pyColId = desc.FindPhysicalColumnId(desc.FindFieldId("py"), 0, 0);
-      const auto clusterId = desc.FindClusterId(pxColId, 0);
-      const auto &clusterDesc = desc.GetClusterDescriptor(clusterId);
+      const auto &clusterDesc = *desc.GetActiveClusterIterable().begin();
       EXPECT_EQ(enable, clusterDesc.GetPageRange(pxColId).Find(0).GetLocator().GetPosition<std::uint64_t>() ==
                            clusterDesc.GetPageRange(pyColId).Find(0).GetLocator().GetPosition<std::uint64_t>());
 
@@ -1246,4 +1260,103 @@ TEST(RPageSinkFile, CloneAsHidden)
    }
    EXPECT_TRUE(found[0]);
    EXPECT_TRUE(found[1]);
+}
+
+TEST(RPageSink, AddColumnRepresentation)
+{
+   FileRaii fileGuard("test_ntuple_page_sink_add_colrep.root");
+
+   auto file = std::unique_ptr<TFile>(TFile::Open(fileGuard.GetPath().c_str(), "RECREATE"));
+   auto sink = std::make_unique<RPageSinkFile>("ntuple", *file, RNTupleWriteOptions());
+   auto model = RNTupleModel::Create();
+   auto fInt = std::make_unique<RField<int>>("int");
+   fInt->SetColumnRepresentatives({{ROOT::ENTupleColumnType::kInt32}});
+   model->AddField(std::move(fInt));
+   sink->Init(*model);
+
+   const auto fId = sink->GetDescriptor().FindFieldId("int");
+   const auto &desc = sink->GetDescriptor();
+   const auto &fdesc = desc.GetFieldDescriptor(fId);
+   std::vector<ROOT::Internal::RColumnFormat> newRepr{{ROOT::ENTupleColumnType::kSplitInt32}};
+   sink->AddColumnRepresentation(fdesc, newRepr, 0);
+
+   EXPECT_EQ(fdesc.GetColumnCardinality(), 1);
+   EXPECT_EQ(fdesc.GetLogicalColumnIds().size(), 2);
+
+   const auto &col1 = desc.GetColumnDescriptor(0);
+   const auto &col2 = desc.GetColumnDescriptor(1);
+   EXPECT_EQ(col1.GetType(), ROOT::ENTupleColumnType::kInt32);
+   EXPECT_EQ(col2.GetType(), ROOT::ENTupleColumnType::kSplitInt32);
+}
+
+TEST(RPageSink, AddColumnRepresentationWithData)
+{
+   FileRaii fileGuard("test_ntuple_page_sink_add_colrep_data.root");
+
+   auto file = std::unique_ptr<TFile>(TFile::Open(fileGuard.GetPath().c_str(), "RECREATE"));
+   auto sink = std::make_unique<RPageSinkFile>("ntuple", *file, RNTupleWriteOptions());
+   auto model = RNTupleModel::Create();
+   auto fInt = std::make_unique<RField<int>>("int");
+   fInt->SetColumnRepresentatives({{ROOT::ENTupleColumnType::kInt32}});
+   model->AddField(std::move(fInt));
+   sink->Init(*model);
+
+   const auto fId = sink->GetDescriptor().FindFieldId("int");
+   const auto &desc = sink->GetDescriptor();
+   const auto &fdesc = desc.GetFieldDescriptor(fId);
+   std::vector<ROOT::Internal::RColumnFormat> newRepr{{ROOT::ENTupleColumnType::kSplitInt32}};
+   sink->AddColumnRepresentation(fdesc, newRepr, 0);
+
+   EXPECT_EQ(fdesc.GetColumnCardinality(), 1);
+   EXPECT_EQ(fdesc.GetLogicalColumnIds().size(), 2);
+
+   const auto &col1 = desc.GetColumnDescriptor(0);
+   const auto &col2 = desc.GetColumnDescriptor(1);
+   EXPECT_EQ(col1.GetType(), ROOT::ENTupleColumnType::kInt32);
+   EXPECT_EQ(col2.GetType(), ROOT::ENTupleColumnType::kSplitInt32);
+}
+
+TEST(RPageSource, MetadataMode)
+{
+   FileRaii fileGuard("test_ntuple_page_source_metadata_mode.root");
+
+   auto model = RNTupleModel::Create();
+   auto ptrCtr = model->MakeField<int>("ctr");
+   {
+      auto writer = RNTupleWriter::Recreate(std::move(model), "ntpl", fileGuard.GetPath());
+      for (int i = 0; i < 1000; ++i) {
+         *ptrCtr = i;
+         writer->Fill();
+         writer->CommitCluster(true /* commit cluster group */);
+      }
+   }
+
+   RNTupleReadOptions opts;
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kEager);
+   auto reader = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusterGroups());
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusters());
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNActiveClusters());
+
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kDefault);
+   reader = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusterGroups());
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusters());
+   EXPECT_EQ(0u, reader->GetDescriptor().GetNActiveClusters());
+
+   opts.SetMetadataMode(RNTupleReadOptions::EMetadataMode::kOnDemand);
+   reader = RNTupleReader::Open("ntpl", fileGuard.GetPath(), opts);
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusterGroups());
+   EXPECT_EQ(1000u, reader->GetDescriptor().GetNClusters());
+   EXPECT_EQ(0u, reader->GetDescriptor().GetNActiveClusters());
+
+   ptrCtr = reader->GetModel().GetDefaultEntry().GetPtr<int>("ctr");
+   reader->LoadEntry(500);
+   EXPECT_EQ(500, *ptrCtr);
+   reader->LoadEntry(999);
+   EXPECT_EQ(999, *ptrCtr);
+   reader->LoadEntry(0);
+   EXPECT_EQ(0, *ptrCtr);
+   EXPECT_LT(0, reader->GetDescriptor().GetNActiveClusters());
+   EXPECT_GT(1000, reader->GetDescriptor().GetNActiveClusters());
 }

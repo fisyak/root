@@ -22,6 +22,8 @@
 #include "TROOT.h"
 #include "TPad.h"
 #include "TCanvas.h"
+#include "TCanvasImp.h"
+#include "TImage.h"
 
 #include "TColorGradient.h"
 #include "TGLPadPainter.h"
@@ -168,6 +170,14 @@ void TGLPadPainter::ClearWindow(Int_t device)
    auto ctxt = gVirtualX->GetWindowContext(device);
    if (ctxt)
       gVirtualX->ClearWindowW(ctxt);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Returns true when X11 backend is used
+
+Bool_t TGLPadPainter::IsX11() const
+{
+   return gVirtualX->InheritsFrom("TGX11");
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -355,11 +365,10 @@ void TGLPadPainter::DrawLine(Double_t x1, Double_t y1, Double_t x2, Double_t y2)
       //that TView3D wants to draw itself in a XOR mode, via
       //gVirtualX.
       // TODO: only here set line attributes to virtual x
-      if (fWinContext && (gVirtualX->GetDrawModeW(fWinContext) == TVirtualX::kInvert)) {
+      if (IsInvertMode())
          gVirtualX->DrawLineW(fWinContext,
                              gPad->XtoAbsPixel(x1), gPad->YtoAbsPixel(y1),
                              gPad->XtoAbsPixel(x2), gPad->YtoAbsPixel(y2));
-      }
 
       return;
    }
@@ -395,13 +404,11 @@ void TGLPadPainter::DrawLine(Double_t x1, Double_t y1, Double_t x2, Double_t y2)
 void TGLPadPainter::DrawLineNDC(Double_t u1, Double_t v1, Double_t u2, Double_t v2)
 {
    if (fLocked) {
-      // this code used when crosshair cursor is drawn
-      if (fWinContext && (gVirtualX->GetDrawModeW(fWinContext) == TVirtualX::kInvert)) {
-         // TODO: only here set line attributes to virtual x
+      // this code used when crosshair cursor is drawn or interactive objects move
+      if (IsInvertMode())
          gVirtualX->DrawLineW(fWinContext,
                               gPad->UtoAbsPixel(u1), gPad->VtoAbsPixel(v1),
                               gPad->UtoAbsPixel(u2), gPad->VtoAbsPixel(v2));
-      }
       return;
    }
 
@@ -427,12 +434,11 @@ void TGLPadPainter::DrawBox(Double_t x1, Double_t y1, Double_t x2, Double_t y2, 
       //that TView3D wants to draw itself in a XOR mode, via
       //gVirtualX.
       // TODO: only here set line attributes to virtual x
-      if (fWinContext && (gVirtualX->GetDrawModeW(fWinContext) == TVirtualX::kInvert)) {
+      if (IsInvertMode())
          gVirtualX->DrawBoxW(fWinContext,
                              gPad->XtoAbsPixel(x1), gPad->YtoAbsPixel(y1),
                              gPad->XtoAbsPixel(x2), gPad->YtoAbsPixel(y2),
                              (TVirtualX::EBoxMode) mode);
-      }
       return;
    }
 
@@ -522,9 +528,20 @@ void TGLPadPainter::DrawFillArea(Int_t n, const Float_t *x, const Float_t *y)
 ////////////////////////////////////////////////////////////////////////////////
 ///Draw poly-line in user coordinates.
 
-void TGLPadPainter::DrawPolyLine(Int_t n, const Double_t *x, const Double_t *y)
+template<class ValueType>
+void TGLPadPainter::DrawPolyLineHelper(Int_t n, const ValueType *x, const ValueType *y)
 {
-   if (fLocked) return;
+   if (fLocked) {
+      if (IsInvertMode() && (n > 1)) {
+         std::vector<TPoint> xy(n);
+         for (Int_t i = 0; i < n; ++i) {
+            xy[i].fX = (SCoord_t) gPad->XtoAbsPixel(x[i]);
+            xy[i].fY = (SCoord_t) gPad->YtoAbsPixel(y[i]);
+         }
+         gVirtualX->DrawPolyLineW(fWinContext, xy.size(), xy.data());
+      }
+      return;
+   }
 
    const Rgl::Pad::LineAttribSet lineAttribs(kTRUE, GetAttLine().GetLineStyle(), fLimits.GetMaxLineWidth(), kTRUE, &GetAttLine());
 
@@ -557,25 +574,19 @@ void TGLPadPainter::DrawPolyLine(Int_t n, const Double_t *x, const Double_t *y)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-///Never called?
+/// Draw poly-line in user coordinates.
+
+void TGLPadPainter::DrawPolyLine(Int_t n, const Double_t *x, const Double_t *y)
+{
+   DrawPolyLineHelper(n, x, y);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Draw poly-line in user coordinates.
 
 void TGLPadPainter::DrawPolyLine(Int_t n, const Float_t *x, const Float_t *y)
 {
-   if (fLocked) return;
-
-   const Rgl::Pad::LineAttribSet lineAttribs(kTRUE, GetAttLine().GetLineStyle(), fLimits.GetMaxLineWidth(), kTRUE, &GetAttLine());
-
-   glBegin(GL_LINE_STRIP);
-
-   for (Int_t i = 0; i < n; ++i)
-      glVertex2f(x[i], y[i]);
-
-   if (fIsHollowArea) {
-      glVertex2f(x[0], y[0]);
-      fIsHollowArea = kFALSE;
-   }
-
-   glEnd();
+   DrawPolyLineHelper(n, x, y);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -598,47 +609,45 @@ void TGLPadPainter::DrawPolyLineNDC(Int_t n, const Double_t *u, const Double_t *
    glEnd();
 }
 
-namespace {
+////////////////////////////////////////////////////////////////////////////////
+/// Returns true when invert mode is configured and painter in locked state
+/// Used when non-opaque of objects moving is involved
 
-//Aux. function.
+Bool_t TGLPadPainter::IsInvertMode()
+{
+   return fWinContext && (gVirtualX->GetDrawModeW(fWinContext) == TVirtualX::kInvert);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+///Poly-marker drawing
+
 template<class ValueType>
-void ConvertMarkerPoints(Int_t n, const ValueType *x, const ValueType *y, std::vector<TPoint> & dst);
-
-}
-
-////////////////////////////////////////////////////////////////////////////////
-///Poly-marker.
-
-void TGLPadPainter::DrawPolyMarker(Int_t n, const Double_t *x, const Double_t *y)
+void TGLPadPainter::DrawPolyMarkerHelper(Int_t n, const ValueType *x, const ValueType *y)
 {
-   if (fLocked) return;
+   std::vector<TPoint> poly(n);
 
-   ConvertMarkerPoints(n, x, y, fPoly);
-   DrawPolyMarker();
-}
+   if (fLocked) {
+      if (IsInvertMode()) {
+         for (Int_t i = 0; i < n; ++i) {
+            poly[i].fX = gPad->XtoAbsPixel(x[i]);
+            poly[i].fY = gPad->YtoAbsPixel(y[i]);
+         }
+         gVirtualX->DrawPolyMarkerW(fWinContext, poly.size(), poly.data());
+      }
+      return;
+   }
 
-////////////////////////////////////////////////////////////////////////////////
-///Poly-marker.
+   const UInt_t padH = gPad->GetPadHeight();
 
-void TGLPadPainter::DrawPolyMarker(Int_t n, const Float_t *x, const Float_t *y)
-{
-   if (fLocked) return;
-
-   ConvertMarkerPoints(n, x, y, fPoly);
-   DrawPolyMarker();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-///Poly-marker.
-
-void TGLPadPainter::DrawPolyMarker()
-{
-   if (fLocked) return;
+   for (Int_t i = 0; i < n; ++i) {
+      poly[i].fX = gPad->XtoPixel(x[i]);
+      poly[i].fY = padH - gPad->YtoPixel(y[i]);
+   }
 
    SaveProjectionMatrix();
    glLoadIdentity();
    //
-   glOrtho(0, gPad->GetAbsWNDC() * gPad->GetWw(), 0, gPad->GetAbsHNDC() * gPad->GetWh(), -10., 10.);
+   glOrtho(0, gPad->GetPadWidth(), 0, gPad->GetPadHeight(), -10., 10.);
    //
    glMatrixMode(GL_MODELVIEW);
    //
@@ -649,133 +658,30 @@ void TGLPadPainter::DrawPolyMarker()
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
    glColor4fv(rgba);
 
-
    const Width_t w = TMath::Max(1, Int_t(TAttMarker::GetMarkerLineWidth(GetAttMarker().GetMarkerStyle())));
    glLineWidth(w > fLimits.GetMaxLineWidth() ? fLimits.GetMaxLineWidth() : !w ? 1.f : w);
 
-   fMarker.SetMarkerSizeWidth(GetAttMarker().GetMarkerSize(), w);
-
-   const TPoint *xy = &fPoly[0];
-   const Style_t markerStyle = TAttMarker::GetMarkerStyleBase(GetAttMarker().GetMarkerStyle());
-   const UInt_t n = UInt_t(fPoly.size());
-   switch (markerStyle) {
-   case kDot:
-      fMarker.DrawDot(n, xy);
-      break;
-   case kPlus:
-      fMarker.DrawPlus(n, xy);
-      break;
-   case kStar:
-   case 31:
-      fMarker.DrawStar(n, xy);
-      break;
-   case kCircle:
-   case kOpenCircle:
-      fMarker.DrawCircle(n, xy);
-      break;
-   case kMultiply:
-      fMarker.DrawX(n, xy);
-      break;
-   case kFullDotSmall://"Full dot small"
-      fMarker.DrawFullDotSmall(n, xy);
-      break;
-   case kFullDotMedium:
-      fMarker.DrawFullDotMedium(n, xy);
-      break;
-   case kFullDotLarge:
-   case kFullCircle:
-      fMarker.DrawFullDotLarge(n, xy);
-      break;
-   case kFullSquare:
-      fMarker.DrawFullSquare(n, xy);
-      break;
-   case kFullTriangleUp:
-      fMarker.DrawFullTrianlgeUp(n, xy);
-      break;
-   case kFullTriangleDown:
-      fMarker.DrawFullTrianlgeDown(n, xy);
-      break;
-   case kOpenSquare:
-      glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-      fMarker.DrawFullSquare(n, xy);
-      glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-      break;
-   case kOpenTriangleUp:
-      glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-      fMarker.DrawFullTrianlgeUp(n, xy);
-      glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-      break;
-   case kOpenDiamond:
-      fMarker.DrawDiamond(n, xy);
-      break;
-   case kOpenCross:
-      fMarker.DrawOpenCross(n, xy);
-      break;
-   case kFullStar:
-      fMarker.DrawFullStar(n, xy);
-      break;
-   case kOpenStar:
-      fMarker.DrawOpenStar(n, xy);
-      break;
-   case kOpenTriangleDown:
-      fMarker.DrawOpenTrianlgeDown(n, xy);
-      break;
-   case kFullDiamond:
-      fMarker.DrawFullDiamond(n, xy);
-      break;
-   case kFullCross:
-      fMarker.DrawFullCross(n, xy);
-      break;
-   case kOpenDiamondCross:
-      fMarker.DrawOpenDiamondCross(n, xy);
-      break;
-   case kOpenSquareDiagonal:
-      fMarker.DrawOpenSquareDiagonal(n, xy);
-      break;
-   case kOpenThreeTriangles:
-      fMarker.DrawOpenThreeTriangles(n, xy);
-      break;
-   case kOctagonCross:
-      fMarker.DrawOctagonCross(n, xy);
-      break;
-   case kFullThreeTriangles:
-      fMarker.DrawFullThreeTriangles(n, xy);
-      break;
-   case kOpenFourTrianglesX:
-      fMarker.DrawOpenFourTrianglesX(n, xy);
-      break;
-   case kFullFourTrianglesX:
-      fMarker.DrawFullFourTrianglesX(n, xy);
-      break;
-   case kOpenDoubleDiamond:
-      fMarker.DrawOpenDoubleDiamond(n, xy);
-      break;
-   case kFullDoubleDiamond:
-      fMarker.DrawFullDoubleDiamond(n, xy);
-      break;
-   case kOpenFourTrianglesPlus:
-      fMarker.DrawOpenFourTrianglesPlus(n, xy);
-      break;
-   case kFullFourTrianglesPlus:
-      fMarker.DrawFullFourTrianglesPlus(n, xy);
-      break;
-   case kOpenCrossX:
-      fMarker.DrawOpenCrossX(n, xy);
-      break;
-   case kFullCrossX:
-      fMarker.DrawFullCrossX(n, xy);
-      break;
-   case kFourSquaresX:
-      fMarker.DrawFourSquaresX(n, xy);
-      break;
-   case kFourSquaresPlus:
-      fMarker.DrawFourSquaresPlus(n, xy);
-      break;
-   }
+   Rgl::Pad::MarkerPainter::DrawMarkers(n, poly.data(), GetAttMarker());
 
    RestoreProjectionMatrix();
    glMatrixMode(GL_MODELVIEW);
    glLineWidth(1.f);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+///Poly-marker.
+
+void TGLPadPainter::DrawPolyMarker(Int_t n, const Double_t *x, const Double_t *y)
+{
+   DrawPolyMarkerHelper(n, x, y);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+///Poly-marker.
+
+void TGLPadPainter::DrawPolyMarker(Int_t n, const Float_t *x, const Float_t *y)
+{
+   DrawPolyMarkerHelper(n, x, y);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -800,6 +706,16 @@ void TGLPadPainter::SelectGLFont(Font_t font, Float_t tsize)
 
    fFM.RegisterFont(textSize, name, TGLFont::kTexture, fF);
 }
+
+////////////////////////////////////////////////////////////////////////////////
+/// Indicate that TTF can be used for text metrics
+/// Drawing done with FTGL which is based on Freetype library
+
+Bool_t TGLPadPainter::HasTTFonts() const
+{
+   return kTRUE;
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Helper function to draw text
@@ -832,42 +748,6 @@ void TGLPadPainter::DrawTextHelper(Double_t x, Double_t y, const Char *text, ETe
    RestoreProjectionMatrix();
 
    glMatrixMode(GL_MODELVIEW);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Helper function to get text extent
-
-template<class Char_t>
-void TGLPadPainter::TextExtentHelper(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const Char_t *text)
-{
-   SelectGLFont(font, size);
-
-   Float_t llx, lly, llz, urx, ury, urz;
-   fF.BBox(text, llx, lly, llz, urx, ury, urz);
-   urx -= llx;
-   ury -= lly;
-   w = (UInt_t) (urx > 0. ? urx : 0.);
-   h = (UInt_t) (ury > 0. ? ury : 0.);
-   (void) llz;
-   (void) urz;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Helper function to get text ascent / descent
-
-template<class Char_t>
-void TGLPadPainter::TextAscentDescentHelper(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const Char_t *text)
-{
-   SelectGLFont(font, size);
-
-   Float_t llx, lly, llz, urx, ury, urz;
-   fF.BBox(text, llx, lly, llz, urx, ury, urz);
-   a = (UInt_t) (ury > 0. ? ury : 0.);
-   d = (UInt_t) (lly < 0. ? -lly : 0.);
-   (void) llx;
-   (void) llz;
-   (void) urx;
-   (void) urz;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -911,50 +791,6 @@ void TGLPadPainter::DrawTextNDC(Double_t u, Double_t v, const char *text, ETextM
    const Double_t xRange = gPad->GetX2() - gPad->GetX1();
    const Double_t yRange = gPad->GetY2() - gPad->GetY1();
    DrawText(gPad->GetX1() + u * xRange, gPad->GetY1() + v * yRange, text, mode);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Get text extent
-
-void TGLPadPainter::GetTextExtent(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const char *text)
-{
-   TextExtentHelper(font, size, w, h, text);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Get text extent
-
-void TGLPadPainter::GetTextExtent(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const wchar_t *text)
-{
-   TextExtentHelper(font, size, w, h, text);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Get text extent
-
-void TGLPadPainter::GetTextAscentDescent(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const char *text)
-{
-   TextAscentDescentHelper(font, size, a, d, text);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Get text extent
-
-void TGLPadPainter::GetTextAscentDescent(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const wchar_t *text)
-{
-   TextAscentDescentHelper(font, size, a, d, text);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Get text advance
-
-UInt_t TGLPadPainter::GetTextAdvance(Font_t font, Double_t size, const char *text, Bool_t)
-{
-   SelectGLFont(font, size);
-
-   auto advance = fF.Advance(text);
-
-   return (UInt_t) (advance > 0. ? advance : 0.);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1032,129 +868,145 @@ void TGLPadPainter::RestoreViewport()
    glViewport(fVp[0], fVp[1], fVp[2], fVp[3]);
 }
 
-////////////////////////////////////////////////////////////////////////////////
-/// Using TImage save frame-buffer contents as a picture.
-
-void TGLPadPainter::SaveImage(TVirtualPad *pad, const char *fileName, Int_t type) const
-{
-   auto canvas = pad->GetCanvas();
-   if (!canvas)
-      return;
-
-   canvas->Flush();
-
-   std::vector<unsigned> buff(canvas->GetWw() * canvas->GetWh());
-   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-   //In case GL_BGRA is not in gl.h (old windows' gl) - comment/uncomment lines.
-   //glReadPixels(0, 0, canvas->GetWw(), canvas->GetWh(), GL_BGRA, GL_UNSIGNED_BYTE, (char *)&buff[0]);
-   glReadPixels(0, 0, canvas->GetWw(), canvas->GetWh(), GL_RGBA, GL_UNSIGNED_BYTE, (char *)&buff[0]);
-
-   std::unique_ptr<TImage> image(TImage::Create());
-   if (!image.get()) {
-      ::Error("TGLPadPainter::SaveImage", "TImage creation failed");
-      return;
-   }
-
-   image->DrawRectangle(0, 0, canvas->GetWw(), canvas->GetWh());
-   UInt_t *argb = image->GetArgbArray();
-
-   if (!argb) {
-      ::Error("TGLPadPainter::SaveImage", "null argb array in TImage object");
-      return;
-   }
-
-   const Int_t nLines  = canvas->GetWh();
-   const Int_t nPixels = canvas->GetWw();
-
-   for (Int_t i = 0; i < nLines; ++i) {
-     Int_t base = (nLines - 1 - i) * nPixels;
-     for (Int_t j = 0; j < nPixels; ++j, ++base) {
-        //Uncomment/comment if you don't have GL_BGRA.
-
-        const UInt_t pix  = buff[base];
-        const UInt_t bgra = ((pix & 0xff) << 16) | (pix & 0xff00) |
-                            ((pix & 0xff0000) >> 16) | (pix & 0xff000000);
-
-        //argb[i * nPixels + j] = buff[base];
-        argb[i * nPixels + j] = bgra;
-     }
-   }
-
-   image->WriteImage(fileName, (TImage::EImageFileTypes)type);
-}
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Draw image on the GL window
 
-void TGLPadPainter::DrawPixels(const unsigned char *pixelData, UInt_t width, UInt_t height,
-                               Int_t dstX, Int_t dstY, Bool_t enableBlending)
+void TGLPadPainter::DrawImage(TImage *img, Int_t dstX, Int_t dstY, Int_t flags)
 {
    if (fLocked)
       return;
 
+   auto width = img->GetWidth();
+   auto height = img->GetHeight();
+   auto pixelData = (unsigned char *) img->GetArgbArray();
+
    if (!pixelData) {
-      //I'd prefer an assert.
-      ::Error("TGLPadPainter::DrawPixels", "pixel data is null");
+      ::Error("TGLPadPainter::DrawImage", "pixel data is null");
       return;
    }
 
-   if (std::numeric_limits<UInt_t>::digits >= 32) {
-      //TASImage uses bit 31 as ...
-      //alpha channel flag! FUUUUUUUUUUUUU .....   !!!
-      CLRBIT(width, 31);
-      CLRBIT(height, 31);
-   }
-
-   if (!width) {
+   if (!width || !height) {
       //Assert is better.
-      ::Error("TGLPadPainter::DrawPixels", "invalid width");
+      ::Error("TGLPadPainter::DrawImage", "invalid image dimentsion");
       return;
    }
 
-   if (!height) {
-      //Assert is better.
-      ::Error("TGLPadPainter::DrawPixels", "invalid height");
+   if (!gPad) {
+      ::Error("TGLPadPainter::DrawImage", "pad is not provided");
       return;
    }
 
-   if (TPad *pad = dynamic_cast<TPad *>(gPad)) {
-      //TASImage passes pixel coordinates in pad's pixmap coordinate space.
-      //While glRasterPosX said to work with 'window' coordinates,
-      //that's a lie :) it does not :)
+   const Double_t rasterX = Double_t(dstX) / gPad->GetPadWidth() * (gPad->GetX2() - gPad->GetX1()) + gPad->GetX1();
 
-      const Double_t rasterX = Double_t(dstX) / (pad->GetAbsWNDC() * pad->GetWw()) *
-                                (pad->GetX2() - pad->GetX1()) + pad->GetX1();
+   const Double_t yRange = gPad->GetY2() - gPad->GetY1();
+   const Double_t rasterY = yRange - Double_t(dstY + height) / gPad->GetPadHeight() * yRange + gPad->GetY1();
 
-      const Double_t yRange = pad->GetY2() - pad->GetY1();
-      const Double_t rasterY = yRange - Double_t(dstY + height) / (pad->GetAbsHNDC() * pad->GetWh()) * yRange +
-                               pad->GetY1();
+   GLdouble oldPos[4] = {};
+   // Save the previous raster pos.
+   glGetDoublev(GL_CURRENT_RASTER_POSITION, oldPos);
 
-      GLdouble oldPos[4] = {};
-      //Save the previous raster pos.
-      glGetDoublev(GL_CURRENT_RASTER_POSITION, oldPos);
+   glRasterPos2d(rasterX, rasterY);
+   // Stupid asimage provides us upside-down image.
+   std::vector<unsigned char> upsideDownImage(4 * width * height);
+   const unsigned char *srcLine = pixelData + 4 * width * (height - 1);
+   unsigned char *dstLine = &upsideDownImage[0];
+   for (UInt_t i = 0; i < height; ++i, srcLine -= 4 * width, dstLine += 4 * width)
+      std::copy(srcLine, srcLine + 4 * width, dstLine);
 
-      glRasterPos2d(rasterX, rasterY);
-      //Stupid asimage provides us upside-down image.
-      std::vector<unsigned char> upsideDownImage(4 * width * height);
-      const unsigned char *srcLine = pixelData + 4 * width * (height - 1);
-      unsigned char *dstLine = &upsideDownImage[0];
-      for (UInt_t i = 0; i < height; ++i, srcLine -= 4 * width, dstLine += 4 * width)
-         std::copy(srcLine, srcLine + 4 * width, dstLine);
+   if (flags) {
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   }
 
-      if (enableBlending) {
-         glEnable(GL_BLEND);
-         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glDrawPixels(width, height, GL_BGRA, GL_UNSIGNED_BYTE, &upsideDownImage[0]);
+
+   if (flags)
+      glDisable(GL_BLEND);
+
+   //Restore raster pos.
+   glRasterPos2d(oldPos[0], oldPos[1]);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Fill image object with the pixel data from the pad
+/// Implements special handling for X11 where ASImage has native implementation
+
+Bool_t TGLPadPainter::FillImageFromPad(TImage *image, TVirtualPad *pad) const
+{
+   auto canvas = pad ? pad->GetCanvas() : nullptr;
+   if (!canvas || !image)
+      return kFALSE;
+
+   UInt_t width  = canvas->GetPadWidth(), height = canvas->GetPadHeight();
+   Int_t x0 = 0, y0 = 0;
+
+   if (pad != canvas) {
+      // GL always paint complete canvas - just extract part out of the complete buffer
+      UInt_t pad_width = pad->GetPadWidth();
+      UInt_t pad_height = pad->GetPadHeight();
+      if (!pad_width || !pad_height) {
+         Error("FillImageFromPad", "Pad dimensions are zero");
+         return kFALSE;
       }
 
-      glDrawPixels(width, height, GL_BGRA, GL_UNSIGNED_BYTE, &upsideDownImage[0]);
+      x0 = TMath::Max(0, pad->UtoAbsPixel(0));
+      y0 = TMath::Max(0, pad->VtoAbsPixel(1));
+      if ((x0 + pad_width > width) || (y0 + pad_height > height)) {
+         Error("FillImageFromPad", "Pad dimensions exceed canvas size");
+         return kFALSE;
+      }
 
-      if (enableBlending)
-         glDisable(GL_BLEND);
+      // because of GL lines swapping need to recalculate first line
+      y0 = height - (y0 + pad_height);
 
-      //Restore raster pos.
-      glRasterPos2d(oldPos[0], oldPos[1]);
-   } else
-      ::Error("TGLPadPainter::DrawPixels", "no pad found to draw");
+      width = pad_width;
+      height = pad_height;
+   }
+
+   // special mode to request window attributes, implemented only in TRootCanvas
+   Int_t update_arg = 101;
+   // on Mac redo update again - no other way found to get GL image updated
+   if (IsCocoa()) {
+      canvas->Update();
+      update_arg = 1;
+   }
+
+   canvas->GetCanvasImp()->UpdateDisplay(update_arg, kFALSE);
+
+#ifndef WIN32
+   // crash on Windows
+   glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+#endif
+
+   glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glReadBuffer(GL_BACK);
+
+   //In case GL_BGRA is not in gl.h (old windows' gl) - comment/uncomment lines.
+   //glReadPixels(0, 0, canvas->GetWw(), canvas->GetWh(), GL_BGRA, GL_UNSIGNED_BYTE, (char *)&buff[0]);
+
+   std::vector<unsigned> buff(width * height);
+
+   glReadPixels(x0, y0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, (char *) buff.data());
+
+   TGLUtil::SwapPixelBuffer((UChar_t *) buff.data(), width, height);
+
+   // convert rgba into bgra
+   for (auto &pix : buff)
+      pix = ((pix & 0xff) << 16) | (pix & 0xff00) | ((pix & 0xff0000) >> 16) | (pix & 0xff000000);
+
+   image->FromBitmap((UChar_t *) buff.data(), width, height);
+
+   return image->IsValid();
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
+
+void TGLPadPainter::DrawPixels(const unsigned char *, UInt_t, UInt_t,
+                               Int_t, Int_t, Bool_t)
+{
 }
 
 //Aux. functions - gradient and solid fill of arbitrary area.
@@ -1539,23 +1391,5 @@ void TGLPadPainter::DrawTesselation(Int_t n, const Double_t *x, const Double_t *
       gluTessVertex(t, &fVs[i * 3], &fVs[i * 3]);
 
    gluEndPolygon(t);
-}
-
-
-//Aux. functions.
-namespace {
-
-template<class ValueType>
-void ConvertMarkerPoints(Int_t n, const ValueType *x, const ValueType *y, std::vector<TPoint> & dst)
-{
-   const UInt_t padH = UInt_t(gPad->GetAbsHNDC() * gPad->GetWh());
-
-   dst.resize(n);
-   for (Int_t i = 0; i < n; ++i) {
-      dst[i].fX = gPad->XtoPixel(x[i]);
-      dst[i].fY = padH - gPad->YtoPixel(y[i]);
-   }
-}
-
 }
 

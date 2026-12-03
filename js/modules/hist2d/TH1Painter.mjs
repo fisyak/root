@@ -1,4 +1,4 @@
-import { gStyle, settings, clTF1, clTProfile, kNoZoom, kInspect, isFunc } from '../core.mjs';
+import { gStyle, settings, clTF1, clTH1D, clTProfile, kNoZoom, kInspect, isFunc } from '../core.mjs';
 import { rgb as d3_rgb } from '../d3.mjs';
 import { floatToString, buildSvgCurve, addHighlightStyle } from '../base/BasePainter.mjs';
 import { THistPainter } from './THistPainter.mjs';
@@ -106,11 +106,11 @@ class TH1Painter extends THistPainter {
          }
       }
 
-      // account overflow/underflow bins
-      if (is_profile)
-         hsum += histo.fBinEntries[0] + histo.fBinEntries[this.nbinsx + 1];
-      else
-         hsum += histo.getBinContent(0) + histo.getBinContent(this.nbinsx + 1);
+      // account underflow and overflow bin, check if already was included
+      if (imin >= 0)
+         hsum += is_profile ? histo.fBinEntries[0] : histo.getBinContent(0);
+      if (imax <= this.nbinsx)
+         hsum += is_profile ? histo.fBinEntries[this.nbinsx + 1] : histo.getBinContent(this.nbinsx + 1);
 
       this.stat_entries = hsum;
 
@@ -776,7 +776,7 @@ class TH1Painter extends THistPainter {
          for (i = left; i <= right; ++i) {
             x = xaxis.GetBinLowEdge(i + 1);
 
-            if (this.logx && (x <= 0))
+            if (funcs.logx && (x <= 0))
                continue;
 
             grx = Math.round(funcs.grx(x));
@@ -1001,8 +1001,10 @@ class TH1Painter extends THistPainter {
             cont -= histo.$baseh.getBinContent(bin + 1);
          if (cont === Math.round(cont))
             tips.push(`entries = ${cont}`);
-         else
-            tips.push(`entries = ${floatToString(cont, gStyle.fStatFormat)}`);
+         else {
+            const is_dbl = this.isTProfile() || this.matchObjectType(clTH1D);
+            tips.push(`entries = ${floatToString(cont, is_dbl)}`);
+         }
       }
 
       return tips;

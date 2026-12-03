@@ -6,6 +6,7 @@
 #include "TMVA/ROperator.hxx"
 #include "TMVA/RModel.hxx"
 
+#include <algorithm> // for std::all_of
 #include <sstream>
 
 namespace TMVA{
@@ -80,17 +81,6 @@ public:
          fOutputTensorNames = { fNY };
       }
 
-   // type of output given input
-   std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override {
-      return input;
-   }
-
-   // shape of output tensors given input tensors
-   std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> input) override {
-      auto ret = input; // return vector size 1 with first input
-      return ret;
-   }
-
    void Initialize(RModel& model) override {
       // input must be a graph input, or already initialized intermediate tensor
       if (!model.CheckIfTensorAlreadyExist(fNX1)){
@@ -122,7 +112,9 @@ public:
             fShapeY = fShapeX1;
          } else  {
             // Y is the common shape of A and B
-            fShapeY = UTILITY::UnidirectionalBroadcastShape(fShapeX1, fShapeX2);
+            auto ret = UTILITY::MultidirectionalBroadcastShape(fShapeX1, fShapeX2);
+            fBroadcastFlag = ret.first;
+            fShapeY = ret.second;
             broadcastX1 = !UTILITY::AreSameShape(fShapeX1, fShapeY);
             broadcastX2 = !UTILITY::AreSameShape(fShapeX2, fShapeY);
          }

@@ -1,5 +1,4 @@
 /// \file RFieldMeta.cxx
-/// \ingroup NTuple
 /// \author Jonas Hahnfeld <jonas.hahnfeld@cern.ch>
 /// \date 2024-11-19
 
@@ -8,6 +7,7 @@
 //  - RSoAField
 //  - REnumField
 //  - RPairField
+//  - RTupleField
 //  - RProxiedCollectionField
 //    - RMapField
 //    - RSetField
@@ -15,6 +15,7 @@
 //  - RField<TObject>
 //  - RVariantField
 
+#include <ROOT/BitUtils.hxx>
 #include <ROOT/RField.hxx>
 #include <ROOT/RFieldBase.hxx>
 #include <ROOT/RFieldUtils.hxx>
@@ -117,6 +118,12 @@ TEnum *EnsureValidEnum(std::string_view enumName)
    return e;
 }
 
+void EnsureValidAlignment(std::size_t alignment)
+{
+   if (!ROOT::Internal::IsValidAlignment(alignment))
+      throw ROOT::RException(R__FAIL(std::string("invalid alignment: ") + std::to_string(alignment)));
+}
+
 /// Create a comma-separated list of type names from the given fields. Uses either the real type names or the
 /// type aliases (if there are any, otherwise the actual type name). Used to construct template argument lists
 /// for templated types such as std::pair<...>, std::tuple<...>, std::variant<...>.
@@ -184,11 +191,190 @@ std::string BuildMapTypeName(ROOT::RMapField::EMapType mapType, const ROOT::RFie
 
 } // anonymous namespace
 
+ROOT::RRuleField::RRuleField(std::string_view fieldName, std::string_view typeName, TClass *classp,
+                             ROOT::ENTupleStructure structure)
+   : RFieldBase(fieldName, typeName, structure, false /* isSimple */), fClass(classp)
+{
+}
+
+ROOT::DescriptorId_t ROOT::RRuleField::LookupMember(const ROOT::RNTupleDescriptor &desc, std::string_view memberName,
+                                                    ROOT::DescriptorId_t classFieldId) const
+{
+   auto idSourceMember = desc.FindFieldId(memberName, classFieldId);
+   if (idSourceMember != ROOT::kInvalidDescriptorId)
+      return idSourceMember;
+
+   for (const auto &subFieldDesc : desc.GetFieldIterable(classFieldId)) {
+      const auto &subFieldName = subFieldDesc.GetFieldName();
+      if (subFieldName.length() > 2 && subFieldName[0] == ':' && subFieldName[1] == '_') {
+         idSourceMember = LookupMember(desc, memberName, subFieldDesc.GetId());
+         if (idSourceMember != ROOT::kInvalidDescriptorId)
+            return idSourceMember;
+      }
+   }
+
+   return ROOT::kInvalidDescriptorId;
+}
+
+void ROOT::RRuleField::SetStagingClass(const std::string &className, unsigned int classVersion)
+{
+   TClass::GetClass(className.c_str())->GetStreamerInfo(classVersion);
+   if (classVersion != GetTypeVersion() || className != GetTypeName()) {
+      fStagingClass = TClass::GetClass((className + std::string("@@") + std::to_string(classVersion)).c_str());
+      if (!fStagingClass) {
+         // For a rename rule, we may simply ask for the old class name
+         fStagingClass = TClass::GetClass(className.c_str());
+      }
+   } else {
+      fStagingClass = fClass;
+   }
+   R__ASSERT(fStagingClass);
+   R__ASSERT(static_cast<unsigned int>(fStagingClass->GetClassVersion()) == classVersion);
+}
+
+void ROOT::RRuleField::PrepareStagingArea(const std::vector<const TSchemaRule *> &rules,
+                                          const ROOT::RNTupleDescriptor &desc,
+                                          const ROOT::RFieldDescriptor &classFieldDesc)
+{
+   std::size_t stagingAreaSize = 0;
+   for (const auto rule : rules) {
+      for (auto source : TRangeDynCast<TSchemaRule::TSources>(rule->GetSource())) {
+         auto [itr, isNew] = fStagingItems.emplace(source->GetName(), RStagingItem());
+         if (!isNew) {
+            // This source member has already been processed by another rule (and we only support one type per member)
+            continue;
+         }
+         RStagingItem &stagingItem = itr->second;
+
+         const auto memberFieldId = LookupMember(desc, source->GetName(), classFieldDesc.GetId());
+         if (memberFieldId == kInvalidDescriptorId) {
+            throw RException(R__FAIL(std::string("cannot find on disk rule source member ") + GetTypeName() + "." +
+                                     source->GetName()));
+         }
+
+         auto memberType = source->GetTypeForDeclaration() + source->GetDimensions();
+         auto memberField = Create("" /* we don't need a field name */, std::string(memberType)).Unwrap();
+         memberField->SetOnDiskId(memberFieldId);
+         auto fieldZero = std::make_unique<RFieldZero>();
+         Internal::SetAllowFieldSubstitutions(*fieldZero, true);
+         fieldZero->Attach(std::move(memberField));
+         stagingItem.fField = std::move(fieldZero);
+
+         stagingItem.fOffset = fStagingClass->GetDataMemberOffset(source->GetName());
+         // Since we successfully looked up the source member in the RNTuple on-disk metadata, we expect it
+         // to be present in the TClass instance, too.
+         R__ASSERT(stagingItem.fOffset != TVirtualStreamerInfo::kMissing);
+         stagingAreaSize = std::max(stagingAreaSize, stagingItem.fOffset + stagingItem.fField->begin()->GetValueSize());
+      }
+   }
+
+   if (stagingAreaSize) {
+      R__ASSERT(static_cast<Int_t>(stagingAreaSize) <= fStagingClass->Size()); // we may have removed rules
+      // We use std::make_unique instead of MakeUninitArray to zero-initialize the staging area.
+      fStagingArea = std::make_unique<unsigned char[]>(stagingAreaSize);
+
+      for (const auto &[_, si] : fStagingItems) {
+         const auto &memberField = *si.fField->cbegin();
+         if (!(memberField.GetTraits() & kTraitTriviallyConstructible)) {
+            CallConstructValueOn(memberField, fStagingArea.get() + si.fOffset);
+         }
+      }
+   }
+}
+
+std::vector<const ROOT::TSchemaRule *> ROOT::RRuleField::FindRules(const ROOT::RFieldDescriptor *fieldDesc) const
+{
+   ROOT::Detail::TSchemaRuleSet::TMatches rules;
+
+   const auto ruleset = fClass->GetSchemaRules();
+   if (!ruleset)
+      return rules;
+
+   if (!fieldDesc) {
+      // If we have no on-disk information for the field, we still process the rules on the current in-memory version
+      // of the class
+      rules = ruleset->FindRules(fClass->GetName(), fClass->GetClassVersion(), fClass->GetCheckSum());
+   } else {
+      // We need to change (back) the name normalization from RNTuple to ROOT Meta
+      std::string normalizedName;
+      TClassEdit::GetNormalizedName(normalizedName, fieldDesc->GetTypeName());
+      // We do have an on-disk field that correspond to the current RClassField instance. Ask for rules matching the
+      // on-disk version of the field.
+      if (fieldDesc->GetTypeChecksum()) {
+         rules = ruleset->FindRules(normalizedName, fieldDesc->GetTypeVersion(), *fieldDesc->GetTypeChecksum());
+      } else {
+         rules = ruleset->FindRules(normalizedName, fieldDesc->GetTypeVersion());
+      }
+   }
+
+   // Cleanup and sort rules
+   // Check that any given source member uses the same type in all rules
+   std::unordered_map<std::string, std::string> sourceNameAndType;
+   std::size_t nskip = 0; // skip whole-object-rules that were moved to the end of the rules vector
+   for (auto itr = rules.begin(); itr != rules.end() - nskip;) {
+      const auto rule = *itr;
+
+      // Erase unknown rule types
+      if (rule->GetRuleType() != ROOT::TSchemaRule::kReadRule) {
+         R__LOG_WARNING(ROOT::Internal::NTupleLog())
+            << "ignoring I/O customization rule with unsupported type: " << rule->GetRuleType();
+         itr = rules.erase(itr);
+         continue;
+      }
+
+      bool hasConflictingSourceMembers = false;
+      for (auto source : TRangeDynCast<TSchemaRule::TSources>(rule->GetSource())) {
+         auto memberType = source->GetTypeForDeclaration() + source->GetDimensions();
+         auto [itrSrc, isNew] = sourceNameAndType.emplace(source->GetName(), memberType);
+         if (!isNew && (itrSrc->second != memberType)) {
+            R__LOG_WARNING(ROOT::Internal::NTupleLog())
+               << "ignoring I/O customization rule due to conflicting source member type: " << itrSrc->second << " vs. "
+               << memberType << " for member " << source->GetName();
+            hasConflictingSourceMembers = true;
+            break;
+         }
+      }
+      if (hasConflictingSourceMembers) {
+         itr = rules.erase(itr);
+         continue;
+      }
+
+      // Rules targeting the entire object need to be executed at the end
+      if (rule->GetTarget() == nullptr) {
+         nskip++;
+         if (itr != rules.end() - nskip)
+            std::iter_swap(itr++, rules.end() - nskip);
+         continue;
+      }
+
+      ++itr;
+   }
+
+   return rules;
+}
+
+void ROOT::RRuleField::AddReadCallbacksFromIORule(const TSchemaRule *rule, std::size_t subObjectOffset)
+{
+   auto func = rule->GetReadFunctionPointer();
+   if (func == nullptr) {
+      // Can happen for rename rules
+      return;
+   }
+   fReadCallbacks.emplace_back(
+      [func, subObjectOffset, stagingClass = fStagingClass, stagingArea = fStagingArea.get()](void *target) {
+         TVirtualObject onfileObj{nullptr};
+         onfileObj.fClass = stagingClass;
+         onfileObj.fObject = stagingArea;
+         func(static_cast<char *>(target) + subObjectOffset, &onfileObj);
+         onfileObj.fObject = nullptr; // TVirtualObject does not own the value
+      });
+}
+
+//------------------------------------------------------------------------------
+
 ROOT::RClassField::RClassField(std::string_view fieldName, const RClassField &source)
-   : ROOT::RFieldBase(fieldName, source.GetTypeName(), ROOT::ENTupleStructure::kRecord, false /* isSimple */),
-     fClass(source.fClass),
-     fSubfieldsInfo(source.fSubfieldsInfo),
-     fMaxAlignment(source.fMaxAlignment)
+   : ROOT::RRuleField(fieldName, source.GetTypeName(), source.fClass, ROOT::ENTupleStructure::kRecord),
+     fSubfieldsInfo(source.fSubfieldsInfo)
 {
    for (const auto &f : source.GetConstSubfields()) {
       RFieldBase::Attach(f->Clone(f->GetFieldName()));
@@ -202,14 +388,12 @@ ROOT::RClassField::RClassField(std::string_view fieldName, std::string_view clas
 }
 
 ROOT::RClassField::RClassField(std::string_view fieldName, TClass *classp)
-   : ROOT::RFieldBase(fieldName, GetRenormalizedTypeName(classp->GetName()), ROOT::ENTupleStructure::kRecord,
-                      false /* isSimple */),
-     fClass(classp)
+   : ROOT::RRuleField(fieldName, GetRenormalizedTypeName(classp->GetName()), classp, ROOT::ENTupleStructure::kRecord)
 {
    EnsureValidUserClass(fClass, *this, "RClassField");
 
    if (!ROOT::Internal::GetRNTupleSoARecord(fClass).empty()) {
-      throw ROOT::RException(R__FAIL(GetTypeName() + " is a SoA field and connot be used through RClassField"));
+      throw ROOT::RException(R__FAIL(GetTypeName() + " is a SoA field and cannot be used through RClassField"));
    }
 
    if (!(fClass->ClassProperty() & kClassHasExplicitCtor))
@@ -281,79 +465,8 @@ ROOT::RClassField::~RClassField()
 
 void ROOT::RClassField::Attach(std::unique_ptr<RFieldBase> child, RSubfieldInfo info)
 {
-   fMaxAlignment = std::max(fMaxAlignment, child->GetAlignment());
    fSubfieldsInfo.push_back(info);
    RFieldBase::Attach(std::move(child));
-}
-
-std::vector<const ROOT::TSchemaRule *> ROOT::RClassField::FindRules(const ROOT::RFieldDescriptor *fieldDesc)
-{
-   ROOT::Detail::TSchemaRuleSet::TMatches rules;
-   const auto ruleset = fClass->GetSchemaRules();
-   if (!ruleset)
-      return rules;
-
-   if (!fieldDesc) {
-      // If we have no on-disk information for the field, we still process the rules on the current in-memory version
-      // of the class
-      rules = ruleset->FindRules(fClass->GetName(), fClass->GetClassVersion(), fClass->GetCheckSum());
-   } else {
-      // We need to change (back) the name normalization from RNTuple to ROOT Meta
-      std::string normalizedName;
-      TClassEdit::GetNormalizedName(normalizedName, fieldDesc->GetTypeName());
-      // We do have an on-disk field that correspond to the current RClassField instance. Ask for rules matching the
-      // on-disk version of the field.
-      if (fieldDesc->GetTypeChecksum()) {
-         rules = ruleset->FindRules(normalizedName, fieldDesc->GetTypeVersion(), *fieldDesc->GetTypeChecksum());
-      } else {
-         rules = ruleset->FindRules(normalizedName, fieldDesc->GetTypeVersion());
-      }
-   }
-
-   // Cleanup and sort rules
-   // Check that any any given source member uses the same type in all rules
-   std::unordered_map<std::string, std::string> sourceNameAndType;
-   std::size_t nskip = 0; // skip whole-object-rules that were moved to the end of the rules vector
-   for (auto itr = rules.begin(); itr != rules.end() - nskip;) {
-      const auto rule = *itr;
-
-      // Erase unknown rule types
-      if (rule->GetRuleType() != ROOT::TSchemaRule::kReadRule) {
-         R__LOG_WARNING(ROOT::Internal::NTupleLog())
-            << "ignoring I/O customization rule with unsupported type: " << rule->GetRuleType();
-         itr = rules.erase(itr);
-         continue;
-      }
-
-      bool hasConflictingSourceMembers = false;
-      for (auto source : TRangeDynCast<TSchemaRule::TSources>(rule->GetSource())) {
-         auto memberType = source->GetTypeForDeclaration() + source->GetDimensions();
-         auto [itrSrc, isNew] = sourceNameAndType.emplace(source->GetName(), memberType);
-         if (!isNew && (itrSrc->second != memberType)) {
-            R__LOG_WARNING(ROOT::Internal::NTupleLog())
-               << "ignoring I/O customization rule due to conflicting source member type: " << itrSrc->second << " vs. "
-               << memberType << " for member " << source->GetName();
-            hasConflictingSourceMembers = true;
-            break;
-         }
-      }
-      if (hasConflictingSourceMembers) {
-         itr = rules.erase(itr);
-         continue;
-      }
-
-      // Rules targeting the entire object need to be executed at the end
-      if (rule->GetTarget() == nullptr) {
-         nskip++;
-         if (itr != rules.end() - nskip)
-            std::iter_swap(itr++, rules.end() - nskip);
-         continue;
-      }
-
-      ++itr;
-   }
-
-   return rules;
 }
 
 std::unique_ptr<ROOT::RFieldBase> ROOT::RClassField::CloneImpl(std::string_view newName) const
@@ -390,107 +503,6 @@ void ROOT::RClassField::ReadInClusterImpl(RNTupleLocalIndex localIndex, void *to
    }
 }
 
-ROOT::DescriptorId_t ROOT::RClassField::LookupMember(const ROOT::RNTupleDescriptor &desc, std::string_view memberName,
-                                                     ROOT::DescriptorId_t classFieldId)
-{
-   auto idSourceMember = desc.FindFieldId(memberName, classFieldId);
-   if (idSourceMember != ROOT::kInvalidDescriptorId)
-      return idSourceMember;
-
-   for (const auto &subFieldDesc : desc.GetFieldIterable(classFieldId)) {
-      const auto subFieldName = subFieldDesc.GetFieldName();
-      if (subFieldName.length() > 2 && subFieldName[0] == ':' && subFieldName[1] == '_') {
-         idSourceMember = LookupMember(desc, memberName, subFieldDesc.GetId());
-         if (idSourceMember != ROOT::kInvalidDescriptorId)
-            return idSourceMember;
-      }
-   }
-
-   return ROOT::kInvalidDescriptorId;
-}
-
-void ROOT::RClassField::SetStagingClass(const std::string &className, unsigned int classVersion)
-{
-   TClass::GetClass(className.c_str())->GetStreamerInfo(classVersion);
-   if (classVersion != GetTypeVersion() || className != GetTypeName()) {
-      fStagingClass = TClass::GetClass((className + std::string("@@") + std::to_string(classVersion)).c_str());
-      if (!fStagingClass) {
-         // For a rename rule, we may simply ask for the old class name
-         fStagingClass = TClass::GetClass(className.c_str());
-      }
-   } else {
-      fStagingClass = fClass;
-   }
-   R__ASSERT(fStagingClass);
-   R__ASSERT(static_cast<unsigned int>(fStagingClass->GetClassVersion()) == classVersion);
-}
-
-void ROOT::RClassField::PrepareStagingArea(const std::vector<const TSchemaRule *> &rules,
-                                           const ROOT::RNTupleDescriptor &desc,
-                                           const ROOT::RFieldDescriptor &classFieldDesc)
-{
-   std::size_t stagingAreaSize = 0;
-   for (const auto rule : rules) {
-      for (auto source : TRangeDynCast<TSchemaRule::TSources>(rule->GetSource())) {
-         auto [itr, isNew] = fStagingItems.emplace(source->GetName(), RStagingItem());
-         if (!isNew) {
-            // This source member has already been processed by another rule (and we only support one type per member)
-            continue;
-         }
-         RStagingItem &stagingItem = itr->second;
-
-         const auto memberFieldId = LookupMember(desc, source->GetName(), classFieldDesc.GetId());
-         if (memberFieldId == kInvalidDescriptorId) {
-            throw RException(R__FAIL(std::string("cannot find on disk rule source member ") + GetTypeName() + "." +
-                                     source->GetName()));
-         }
-
-         auto memberType = source->GetTypeForDeclaration() + source->GetDimensions();
-         auto memberField = Create("" /* we don't need a field name */, std::string(memberType)).Unwrap();
-         memberField->SetOnDiskId(memberFieldId);
-         auto fieldZero = std::make_unique<RFieldZero>();
-         Internal::SetAllowFieldSubstitutions(*fieldZero, true);
-         fieldZero->Attach(std::move(memberField));
-         stagingItem.fField = std::move(fieldZero);
-
-         stagingItem.fOffset = fStagingClass->GetDataMemberOffset(source->GetName());
-         // Since we successfully looked up the source member in the RNTuple on-disk metadata, we expect it
-         // to be present in the TClass instance, too.
-         R__ASSERT(stagingItem.fOffset != TVirtualStreamerInfo::kMissing);
-         stagingAreaSize = std::max(stagingAreaSize, stagingItem.fOffset + stagingItem.fField->begin()->GetValueSize());
-      }
-   }
-
-   if (stagingAreaSize) {
-      R__ASSERT(static_cast<Int_t>(stagingAreaSize) <= fStagingClass->Size()); // we may have removed rules
-      // We use std::make_unique instead of MakeUninitArray to zero-initialize the staging area.
-      fStagingArea = std::make_unique<unsigned char[]>(stagingAreaSize);
-
-      for (const auto &[_, si] : fStagingItems) {
-         const auto &memberField = *si.fField->cbegin();
-         if (!(memberField.GetTraits() & kTraitTriviallyConstructible)) {
-            CallConstructValueOn(memberField, fStagingArea.get() + si.fOffset);
-         }
-      }
-   }
-}
-
-void ROOT::RClassField::AddReadCallbacksFromIORule(const TSchemaRule *rule)
-{
-   auto func = rule->GetReadFunctionPointer();
-   if (func == nullptr) {
-      // Can happen for rename rules
-      return;
-   }
-   fReadCallbacks.emplace_back([func, stagingClass = fStagingClass, stagingArea = fStagingArea.get()](void *target) {
-      TVirtualObject onfileObj{nullptr};
-      onfileObj.fClass = stagingClass;
-      onfileObj.fObject = stagingArea;
-      func(static_cast<char *>(target), &onfileObj);
-      onfileObj.fObject = nullptr; // TVirtualObject does not own the value
-   });
-}
-
 std::unique_ptr<ROOT::RFieldBase> ROOT::RClassField::BeforeConnectPageSource(ROOT::Internal::RPageSource &pageSource)
 {
    std::vector<const TSchemaRule *> rules;
@@ -508,7 +520,7 @@ std::unique_ptr<ROOT::RFieldBase> ROOT::RClassField::BeforeConnectPageSource(ROO
          SetStagingClass(GetTypeName(), GetTypeVersion());
    } else {
       const auto descriptorGuard = pageSource.GetSharedDescriptorGuard();
-      const ROOT::RNTupleDescriptor &desc = descriptorGuard.GetRef();
+      const ROOT::RNTupleDescriptor &desc = descriptorGuard.GetConstRef();
       const auto &fieldDesc = desc.GetFieldDescriptor(GetOnDiskId());
 
       if (fieldDesc.GetStructure() == ENTupleStructure::kStreamer) {
@@ -548,7 +560,20 @@ std::unique_ptr<ROOT::RFieldBase> ROOT::RClassField::BeforeConnectPageSource(ROO
       // A staging class (conversion streamer info) only exists if there is at least one rule that has an
       // on disk source member defined.
       if (hasSources) {
-         SetStagingClass(fieldDesc.GetTypeName(), fieldDesc.GetTypeVersion());
+         // For unversioned classes, the in-memory layout may by chance have the same transient version number
+         // than the recorded (transient, at the time of writing) on-disk version.  Therefore, we also need to compare
+         // the checksums to find out if we need a conversion streamer info.
+         std::uint32_t assignedVersionForOnDiskLayout = fieldDesc.GetTypeVersion();
+         R__ASSERT(fieldDesc.GetTypeChecksum());
+         if (fieldDesc.GetTypeVersion() != GetTypeVersion() || *fieldDesc.GetTypeChecksum() != fClass->GetCheckSum() ||
+             fieldDesc.GetTypeName() != GetTypeName()) {
+            auto oldCl = TClass::GetClass(fieldDesc.GetTypeName().c_str());
+            R__ASSERT(oldCl);
+            auto onDiskStreamerInfo = oldCl->FindStreamerInfo(*fieldDesc.GetTypeChecksum());
+            R__ASSERT(onDiskStreamerInfo);
+            assignedVersionForOnDiskLayout = onDiskStreamerInfo->GetClassVersion();
+         }
+         SetStagingClass(fieldDesc.GetTypeName(), assignedVersionForOnDiskLayout);
          PrepareStagingArea(rules, desc, fieldDesc);
          for (auto &[_, si] : fStagingItems) {
             Internal::CallConnectPageSourceOnField(*si.fField, pageSource);
@@ -583,12 +608,13 @@ std::unique_ptr<ROOT::RFieldBase> ROOT::RClassField::BeforeConnectPageSource(ROO
    }
 
    if (nInMemoryBaseClasses != 0 && nOnDiskBaseClasses != 0 && nInMemoryBaseClasses != nOnDiskBaseClasses) {
-      throw RException(R__FAIL(std::string("incompatible number of base classes for field ") + GetFieldName() + ": " +
-                               GetTypeName() + ", " + std::to_string(nInMemoryBaseClasses) +
-                               " base classes in memory "
-                               " vs. " +
-                               std::to_string(nOnDiskBaseClasses) + " base classes on-disk\n" +
-                               Internal::GetTypeTraceReport(*this, pageSource.GetSharedDescriptorGuard().GetRef())));
+      throw RException(
+         R__FAIL(std::string("incompatible number of base classes for field ") + GetFieldName() + ": " + GetTypeName() +
+                 ", " + std::to_string(nInMemoryBaseClasses) +
+                 " base classes in memory "
+                 " vs. " +
+                 std::to_string(nOnDiskBaseClasses) + " base classes on-disk\n" +
+                 Internal::GetTypeTraceReport(*this, pageSource.GetSharedDescriptorGuard().GetConstRef())));
    }
 
    return nullptr;
@@ -603,6 +629,8 @@ void ROOT::RClassField::ConstructValue(void *where) const
 {
    fClass->New(where);
 }
+
+ROOT::RClassField::RClassDeleter::RClassDeleter(TClass *cl) : RDeleter(cl->GetClassAlignment()), fClass(cl) {}
 
 void ROOT::RClassField::RClassDeleter::operator()(void *objPtr, bool dtorOnly)
 {
@@ -623,9 +651,16 @@ std::vector<ROOT::RFieldBase::RValue> ROOT::RClassField::SplitValue(const RValue
    return result;
 }
 
-size_t ROOT::RClassField::GetValueSize() const
+std::size_t ROOT::RClassField::GetValueSize() const
 {
    return fClass->GetClassSize();
+}
+
+std::size_t ROOT::RClassField::GetAlignment() const
+{
+   const auto align = fClass->GetClassAlignment();
+   EnsureValidAlignment(align);
+   return align;
 }
 
 std::uint32_t ROOT::RClassField::GetTypeVersion() const
@@ -654,34 +689,214 @@ void ROOT::RClassField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) cons
 
 //------------------------------------------------------------------------------
 
-ROOT::Experimental::RSoAField::RSoAField(std::string_view fieldName, const RSoAField &source)
-   : ROOT::RFieldBase(fieldName, source.GetTypeName(), ROOT::ENTupleStructure::kCollection, false /* isSimple */),
-     fSoAClass(source.fSoAClass),
-     fSoAMemberOffsets(source.fSoAMemberOffsets),
-     fMaxAlignment(source.fMaxAlignment)
+ROOT::RSoAField::RSoAField(std::string_view fieldName, const RSoAField &source)
+   : ROOT::RRuleField(fieldName, source.GetTypeName(), source.fClass, ROOT::ENTupleStructure::kCollection),
+     fSoAMemberOffsets(source.fSoAMemberOffsets)
 {
    fTraits = source.GetTraits();
    Attach(source.fSubfields[0]->Clone(source.fSubfields[0]->GetFieldName()));
    fRecordMemberFields = fSubfields[0]->GetMutableSubfields();
+   fRecordMemberDeleters.reserve(fRecordMemberFields.size());
+   for (const auto f : fRecordMemberFields)
+      fRecordMemberDeleters.emplace_back(GetDeleterOf(*f));
+   fLockSplitFields = std::make_unique<std::mutex>();
 }
 
-ROOT::Experimental::RSoAField::RSoAField(std::string_view fieldName, std::string_view className)
+ROOT::RSoAField::RSoAField(std::string_view fieldName, std::string_view className)
    : RSoAField(fieldName, EnsureValidClass(className))
 {
 }
 
-ROOT::Experimental::RSoAField::RSoAField(std::string_view fieldName, TClass *clSoA)
-   : ROOT::RFieldBase(fieldName, GetRenormalizedTypeName(clSoA->GetName()), ROOT::ENTupleStructure::kCollection,
-                      false /* isSimple */),
-     fSoAClass(clSoA)
+void ROOT::RSoAField::GraftNestedMemberFields(
+   const RSoAField &nestedSoA, std::size_t offsetInParent,
+   const std::function<RFieldBase *(const std::string &)> &fnRecordFieldFinder)
 {
-   static std::once_flag once;
-   std::call_once(once, []() {
-      R__LOG_WARNING(ROOT::Internal::NTupleLog()) << "The SoA field is experimental and still under development.";
-   });
+   const std::size_t nNestedRecordMemberFields = nestedSoA.fRecordMemberFields.size();
 
-   EnsureValidUserClass(fSoAClass, *this, "RSoAField");
-   const auto recordTypeName = ROOT::Internal::GetRNTupleSoARecord(fSoAClass);
+   // The qualified field name of fields in nestedSoA->fRecordMemberFields will have a "<field name>._0."
+   // prefix because these fields are rooted in a collection named after the nested SoA field.
+   //
+   // E.g., in the following example:
+   //
+   // struct SoA_A {                                   struct Record_A {
+   //   SoA_B fB;                                         Record_B fB;
+   // };                                               };
+   //
+   // struct SoA_B {                                   struct Record_B {
+   //   ROOT::RVec<float> fX;                             float fX;
+   // };                                               };
+   //
+   // The on-disk schema of SoA_A is "collection of Record_A", and the on-disk schema of SoA_B is
+   // "collection of Record_B".
+   // The qualified field name of fX in the subfield hiararchy of SoA_A is <field name>._0.fB.fX.
+   // The qualified field name of fX in the subfield hiararchy of SoA_B is <field name>._0.fX.
+   const auto lenPrefix = nestedSoA.GetFieldName().length() + strlen("._0.");
+
+   for (std::size_t i = 0; i < nNestedRecordMemberFields; ++i) {
+      const auto fieldNameForMatching =
+         nestedSoA.GetFieldName() + "." + nestedSoA.fRecordMemberFields[i]->GetQualifiedFieldName().substr(lenPrefix);
+
+      fRecordMemberFields.emplace_back(fnRecordFieldFinder(fieldNameForMatching));
+      fRecordMemberDeleters.emplace_back(GetDeleterOf(*nestedSoA.fRecordMemberFields[i]));
+      fSoAMemberOffsets.emplace_back(offsetInParent + nestedSoA.fSoAMemberOffsets[i]);
+   }
+}
+
+void ROOT::RSoAField::CollectRecordMemberFields()
+{
+   // Build a map of all subfields (nested) of the underlying record type. Map the fully qualified name of the
+   // subfields to their field pointer, so that we can later match the subfields of the SoA class to their corresponding
+   // fields in the underlying record type. Note that the members of the SoA class and the underlying record type
+   // can have different ordering. However, the base classes of the SoA class and the underlying record type must match
+   // in order.
+
+   std::vector<RFieldBase *> realRecordMemberFields; // Contains all subfields of the underlying record type
+   // Qualified field name --> index in realRecordMemberFields
+   std::unordered_map<std::string, std::size_t> recordFieldNameToIdx;
+
+   // Count the top-level subfields of the underlying record type for cross-check with the SoA type
+   unsigned int nDirectRecordSubfields = 0;
+   unsigned int nDirectRecordBases = 0;
+
+   for (auto itr = fSubfields[0]->begin(), iEnd = fSubfields[0]->end(); itr != iEnd; ++itr) {
+      if (itr->GetParent() == fSubfields[0].get()) {
+         if (itr->GetFieldName()[0] == ':') {
+            nDirectRecordBases++;
+         } else {
+            nDirectRecordSubfields++;
+         }
+      }
+
+      // Build the qualified field name for matching. We root the qualified field name at the underlying record type.
+      auto qualifiedName = itr->GetFieldName();
+      auto parent = itr->GetParent();
+      while (parent != fSubfields[0].get()) {
+         qualifiedName = parent->GetFieldName() + "." + qualifiedName;
+         parent = parent->GetParent();
+      }
+      recordFieldNameToIdx[qualifiedName] = realRecordMemberFields.size();
+
+      realRecordMemberFields.emplace_back(&(*itr));
+   }
+
+   // Base classes are treated as unrolled nested SoA classes
+   const auto *soaBases = fClass->GetListOfBases();
+   if (soaBases->GetSize() != static_cast<Int_t>(nDirectRecordBases)) {
+      throw RException(R__FAIL(std::string("number of base classes don't match between SoA class ") + GetFieldName() +
+                               " and its underlying record type"));
+   }
+   unsigned int baseIdx = 0;
+   for (auto base : ROOT::Detail::TRangeStaticCast<TBaseClass>(*fClass->GetListOfBases())) {
+      if (base->GetDelta() < 0) {
+         throw RException(R__FAIL(std::string("virtual inheritance is not supported: ") + GetTypeName() +
+                                  " virtually inherits from " + base->GetName()));
+      }
+      TClass *cl = base->GetClassPointer();
+
+      const auto baseFieldName = std::string(":_") + std::to_string(baseIdx);
+
+      // SoA class `A` is allowed to inherit from a SoA class `B` whose underlying record type is `X` if and only if
+      // the underlying record type of `A` inherits from a type `X`.
+      const auto underlyingBaseTypeName = ROOT::Internal::GetRNTupleSoARecord(cl);
+      auto recordBaseField = realRecordMemberFields[recordFieldNameToIdx[baseFieldName]];
+      if (underlyingBaseTypeName != recordBaseField->GetTypeName()) {
+         throw RException(R__FAIL(std::string("inheritance of SoA class ") + GetFieldName() +
+                                  " does not match its underlying record type"));
+      }
+
+      std::unique_ptr<RSoAField> soaBaseField;
+      try {
+         soaBaseField = std::make_unique<RSoAField>(baseFieldName, cl->GetName());
+      } catch (const RException &e) {
+         throw RException(R__FAIL(std::string("invalid field type in base class: ") + cl->GetName() + " of SoA field " +
+                                  GetFieldName() + " (" + e.what() + ")"));
+      }
+
+      GraftNestedMemberFields(*soaBaseField, base->GetDelta(), [&](const std::string &name) {
+         return realRecordMemberFields[recordFieldNameToIdx[name]];
+      });
+
+      for (const RRule &r : soaBaseField->fRules) {
+         fRules.emplace_back(r);
+         fRules.back().fOffset += base->GetDelta();
+      }
+
+      baseIdx++;
+   }
+
+   unsigned int nMembers = 0;
+   for (auto dataMember : ROOT::Detail::TRangeStaticCast<TDataMember>(*fClass->GetListOfDataMembers())) {
+      // NOTE: ReconstructSplitFields() will also traverse the data members and need to apply the same rules for
+      // skipping members
+
+      if ((dataMember->Property() & kIsStatic) || !dataMember->IsPersistent())
+         continue;
+
+      if (dataMember->Property() & kIsArray) {
+         throw RException(R__FAIL(std::string("unsupported array type in SoA class: ") + dataMember->GetName()));
+      }
+
+      const std::string typeName{dataMember->GetTrueTypeName()};
+      auto dmField = RFieldBase::Create(dataMember->GetName(), typeName).Unwrap();
+
+      auto itr = recordFieldNameToIdx.find(dmField->GetFieldName());
+      if (itr == recordFieldNameToIdx.end()) {
+         throw RException(R__FAIL(std::string("unexpected SoA member: ") + dmField->GetFieldName()));
+      }
+      auto underlyingField = realRecordMemberFields[itr->second];
+      assert(dmField->GetFieldName() == underlyingField->GetFieldName());
+
+      if (auto soaField = dynamic_cast<RSoAField *>(dmField.get())) {
+         if (ROOT::Internal::GetRNTupleSoARecord(soaField->fClass) != underlyingField->GetTypeName()) {
+            throw RException(R__FAIL(std::string("nested SoA field ") + soaField->GetQualifiedFieldName() + " [" +
+                                     soaField->GetTypeName() + "] does not match underlying type " +
+                                     underlyingField->GetTypeName()));
+         }
+
+         GraftNestedMemberFields(*soaField, dataMember->GetOffset(), [&](const std::string &name) {
+            return realRecordMemberFields[recordFieldNameToIdx[name]];
+         });
+
+         for (const RRule &r : soaField->fRules) {
+            fRules.emplace_back(r);
+            fRules.back().fOffset += dataMember->GetOffset();
+         }
+      } else if (auto vecField = dynamic_cast<RRVecField *>(dmField.get())) {
+         if (vecField->begin()->GetTypeName() != underlyingField->GetTypeName() ||
+             vecField->begin()->GetTypeAlias() != underlyingField->GetTypeAlias()) {
+            const std::string leftType =
+               vecField->begin()->GetTypeName() +
+               (vecField->begin()->GetTypeAlias().empty() ? "" : " [" + vecField->begin()->GetTypeAlias() + "]");
+            const std::string rightType =
+               underlyingField->GetTypeName() +
+               (underlyingField->GetTypeAlias().empty() ? "" : " [" + underlyingField->GetTypeAlias() + "]");
+            throw RException(R__FAIL(std::string("SoA member type mismatch: ") + vecField->GetFieldName() + " (" +
+                                     leftType + " vs. " + rightType + ")"));
+         }
+
+         fRecordMemberFields.emplace_back(underlyingField);
+         fRecordMemberDeleters.emplace_back(GetDeleterOf(*underlyingField));
+         fSoAMemberOffsets.emplace_back(dataMember->GetOffset());
+      } else {
+         throw RException(R__FAIL("invalid field type in SoA class: " + dmField->GetTypeName()));
+      }
+
+      nMembers++;
+   }
+   if (nDirectRecordSubfields != nMembers) {
+      throw RException(R__FAIL("missing SoA members"));
+   }
+
+   auto schemaRules = FindRules(nullptr);
+   for (const auto &r : schemaRules)
+      fRules.emplace_back(RRule{r, 0});
+}
+
+ROOT::RSoAField::RSoAField(std::string_view fieldName, TClass *clSoA)
+   : ROOT::RRuleField(fieldName, GetRenormalizedTypeName(clSoA->GetName()), clSoA, ROOT::ENTupleStructure::kCollection)
+{
+   EnsureValidUserClass(fClass, *this, "RSoAField");
+   const auto recordTypeName = ROOT::Internal::GetRNTupleSoARecord(fClass);
    if (recordTypeName.empty()) {
       throw ROOT::RException(R__FAIL(std::string("class ") + GetTypeName() +
                                      " is not marked with the rntupleSoARecord "
@@ -692,94 +907,31 @@ ROOT::Experimental::RSoAField::RSoAField(std::string_view fieldName, TClass *clS
    } catch (ROOT::RException &e) {
       throw RException(R__FAIL("invalid record type of SoA field " + GetTypeName() + " [" + e.what() + "]"));
    }
-   R__ASSERT(fSoAClass->GetClassVersion() >= 0);
-   if (static_cast<std::uint32_t>(fSoAClass->GetClassVersion()) != fSubfields[0]->GetTypeVersion()) {
+   if (fClass->GetClassVersion() <= 0) {
+      throw RException(R__FAIL(std::string("SoA class ") + GetTypeName() + " is transient or unversioned."));
+   }
+   if (static_cast<std::uint32_t>(fClass->GetClassVersion()) != fSubfields[0]->GetTypeVersion()) {
       throw RException(R__FAIL(std::string("version mismatch between SoA type and underlying record type: ") +
-                               std::to_string(fSoAClass->GetClassVersion()) + " vs. " +
+                               std::to_string(fClass->GetClassVersion()) + " vs. " +
                                std::to_string(fSubfields[0]->GetTypeVersion())));
    }
-   fRecordMemberFields = fSubfields[0]->GetMutableSubfields();
 
-   std::unordered_map<std::string, std::size_t> recordFieldNameToIdx;
-   for (std::size_t i = 0; i < fRecordMemberFields.size(); ++i) {
-      const RFieldBase *f = fRecordMemberFields[i];
-      assert(!f->GetFieldName().empty());
-      if (f->GetFieldName()[0] == ':') {
-         throw RException(R__FAIL("SoA fields with inheritance are currently unsupported"));
-      }
-      recordFieldNameToIdx[f->GetFieldName()] = i;
-   }
-
-   const auto *bases = fSoAClass->GetListOfBases();
-   assert(bases);
-   for (auto baseClass : ROOT::Detail::TRangeStaticCast<TBaseClass>(*bases)) {
-      if (baseClass->GetDelta() < 0) {
-         throw RException(R__FAIL(std::string("virtual inheritance is not supported: ") + GetTypeName() +
-                                  " virtually inherits from " + baseClass->GetName()));
-      }
-      // At a later point, we will support inheritance
-      throw RException(R__FAIL("SoA fields with inheritance are currently unsupported"));
-   }
-
-   fSoAMemberOffsets.resize(fRecordMemberFields.size());
-   unsigned int nMembers = 0;
-   for (auto dataMember : ROOT::Detail::TRangeStaticCast<TDataMember>(*fSoAClass->GetListOfDataMembers())) {
-      if ((dataMember->Property() & kIsStatic) || !dataMember->IsPersistent())
-         continue;
-
-      if (dataMember->Property() & kIsArray) {
-         throw RException(R__FAIL(std::string("unsupported array type in SoA class: ") + dataMember->GetName()));
-      }
-
-      const std::string typeName{dataMember->GetTrueTypeName()};
-      auto subField = RFieldBase::Create(dataMember->GetName(), typeName).Unwrap();
-      auto vecFieldPtr = dynamic_cast<RRVecField *>(subField.get());
-      if (!vecFieldPtr) {
-         throw RException(R__FAIL("invalid field type in SoA class: " + subField->GetTypeName()));
-      }
-      subField.release();
-      auto vecField = std::unique_ptr<RRVecField>(vecFieldPtr);
-
-      auto itr = recordFieldNameToIdx.find(vecField->GetFieldName());
-      if (itr == recordFieldNameToIdx.end()) {
-         throw RException(R__FAIL(std::string("unexpected SoA member: ") + vecField->GetFieldName()));
-      }
-      const RFieldBase *memberField = fRecordMemberFields[itr->second];
-      if (vecField->begin()->GetTypeName() != memberField->GetTypeName() ||
-          vecField->begin()->GetTypeAlias() != memberField->GetTypeAlias()) {
-         const std::string leftType =
-            vecField->begin()->GetTypeName() +
-            (vecField->begin()->GetTypeAlias().empty() ? "" : " [" + vecField->begin()->GetTypeAlias() + "]");
-         const std::string rightType =
-            memberField->GetTypeName() +
-            (memberField->GetTypeAlias().empty() ? "" : " [" + memberField->GetTypeAlias() + "]");
-         throw RException(R__FAIL(std::string("SoA member type mismatch: ") + vecField->GetFieldName() + " (" +
-                                  leftType + " vs. " + rightType + ")"));
-      }
-
-      fMaxAlignment = std::max(fMaxAlignment, vecField->GetAlignment());
-
-      assert(itr->second < fSoAMemberOffsets.size());
-      fSoAMemberOffsets[itr->second] = dataMember->GetOffset();
-      nMembers++;
-   }
-   if (recordFieldNameToIdx.size() != nMembers) {
-      throw RException(R__FAIL("missing SoA members"));
-   }
+   CollectRecordMemberFields();
 
    std::string renormalizedAlias;
-   if (ROOT::Internal::NeedsMetaNameAsAlias(fSoAClass->GetName(), renormalizedAlias))
+   if (ROOT::Internal::NeedsMetaNameAsAlias(fClass->GetName(), renormalizedAlias))
       fTypeAlias = renormalizedAlias;
 
    fTraits |= kTraitSoACollection | kTraitTypeChecksum;
+   fLockSplitFields = std::make_unique<std::mutex>();
 }
 
-std::unique_ptr<ROOT::RFieldBase> ROOT::Experimental::RSoAField::CloneImpl(std::string_view newName) const
+std::unique_ptr<ROOT::RFieldBase> ROOT::RSoAField::CloneImpl(std::string_view newName) const
 {
    return std::unique_ptr<RSoAField>(new RSoAField(newName, *this));
 }
 
-const ROOT::RFieldBase::RColumnRepresentations &ROOT::Experimental::RSoAField::GetColumnRepresentations() const
+const ROOT::RFieldBase::RColumnRepresentations &ROOT::RSoAField::GetColumnRepresentations() const
 {
    static RColumnRepresentations representations({{ENTupleColumnType::kSplitIndex64},
                                                   {ENTupleColumnType::kIndex64},
@@ -789,17 +941,17 @@ const ROOT::RFieldBase::RColumnRepresentations &ROOT::Experimental::RSoAField::G
    return representations;
 }
 
-void ROOT::Experimental::RSoAField::GenerateColumns()
+void ROOT::RSoAField::GenerateColumns()
 {
    GenerateColumnsImpl<ROOT::Internal::RColumnIndex>();
 }
 
-void ROOT::Experimental::RSoAField::GenerateColumns(const ROOT::RNTupleDescriptor &desc)
+void ROOT::RSoAField::GenerateColumns(const ROOT::RNTupleDescriptor &desc)
 {
    GenerateColumnsImpl<ROOT::Internal::RColumnIndex>(desc);
 }
 
-std::size_t ROOT::Experimental::RSoAField::AppendImpl(const void *from)
+std::size_t ROOT::RSoAField::AppendImpl(const void *from)
 {
    const std::size_t nSoAMembers = fSoAMemberOffsets.size();
 
@@ -841,54 +993,183 @@ std::size_t ROOT::Experimental::RSoAField::AppendImpl(const void *from)
    return nbytes + fPrincipalColumn->GetElement()->GetPackedSize();
 }
 
-void ROOT::Experimental::RSoAField::ReadGlobalImpl(ROOT::NTupleSize_t /* globalIndex */, void * /* to */)
+void ROOT::RSoAField::ReadGlobalImpl(ROOT::NTupleSize_t globalIndex, void *to)
 {
-   throw RException(R__FAIL("not yet implemented"));
+   // Read collection info for this entry
+   ROOT::NTupleSize_t N;
+   RNTupleLocalIndex collectionStart;
+   fPrincipalColumn->GetCollectionInfo(globalIndex, &collectionStart, &N);
+
+   const auto nSoAMembers = fSoAMemberOffsets.size();
+   for (std::size_t i = 0; i < nSoAMembers; ++i) {
+      RFieldBase *memberField = fRecordMemberFields[i];
+      const auto memberSize = memberField->GetValueSize();
+      void *rvecPtr = static_cast<unsigned char *>(to) + fSoAMemberOffsets[i];
+      auto begin = ROOT::RRVecField::ResizeRVec(rvecPtr, N, memberSize, memberField, fRecordMemberDeleters[i].get());
+
+      if (N == 0)
+         continue;
+
+      if (memberField->IsSimple()) {
+         GetPrincipalColumnOf(*memberField)->ReadV(collectionStart, N, begin);
+      } else {
+         if (memberField->IsArtificial()) {
+            // Other artificial fields simply don't read at all. This does not work here because then
+            // the vector elements of trivial types would be left uninitialized (complex types explicitly call
+            // the constructor on vector resize). Thus we explicitly default-initialize trivial types.
+            // Note that this causes a subtle difference in behavior: if the added member is default-initialized to
+            // a non-zero value, this will be forgotten in the SoA layout.
+            if (memberField->GetTraits() & kTraitTriviallyConstructible) {
+               std::memset(begin, 0, N * memberSize);
+            }
+         } else {
+            for (std::size_t j = 0; j < N; ++j) {
+               CallReadOn(*memberField, collectionStart + j, begin + (j * memberSize));
+            }
+         }
+      }
+   }
 }
 
-void ROOT::Experimental::RSoAField::ConstructValue(void *where) const
+std::unique_ptr<ROOT::RFieldBase> ROOT::RSoAField::BeforeConnectPageSource(ROOT::Internal::RPageSource & /*pageSource*/)
 {
-   fSoAClass->New(where);
+   // Most of the heavy lifting is done by the actual subfields that map onto the on-disk AoS schema.
+   // In the SoA field itself, we only need to take care of the in-memory part of the rule processing.
+   // One complication is that for non-rename rules, we manually need to recurse into base (SoA) classes and
+   // nested (SoA) classes because we don't have them in the field tree.
+
+   // For now, allow only rename rules and whole-object rules
+
+   const bool hasSources = std::any_of(fRules.begin(), fRules.end(), [](const auto &r) {
+      return r.fRule->GetSource() && (r.fRule->GetSource()->GetEntries() > 0);
+   });
+   const bool hasTargets =
+      std::any_of(fRules.begin(), fRules.end(), [](const auto &r) { return r.fRule->GetTarget(); });
+
+   if (hasSources) {
+      throw RException(R__FAIL("I/O customization rules with sources are currently unsupported for SoA fields (" +
+                               GetTypeName() + ")"));
+   }
+
+   if (hasTargets) {
+      throw RException(R__FAIL("I/O customization rules with targets are currently unsupported for SoA fields (" +
+                               GetTypeName() + ")"));
+   }
+
+   for (const auto &r : fRules) {
+      AddReadCallbacksFromIORule(r.fRule, r.fOffset);
+   }
+
+   return nullptr;
 }
 
-void ROOT::Experimental::RSoAField::RSoADeleter::operator()(void *objPtr, bool dtorOnly)
+void ROOT::RSoAField::ReconcileOnDiskField(const RNTupleDescriptor &desc)
+{
+   EnsureMatchingOnDiskField(desc, kDiffTypeName | kDiffTypeVersion).ThrowOnError();
+}
+
+void ROOT::RSoAField::ConstructValue(void *where) const
+{
+   fClass->New(where);
+}
+
+ROOT::RSoAField::RSoADeleter::RSoADeleter(TClass *cl) : RDeleter(cl->GetClassAlignment()), fSoAClass(cl) {}
+
+void ROOT::RSoAField::RSoADeleter::operator()(void *objPtr, bool dtorOnly)
 {
    fSoAClass->Destructor(objPtr, true /* dtorOnly */);
    RDeleter::operator()(objPtr, dtorOnly);
 }
 
-std::vector<ROOT::RFieldBase::RValue> ROOT::Experimental::RSoAField::SplitValue(const RValue & /* value */) const
+void ROOT::RSoAField::ReconstructSplitFields() const
 {
-   throw RException(R__FAIL("not yet implemented"));
-   return std::vector<RValue>();
+   std::lock_guard<std::mutex> lockGuard(*fLockSplitFields);
+   if (fSplitFields)
+      return;
+
+   fSplitFields = std::make_unique<std::vector<std::unique_ptr<ROOT::RFieldBase>>>();
+   fSplitOffsets = std::make_unique<std::vector<std::size_t>>();
+
+   unsigned int baseIdx = 0;
+   for (auto base : ROOT::Detail::TRangeStaticCast<TBaseClass>(*fClass->GetListOfBases())) {
+      TClass *cl = base->GetClassPointer();
+      auto baseField = RFieldBase::Create(std::string(":_" + std::to_string(baseIdx)), cl->GetName()).Unwrap();
+      fSplitFields->emplace_back(std::move(baseField));
+      fSplitOffsets->emplace_back(base->GetDelta());
+      baseIdx++;
+   }
+
+   for (auto dataMember : ROOT::Detail::TRangeStaticCast<TDataMember>(*fClass->GetListOfDataMembers())) {
+      if ((dataMember->Property() & kIsStatic) || !dataMember->IsPersistent())
+         continue;
+
+      const std::string typeName{dataMember->GetTrueTypeName()};
+      auto dmField = RFieldBase::Create(dataMember->GetName(), typeName).Unwrap();
+      fSplitFields->emplace_back(std::move(dmField));
+      fSplitOffsets->emplace_back(dataMember->GetOffset());
+   }
 }
 
-size_t ROOT::Experimental::RSoAField::GetValueSize() const
+std::vector<ROOT::RFieldBase::RValue> ROOT::RSoAField::SplitValue(const RValue &value) const
 {
-   return fSoAClass->GetClassSize();
+   ReconstructSplitFields();
+   const auto nSplitFields = fSplitFields->size();
+
+   auto valuePtr = value.GetPtr<void>();
+   auto soaPtr = static_cast<unsigned char *>(valuePtr.get());
+   std::vector<RValue> values;
+   values.reserve(nSplitFields);
+   for (std::size_t i = 0; i < nSplitFields; ++i) {
+      values.emplace_back((*fSplitFields)[i]->BindValue(std::shared_ptr<void>(valuePtr, soaPtr + (*fSplitOffsets)[i])));
+   }
+   return values;
 }
 
-std::uint32_t ROOT::Experimental::RSoAField::GetTypeVersion() const
+std::size_t ROOT::RSoAField::GetValueSize() const
 {
-   return fSoAClass->GetClassVersion();
+   return fClass->GetClassSize();
 }
 
-std::uint32_t ROOT::Experimental::RSoAField::GetTypeChecksum() const
+std::uint32_t ROOT::RSoAField::GetTypeVersion() const
 {
-   return fSoAClass->GetCheckSum();
+   return fClass->GetClassVersion();
 }
 
-const std::type_info *ROOT::Experimental::RSoAField::GetPolymorphicTypeInfo() const
+std::uint32_t ROOT::RSoAField::GetTypeChecksum() const
+{
+   return fClass->GetCheckSum();
+}
+
+std::size_t ROOT::RSoAField::GetAlignment() const
+{
+   const auto align = fClass->GetClassAlignment();
+   EnsureValidAlignment(align);
+   return align;
+}
+
+const std::type_info *ROOT::RSoAField::GetPolymorphicTypeInfo() const
 {
    // TODO(jblomer): factor out
-   bool polymorphic = fSoAClass->ClassProperty() & kClassHasVirtual;
+   bool polymorphic = fClass->ClassProperty() & kClassHasVirtual;
    if (!polymorphic) {
       return nullptr;
    }
-   return fSoAClass->GetTypeInfo();
+   return fClass->GetTypeInfo();
+}
+
+void ROOT::RSoAField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) const
+{
+   visitor.VisitSoAField(*this);
 }
 
 //------------------------------------------------------------------------------
+
+std::unique_ptr<ROOT::RFieldBase> ROOT::Internal::CreateEmulatedEnumField(std::string_view fieldName,
+                                                                          std::string_view emulatedFromType,
+                                                                          std::string_view underlyingIntType)
+{
+   return std::unique_ptr<RFieldBase>(new REnumField(fieldName, emulatedFromType, underlyingIntType));
+}
 
 ROOT::REnumField::REnumField(std::string_view fieldName, std::string_view enumName)
    : REnumField(fieldName, EnsureValidEnum(enumName))
@@ -930,6 +1211,15 @@ ROOT::REnumField::REnumField(std::string_view fieldName, std::string_view enumNa
    fTraits |= kTraitTriviallyConstructible | kTraitTriviallyDestructible;
 }
 
+ROOT::REnumField::REnumField(std::string_view fieldName, std::string_view emulatedFromType,
+                             std::string_view underlyingIntType)
+   : ROOT::RFieldBase(fieldName, emulatedFromType, ROOT::ENTupleStructure::kPlain, false /* isSimple */)
+{
+   auto intField = Create("_0", std::string(underlyingIntType)).Unwrap();
+   Attach(std::move(intField));
+   fTraits |= kTraitTriviallyConstructible | kTraitTriviallyDestructible | kTraitEmulatedField;
+}
+
 std::unique_ptr<ROOT::RFieldBase> ROOT::REnumField::CloneImpl(std::string_view newName) const
 {
    auto newIntField = fSubfields[0]->Clone(fSubfields[0]->GetFieldName());
@@ -967,6 +1257,12 @@ ROOT::RPairField::RPairField(std::string_view fieldName, std::array<std::unique_
 
    // ISO C++ does not guarantee any specific layout for `std::pair`; query TClass for the member offsets
    auto *c = TClass::GetClass(GetTypeName().c_str());
+   if (!c) {
+      auto pairInfo = TVirtualStreamerInfo::Factory()->GenerateInfoForPair(
+         fSubfields[0]->GetTypeName(), fSubfields[1]->GetTypeName(), true /* silent */, 0, 0);
+      if (pairInfo)
+         c = pairInfo->GetClass();
+   }
    if (!c)
       throw RException(R__FAIL("cannot get type information for " + GetTypeName()));
    fSize = c->Size();
@@ -1174,6 +1470,22 @@ std::unique_ptr<ROOT::RFieldBase::RDeleter> ROOT::RProxiedCollectionField::GetDe
    return std::make_unique<RProxiedCollectionDeleter>(fProxy);
 }
 
+ROOT::RProxiedCollectionField::RProxiedCollectionDeleter::RProxiedCollectionDeleter(
+   std::shared_ptr<TVirtualCollectionProxy> proxy)
+   : RDeleter(proxy->GetCollectionClass()->GetClassAlignment()), fProxy(std::move(proxy))
+{
+}
+
+ROOT::RProxiedCollectionField::RProxiedCollectionDeleter::RProxiedCollectionDeleter(
+   std::shared_ptr<TVirtualCollectionProxy> proxy, std::unique_ptr<RDeleter> itemDeleter, size_t itemSize)
+   : RDeleter(proxy->GetCollectionClass()->GetClassAlignment()),
+     fProxy(std::move(proxy)),
+     fItemDeleter(std::move(itemDeleter)),
+     fItemSize(itemSize)
+{
+   fIFuncsWrite = RCollectionIterableOnce::GetIteratorFuncs(fProxy.get(), false /* readFromDisk */);
+}
+
 void ROOT::RProxiedCollectionField::RProxiedCollectionDeleter::operator()(void *objPtr, bool dtorOnly)
 {
    if (fItemDeleter) {
@@ -1196,6 +1508,18 @@ std::vector<ROOT::RFieldBase::RValue> ROOT::RProxiedCollectionField::SplitValue(
       result.emplace_back(fSubfields[0]->BindValue(std::shared_ptr<void>(value.GetPtr<void>(), ptr)));
    }
    return result;
+}
+
+std::size_t ROOT::RProxiedCollectionField::GetValueSize() const
+{
+   return fProxy->Sizeof();
+}
+
+std::size_t ROOT::RProxiedCollectionField::GetAlignment() const
+{
+   const auto align = fProxy->GetCollectionClass()->GetClassAlignment();
+   EnsureValidAlignment(align);
+   return align;
 }
 
 void ROOT::RProxiedCollectionField::AcceptVisitor(ROOT::Detail::RFieldVisitor &visitor) const
@@ -1289,7 +1613,7 @@ private:
 
 public:
    TBufferRecStreamer(TBuffer::EMode mode, Int_t bufsize, RCallbackStreamerInfo callbackStreamerInfo)
-      : TBufferFile(mode, bufsize), fCallbackStreamerInfo(callbackStreamerInfo)
+      : TBufferFile(mode, bufsize), fCallbackStreamerInfo(std::move(callbackStreamerInfo))
    {
    }
    void TagStreamerInfo(TVirtualStreamerInfo *info) final { fCallbackStreamerInfo(info); }
@@ -1308,6 +1632,11 @@ ROOT::RStreamerField::RStreamerField(std::string_view fieldName, TClass *classp)
      fClass(classp),
      fIndex(0)
 {
+   if (fClass->GetState() < TClass::kEmulated)
+      throw RException(R__FAIL("streamer field " + GetFieldName() + " requires at least an emulated class"));
+   if (fClass->GetState() == TClass::kEmulated)
+      fTraits |= kTraitEmulatedField;
+
    std::string renormalizedAlias;
    if (Internal::NeedsMetaNameAsAlias(classp->GetName(), renormalizedAlias))
       fTypeAlias = renormalizedAlias;
@@ -1324,7 +1653,8 @@ ROOT::RStreamerField::RStreamerField(std::string_view fieldName, TClass *classp)
 
 std::unique_ptr<ROOT::RFieldBase> ROOT::RStreamerField::CloneImpl(std::string_view newName) const
 {
-   return std::unique_ptr<RStreamerField>(new RStreamerField(newName, GetTypeName()));
+   // To get the correct TClass instance in the clone, we clone using the un-normalized type name
+   return std::unique_ptr<RStreamerField>(new RStreamerField(newName, fClass->GetName()));
 }
 
 std::size_t ROOT::RStreamerField::AppendImpl(const void *from)
@@ -1387,6 +1717,11 @@ void ROOT::RStreamerField::ConstructValue(void *where) const
    fClass->New(where);
 }
 
+ROOT::RStreamerField::RStreamerFieldDeleter::RStreamerFieldDeleter(TClass *cl)
+   : RDeleter(cl->GetClassAlignment()), fClass(cl)
+{
+}
+
 void ROOT::RStreamerField::RStreamerFieldDeleter::operator()(void *objPtr, bool dtorOnly)
 {
    fClass->Destructor(objPtr, true /* dtorOnly */);
@@ -1405,7 +1740,9 @@ ROOT::RExtraTypeInfoDescriptor ROOT::RStreamerField::GetExtraTypeInfo() const
 
 std::size_t ROOT::RStreamerField::GetAlignment() const
 {
-   return std::min(alignof(std::max_align_t), GetValueSize()); // TODO(jblomer): fix me
+   const auto align = fClass->GetClassAlignment();
+   EnsureValidAlignment(align);
+   return align;
 }
 
 std::size_t ROOT::RStreamerField::GetValueSize() const
@@ -1786,7 +2123,7 @@ std::unique_ptr<ROOT::RFieldBase::RDeleter> ROOT::RVariantField::GetDeleter() co
    for (const auto &f : fSubfields) {
       itemDeleters.emplace_back(GetDeleterOf(*f));
    }
-   return std::make_unique<RVariantDeleter>(fTagOffset, fVariantOffset, std::move(itemDeleters));
+   return std::make_unique<RVariantDeleter>(fTagOffset, fVariantOffset, GetAlignment(), std::move(itemDeleters));
 }
 
 size_t ROOT::RVariantField::GetAlignment() const

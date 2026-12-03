@@ -1,5 +1,4 @@
 /// \file ROOT/RNTupleWriteOptionsDaos.hxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2024-02-22
 /// \warning This is part of the ROOT 7 prototype! It will change without notice. It might trigger earthquakes. Feedback
@@ -34,7 +33,7 @@ namespace Experimental {
 */
 // clang-format on
 class RNTupleWriteOptionsDaos : public ROOT::RNTupleWriteOptions {
-   std::string fObjectClass{"SX"};
+   std::string fObjectClass{"UNKNOWN"};
 
 public:
    ~RNTupleWriteOptionsDaos() override = default;

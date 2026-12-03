@@ -1,6 +1,5 @@
 /**
  \file RDFSnapshotHelpers.cxx
- \ingroup dataframe
  \author Enrico Guiraud, CERN
  \author Danilo Piparo, CERN
  \date 2016-12
@@ -221,7 +220,7 @@ void EnsureValidSnapshotOutput(const ROOT::RDF::RSnapshotOptions &opts, const st
       return;
 
    // output file opened in "update" mode: must check whether target object name is already present in file
-   std::unique_ptr<TFile> outFile{TFile::Open(fileName.c_str(), "update")};
+   std::unique_ptr<TFile> outFile{TFile::Open(fileName.c_str(), "UPDATE_WITHOUT_GLOBALREGISTRATION")};
    if (!outFile || outFile->IsZombie())
       throw std::invalid_argument("Snapshot: cannot open file \"" + fileName + "\" in update mode");
 
@@ -338,6 +337,15 @@ auto GetSnapshotCompressionSettings(const ROOT::RDF::RSnapshotOptions &options)
       throw std::invalid_argument("RDataFrame::Snapshot: unrecognized output format");
    }
 }
+
+std::string ModeWithoutGlobalRegistration(const std::string &mode)
+{
+   if (mode.find("_WITHOUT_GLOBALREGISTRATION") != std::string::npos) {
+      return mode;
+   }
+   return mode + "_WITHOUT_GLOBALREGISTRATION";
+}
+
 } // namespace
 
 ROOT::Internal::RDF::RBranchData::RBranchData(std::string inputBranchName, std::string outputBranchName, bool isDefine,
@@ -508,8 +516,8 @@ void ROOT::Internal::RDF::UntypedSnapshotTTreeHelper::SetEmptyBranches(TTree *in
 
 void ROOT::Internal::RDF::UntypedSnapshotTTreeHelper::Initialize()
 {
-   fOutputFile.reset(
-      TFile::Open(fFileName.c_str(), fOptions.fMode.c_str(), /*ftitle=*/"", GetSnapshotCompressionSettings(fOptions)));
+   fOutputFile.reset(TFile::Open(fFileName.c_str(), ModeWithoutGlobalRegistration(fOptions.fMode).c_str(),
+                                 /*ftitle=*/"", GetSnapshotCompressionSettings(fOptions)));
    if (!fOutputFile)
       throw std::runtime_error("Snapshot: could not create output file " + fFileName);
 
@@ -748,8 +756,8 @@ void ROOT::Internal::RDF::UntypedSnapshotTTreeHelperMT::SetEmptyBranches(TTree *
 void ROOT::Internal::RDF::UntypedSnapshotTTreeHelperMT::Initialize()
 {
    auto outFile =
-      std::unique_ptr<TFile>{TFile::Open(fFileName.c_str(), fOptions.fMode.c_str(), /*ftitle=*/fFileName.c_str(),
-                                         GetSnapshotCompressionSettings(fOptions))};
+      std::unique_ptr<TFile>{TFile::Open(fFileName.c_str(), ModeWithoutGlobalRegistration(fOptions.fMode).c_str(),
+                                         /*ftitle=*/fFileName.c_str(), GetSnapshotCompressionSettings(fOptions))};
    if (!outFile)
       throw std::runtime_error("Snapshot: could not create output file " + fFileName);
    fOutputFile = outFile.get();
@@ -911,7 +919,7 @@ void ROOT::Internal::RDF::UntypedSnapshotRNTupleHelper::Initialize()
    writeOptions.SetEnablePageChecksums(fOptions.fEnablePageChecksums);
    writeOptions.SetEnableSamePageMerging(fOptions.fEnableSamePageMerging);
 
-   fOutputFile.reset(TFile::Open(fFileName.c_str(), fOptions.fMode.c_str()));
+   fOutputFile.reset(TFile::Open(fFileName.c_str(), ModeWithoutGlobalRegistration(fOptions.fMode).c_str()));
    if (!fOutputFile)
       throw std::runtime_error("Snapshot: could not create output file " + fFileName);
 
@@ -963,8 +971,13 @@ void ROOT::Internal::RDF::UntypedSnapshotRNTupleHelper::Finalize()
    fFillContexts.clear();
    // Then destroy the RNTupleParallelWriter and write the metadata.
    fWriter.reset();
+   // Finally, close the output TFile to ensure it's properly written to disk. We don't destroy it to avoid triggering
+   // a warning about the lazy Snapshot not being triggered
+   fOutputFile->Close();
+
    // We can now set the data source of the loop manager for the RDataFrame that is returned by the Snapshot call.
-   fOutputLoopManager->SetDataSource(std::make_unique<ROOT::RDF::RNTupleDS>(fDirName + "/" + fNTupleName, fFileName));
+   const auto fullNTupleName = fDirName.empty() ? fNTupleName : fDirName + '/' + fNTupleName;
+   fOutputLoopManager->SetDataSource(std::make_unique<ROOT::RDF::RNTupleDS>(fullNTupleName, fFileName));
 }
 
 /**
@@ -1013,7 +1026,6 @@ struct SnapshotOutputWriter {
    std::unordered_map<std::string, unsigned int> fBranchToVariationMapping;
    // The corresponding ROOT dictionary is declared in core/clingutils/src
    std::unordered_map<std::string, std::pair<std::string, unsigned int>> fBranchToBitmaskMapping;
-   unsigned int fNBits = 0;
 
    SnapshotOutputWriter(TFile *file) : fFile{file} { assert(fFile); }
    ~SnapshotOutputWriter()
@@ -1061,7 +1073,6 @@ struct SnapshotOutputWriter {
       }
 
       // Neither branch nor systematic are known, so a new entry needs to be created
-      fNBits = std::max(fNBits, variationIndex);
       const auto vectorIndex = variationIndex / 64u;
       const auto bitIndex = variationIndex % 64u;
 
@@ -1102,7 +1113,7 @@ struct SnapshotOutputWriter {
    void Write() const
    {
       if (!fTree)
-         throw std::runtime_error("The TTree associated to the Snapshot action doesn't exist, any more.");
+         throw std::runtime_error("The TTree associated to the Snapshot action doesn't exist anymore.");
 
       for (auto const &mask : fBitMasks) {
          *mask.branchBuffer = mask.bitset.to_ullong();
@@ -1125,7 +1136,8 @@ ROOT::Internal::RDF::SnapshotHelperWithVariations::SnapshotHelperWithVariations(
 
    TDirectory::TContext fileCtxt;
    fOutputHandle = std::make_shared<SnapshotOutputWriter>(
-      TFile::Open(filename.data(), fOptions.fMode.c_str(), /*ftitle=*/"", GetSnapshotCompressionSettings(fOptions)));
+      TFile::Open(filename.data(), ModeWithoutGlobalRegistration(fOptions.fMode).c_str(), /*ftitle=*/"",
+                  GetSnapshotCompressionSettings(fOptions)));
    if (!fOutputHandle->fFile)
       throw std::runtime_error(std::string{"Snapshot: could not create output file "} + std::string{filename});
 

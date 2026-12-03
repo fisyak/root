@@ -36,7 +36,7 @@ endif()
 
 if(CMAKE_GENERATOR MATCHES "Visual Studio")
   set(GeneratorNeedsResourecLock False)
-  set(GeneratorNeedsBuildSerialization True)
+  set(GeneratorNeedsBuildSerialization False)
   if(winrtdebug)
     set(build_config "--config Debug")
   else()
@@ -198,13 +198,20 @@ function(REFLEX_GENERATE_DICTIONARY dictionary)
     LIST(APPEND definitions "$<FILTER:$<TARGET_PROPERTY:${dictionary},COMPILE_DEFINITIONS>,EXCLUDE,^$>")
   ENDIF()
 
+  if(CMAKE_PROJECT_NAME STREQUAL ROOT)
+    set(ROOT_genreflex_CMD $<TARGET_FILE:genreflex>)
+  elseif(TARGET ROOT::genreflex)
+    set(ROOT_genreflex_CMD $<TARGET_FILE:ROOT::genreflex>)
+  else()
+    set(ROOT_genreflex_CMD ${ROOT_BINDIR}/genreflex)
+  endif()
   add_custom_command(
-    OUTPUT ${gensrcdict} ${rootmapname}
     COMMAND ${ROOT_genreflex_CMD}
     ARGS ${headerfiles} -o ${gensrcdict} ${rootmapopts} --select=${selectionfile}
          ${ARG_OPTIONS}
          "-I$<JOIN:$<REMOVE_DUPLICATES:$<FILTER:${include_dirs},EXCLUDE,^$>>,;-I>"
          "$<$<BOOL:$<JOIN:${definitions},>>:-D$<JOIN:${definitions},;-D>>"
+    OUTPUT ${gensrcdict} ${rootmapname}
     DEPENDS ${headerfiles} ${selectionfile} ${ARG_DEPENDS}
 
     COMMAND_EXPAND_LISTS
@@ -351,7 +358,7 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
     list(INSERT incdirs 0 ${CMAKE_BINARY_DIR}/include)
 
     # this instruct rootcling do not store such paths in dictionary
-    set(excludepaths ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/ginclude ${CMAKE_BINARY_DIR}/externals ${CMAKE_BINARY_DIR}/builtins)
+    set(excludepaths ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
 
     set(headerfiles)
     set(_list_of_header_dependencies)
@@ -613,53 +620,82 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
     set(rootmapargs -rml ${library_name} -rmf ${rootmap_name})
   endif()
 
-  #---Get the library and module dependencies-----------------
-  if(ARG_DEPENDENCIES)
-    foreach(dep ${ARG_DEPENDENCIES})
-      if(NOT TARGET G__${dep})
-        # This is a library that doesn't come with dictionary/pcm
-        continue()
-      endif()
-
-      set(dependent_pcm ${libprefix}${dep}_rdict.pcm)
-      if (runtime_cxxmodules AND NOT dep IN_LIST local_no_cxxmodules)
-        set(dependent_pcm ${dep}.pcm)
-        if(TARGET ${dep})
-          get_target_property(_dep_pcm_filename ${dep} ROOT_PCM_FILENAME)
-          if(_dep_pcm_filename)
-            list(APPEND pcm_dependencies ${_dep_pcm_filename})
-          endif()
-        endif()
-      endif()
-      set(newargs ${newargs} -m  ${dependent_pcm})
-    endforeach()
+  # With single-configuration Ninja, all build edges are in one graph, so ROOT's
+  # dictionaries can depend on rootcling and the upstream pcms at file level.
+  # Target-level dependencies would make all sources of this and of downstream
+  # libraries wait for those links, serializing the build (issue #6432).
+  set(file_level_dependencies FALSE)
+  if(CMAKE_PROJECT_NAME STREQUAL ROOT AND CMAKE_GENERATOR STREQUAL "Ninja" AND NOT CMAKE_ROOTTEST_DICT)
+    set(file_level_dependencies TRUE)
   endif()
+
+  #---Get the library and module dependencies-----------------
+  # Every dictionary implicitly depends on Core's pcm, except the one for Core itself.
+  # Only when building ROOT itself: downstream projects have no plain 'Core' target
+  # (only ROOT::Core), and a bare 'Core' in DEPENDS would be treated as a file.
+  if(ARG_MODULE AND NOT ARG_MODULE STREQUAL "Core")
+    if(TARGET ROOT::Core)
+      list(INSERT ARG_DEPENDENCIES 0 ROOT::Core)
+    elseif(TARGET Core)
+      list(INSERT ARG_DEPENDENCIES 0 Core)
+    endif()
+    list(REMOVE_DUPLICATES ARG_DEPENDENCIES)
+  endif()
+  foreach(dep ${ARG_DEPENDENCIES})
+    # Whether <dep> provides a dictionary/pcm is decided at generation time
+    # via $<TARGET_EXISTS:G__<dep>>, so the '-m' flag and the module-file
+    # dependency below are independent of configuration order and expand to
+    # nothing for a dictionary-less library.
+    set(dep_has_dict "$<TARGET_EXISTS:G__${dep}>")
+    set(dependent_pcm ${libprefix}${dep}_rdict.pcm)
+    if (runtime_cxxmodules AND NOT dep IN_LIST local_no_cxxmodules)
+      set(dependent_pcm ${dep}.pcm)
+      list(APPEND pcm_dependencies "$<${dep_has_dict}:$<TARGET_PROPERTY:G__${dep},ROOT_PCM_FILENAME>>")
+    endif()
+    set(newargs ${newargs} "$<${dep_has_dict}:-m>" "$<${dep_has_dict}:${dependent_pcm}>")
+  endforeach()
 
   if(cpp_module_file)
     set(newargs -cxxmodule ${newargs})
   endif()
 
   #---what rootcling command to use--------------------------
+  # For file-level dependencies, reference rootcling by path and depend on the
+  # stamp written when it is linked: any target reference would imply a
+  # target-level dependency.
   if(ARG_STAGE1)
-    if(APPLE)
-      set(command ${CMAKE_COMMAND} -E env SDKROOT=${CMAKE_OSX_SYSROOT} $<TARGET_FILE:rootcling_stage1>)
+    if(file_level_dependencies)
+      get_target_property(rootcling_dir rootcling_stage1 RUNTIME_OUTPUT_DIRECTORY)
+      set(rootcling_exe ${rootcling_dir}/rootcling_stage1${CMAKE_EXECUTABLE_SUFFIX})
+      set(ROOTCLINGDEP ${ROOTCLING_STAGE1_STAMP} rconfigure)
     else()
-      set(command $<TARGET_FILE:rootcling_stage1>)
+      set(rootcling_exe $<TARGET_FILE:rootcling_stage1>)
+      set(ROOTCLINGDEP rconfigure)
     endif()
-    set(ROOTCLINGDEP rconfigure)
+    if(APPLE)
+      set(command ${CMAKE_COMMAND} -E env SDKROOT=${CMAKE_OSX_SYSROOT} ${rootcling_exe})
+    else()
+      set(command ${rootcling_exe})
+    endif()
     set(pcm_name)
   else()
     if(CMAKE_PROJECT_NAME STREQUAL ROOT)
       if(MSVC AND CMAKE_ROOTTEST_DICT)
         set(command ${CMAKE_COMMAND} -E env "ROOTIGNOREPREFIX=1" ${CMAKE_BINARY_DIR}/bin/rootcling.exe -rootbuild)
       else()
-        if(APPLE)
-          set(command ${CMAKE_COMMAND} -E env "ROOTIGNOREPREFIX=1" SDKROOT=${CMAKE_OSX_SYSROOT} $<TARGET_FILE:rootcling> -rootbuild)
-        else()
-          set(command ${CMAKE_COMMAND} -E env "ROOTIGNOREPREFIX=1" $<TARGET_FILE:rootcling> -rootbuild)
-        endif()
         # Modules need RConfigure.h copied into include/.
-        set(ROOTCLINGDEP rootcling rconfigure)
+        if(file_level_dependencies)
+          set(rootcling_exe ${CMAKE_BINARY_DIR}/bin/rootcling${CMAKE_EXECUTABLE_SUFFIX})
+          set(ROOTCLINGDEP ${ROOTCLING_STAMP} rconfigure)
+        else()
+          set(rootcling_exe $<TARGET_FILE:rootcling>)
+          set(ROOTCLINGDEP rootcling rconfigure)
+        endif()
+        if(APPLE)
+          set(command ${CMAKE_COMMAND} -E env "ROOTIGNOREPREFIX=1" SDKROOT=${CMAKE_OSX_SYSROOT} ${rootcling_exe} -rootbuild)
+        else()
+          set(command ${CMAKE_COMMAND} -E env "ROOTIGNOREPREFIX=1" ${rootcling_exe} -rootbuild)
+        endif()
       endif()
     elseif(TARGET ROOT::rootcling)
       if(APPLE)
@@ -678,19 +714,22 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
 
   #---build the path exclusion switches----------------------
   set(excludepathsargs "")
-  foreach(excludepath ${excludepaths})
+  foreach(excludepath ${excludepaths} ${ROOT_DICTIONARY_EXCLUDE_PATHS})
     set(excludepathsargs ${excludepathsargs} -excludePath ${excludepath})
   endforeach()
 
   #---build the implicit dependencies arguments
-  # NOTE: only the Makefile generator respects this!
-  foreach(_dep ${_linkdef} ${_list_of_header_dependencies})
-    list(APPEND _implicitdeps CXX ${_dep})
-  endforeach()
+  # NOTE: DEPFILE is used instead of IMPLICIT_DEPENDS because IMPLICIT_DEPENDS
+  # only works with Unix Makefiles and has issues with cross-directory dependencies.
+  # DEPFILE works with all generators (Ninja, Unix Makefiles, etc.)
+  set(depfile_path ${CMAKE_CURRENT_BINARY_DIR}/${dictionary}.depfile)
+
+  if(ARG_MODULE AND NOT file_level_dependencies)
+    # rootcling only needs the upstream pcms, this ensures they exist first.
+    set(MODULE_LIB_DEPENDENCY ${ARG_DEPENDENCIES})
+  endif()
 
   if(ARG_MODULE)
-    set(MODULE_LIB_DEPENDENCY ${ARG_DEPENDENCIES})
-
     # get target properties added after call to ROOT_GENERATE_DICTIONARY()
     if(TARGET ${ARG_MODULE})
       # NOTE that module_sysincs is already part of ${module_sysincs}. But -isystem "wins",
@@ -720,9 +759,34 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
     list(APPEND compIncPaths "-compilerI${implinc}")
   endforeach()
 
-  if(cpp_module_file AND TARGET ${ARG_MODULE})
-    set_target_properties(${ARG_MODULE} PROPERTIES
-      ROOT_PCM_FILENAME "${cpp_module_file}")
+  # Keep the byproducts (rdict pcm, rootmap, C++ module) newer than the
+  # generated .cxx.  The Makefile generator models secondary outputs of a
+  # multi-output custom command as a separate rule ending in
+  # 'cmake -E touch_nocreate', but that rule is not always re-evaluated after
+  # the recipe has run (make's depend/build phase split, issue #20907).  The
+  # byproduct then stays older than the .cxx until the next build, which fires
+  # the deferred touch and spuriously rebuilds everything that depends on the
+  # byproduct.  Doing the touch in the recipe itself makes the output ordering
+  # unconditional.
+  set(dictionary_byproducts ${pcm_name} ${rootmap_name} ${cpp_module_file})
+  if(dictionary_byproducts)
+    set(touch_byproducts_command COMMAND ${CMAKE_COMMAND} -E touch_nocreate ${dictionary_byproducts})
+  endif()
+
+  # The Makefile generators of CMake < 4.0 merge the entries of a custom
+  # command's DEPFILE into CMakeFiles/<target>.dir/compiler_depend.internal
+  # instead of replacing them (CMake issue 26399). A header, LinkDef or pcm
+  # that rootcling read once but that has since disappeared, e.g. because the
+  # build tree is reused across a checkout, then stays recorded as a missing
+  # prerequisite, and make regenerates the dictionary on every build. Dropping
+  # the cached list after rootcling has run makes the next dependency scan
+  # start from the fresh depfile only, as CMake itself does for library
+  # targets whenever it regenerates.
+  set(drop_cached_depends_command)
+  if(CMAKE_GENERATOR MATCHES "Makefiles" AND CMAKE_VERSION VERSION_LESS 4.0)
+    get_filename_component(dictionary_target ${dictionary} NAME)
+    set(drop_cached_depends_command COMMAND ${CMAKE_COMMAND} -E rm -f
+        ${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${dictionary_target}.dir/compiler_depend.internal)
   endif()
 
   #---call rootcling------------------------------------------
@@ -739,7 +803,10 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
                        # make the dictionary generation command depend on the C++ standard, ensuring that the
                        # dictionaries will be rebuilt if the C++ standard is changed in an incremental build.
                        -DR__DUMMY_CXX_STANDARD_${CMAKE_CXX_STANDARD}
-    IMPLICIT_DEPENDS ${_implicitdeps}
+                       -MF ${depfile_path}
+    ${touch_byproducts_command}
+    ${drop_cached_depends_command}
+    DEPFILE ${depfile_path}
     DEPENDS ${_list_of_header_dependencies} ${_linkdef} ${ROOTCLINGDEP}
             ${pcm_dependencies}
             ${MODULE_LIB_DEPENDENCY} ${ARG_EXTRA_DEPENDENCIES}
@@ -754,7 +821,18 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
   # the generated source at the same scope level as its owning target, something that
   # would not happen if we used target_sources() directly with the dictionary source.
   if(TARGET "${ARG_MODULE}" AND NOT "${ARG_MODULE}" STREQUAL "${dictionary}")
-    add_library(${dictionary} OBJECT ${dictionary}.cxx)
+    # Generated files might be headers, so the sources of the module and its
+    # dependents would wait for the dictionary. With CMP0154 (CMake 3.28), they
+    # are private in targets with file sets, and an empty one is enough.
+    if(file_level_dependencies AND POLICY CMP0154)
+      cmake_policy(PUSH)
+      cmake_policy(SET CMP0154 NEW)
+      add_library(${dictionary} OBJECT ${dictionary}.cxx)
+      target_sources(${dictionary} PRIVATE FILE_SET HEADERS)
+      cmake_policy(POP)
+    else()
+      add_library(${dictionary} OBJECT ${dictionary}.cxx)
+    endif()
     set_target_properties(${dictionary} PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
     target_link_libraries(${ARG_MODULE} PRIVATE ${dictionary})
 
@@ -780,6 +858,13 @@ function(ROOT_GENERATE_DICTIONARY dictionary)
   else()
     get_filename_component(dictionary_name ${dictionary} NAME)
     add_custom_target(${dictionary_name} DEPENDS ${dictionary}.cxx ${pcm_name} ${rootmap_name} ${cpp_module_file})
+  endif()
+
+  # The C++ module that downstream dictionaries load with '-m'. Set on the
+  # dictionary target, as the module target might only be created later.
+  if(cpp_module_file)
+    get_filename_component(dictionary_target ${dictionary} NAME)
+    set_target_properties(${dictionary_target} PROPERTIES ROOT_PCM_FILENAME "${cpp_module_file}")
   endif()
 
   if(PROJECT_NAME STREQUAL "ROOT")
@@ -855,7 +940,7 @@ function (ROOT_CXXMODULES_APPEND_TO_MODULEMAP library library_headers)
                         DllImport.h ESTLType.h Varargs.h
                         ThreadLocalStorage.h
                         TBranchProxyTemplate.h
-                        snprintf.h strlcpy.h)
+                        strlcpy.h)
 
    # Deprecated header files.
   set (excluded_headers "${excluded_headers}")
@@ -1220,60 +1305,69 @@ function(ROOT_FIND_DIRS_WITH_HEADERS result_dirs)
 endfunction()
 
 #---------------------------------------------------------------------------------------------------
-#---ROOT_INSTALL_HEADERS([dir1 dir2 ...] [FILTER <regex>])
-# Glob for headers in the folder where this target is defined, and install them in
-# <buildDir>/include
+#---ROOT_INSTALL_HEADERS([dir1 dir2 ...] [FILTER <regex>] [HEADERS <header1> ...])
+# Declare the install command for headers and copy them into <binary_dir>/include.
+# This function supports two modes to build the list of headers:
+# - [New] If headers are passed explicitly using HEADERS ..., install only these
+# - [Old] Otherwise, glob in the specified folders or where this target is defined
 #---------------------------------------------------------------------------------------------------
 function(ROOT_INSTALL_HEADERS)
-  CMAKE_PARSE_ARGUMENTS(ARG "OPTIONS" "" "FILTER" ${ARGN})
+  CMAKE_PARSE_ARGUMENTS(ARG "OPTIONS" "" "FILTER;HEADERS" ${ARGN})
   if (${ARG_OPTIONS})
     message(FATAL_ERROR "ROOT_INSTALL_HEADERS no longer supports the OPTIONS argument. Rewrite using the FILTER argument.")
   endif()
-  ROOT_FIND_DIRS_WITH_HEADERS(dirs ${ARG_UNPARSED_ARGUMENTS})
-  set (filter "LinkDef")
-  set (options REGEX "LinkDef" EXCLUDE)
-  foreach (f ${ARG_FILTER})
-    set (filter "${filter}|${f}")
-    set (options ${options} REGEX "${f}" EXCLUDE)
-  endforeach()
-  set (filter "(${filter})")
-  set(include_files "")
-  foreach(d ${dirs})
-    install(DIRECTORY ${d} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-                           COMPONENT headers
-                           ${options})
-    string(REGEX REPLACE "(.*)/$" "\\1" d ${d})
-    ROOT_GLOB_FILES(globbed_files
-      RECURSE
-      RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
-      FILTER ${filter}
-      ${d}/*.h ${d}/*.hxx ${d}/*.icc )
-    list(APPEND include_files ${globbed_files})
-  endforeach()
 
-  string(REPLACE ${CMAKE_SOURCE_DIR} "" target_name ${CMAKE_CURRENT_SOURCE_DIR})
-  string(REPLACE / _ target_name "copy_header_${target_name}")
-  string(REGEX REPLACE "_$" "" target_name ${target_name})
+  unset(include_files)
+
+  if(ARG_HEADERS)
+    # Headers have been listed explicitly, find them one by one
+    foreach(regex ${ARG_FILTER} "LinkDef")
+      list(FILTER ARG_HEADERS EXCLUDE REGEX "${regex}")
+    endforeach()
+    foreach(header ${ARG_HEADERS})
+      file(GLOB globbed_header ${header} */${header})
+      if(globbed_header STREQUAL "")
+	     message(SEND_ERROR "No header corresponding to ${header} found in ${CMAKE_CURRENT_SOURCE_DIR}")
+      endif()
+      list(APPEND include_files ${globbed_header})
+    endforeach()
+  else()
+    # Glob across all include directories
+    ROOT_FIND_DIRS_WITH_HEADERS(dirs ${ARG_UNPARSED_ARGUMENTS})
+    set (filter "LinkDef")
+    foreach (f ${ARG_FILTER})
+      set (filter "${filter}|${f}")
+    endforeach()
+    set (filter "(${filter})")
+    foreach(d ${dirs})
+      string(REGEX REPLACE "(.*)/$" "\\1" d ${d})
+      ROOT_GLOB_FILES(globbed_files
+        RECURSE
+        FILTER ${filter}
+        ${d}/*.h ${d}/*.hxx ${d}/*.icc )
+      list(APPEND include_files ${globbed_files})
+    endforeach()
+  endif()
 
   # Register the files to be copied for each target directory (e.g. include/ include/ROOT include/v7/inc/ ...)
   list(REMOVE_DUPLICATES include_files)
   list(TRANSFORM include_files REPLACE "(.*)/[^/]*" "\\1/" OUTPUT_VARIABLE subdirs)
   list(REMOVE_DUPLICATES subdirs)
   foreach(subdir ${subdirs})
+    string(REGEX REPLACE ".*/inc/" "" destination_subdir ${subdir})
+
     set(input_files ${include_files})
     list(FILTER input_files INCLUDE REGEX "^${subdir}[^/]*$")
+
+    install(FILES ${input_files} DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${destination_subdir} COMPONENT headers)
+
     set(output_files ${input_files})
+    list(TRANSFORM output_files REPLACE ".*/" "${CMAKE_BINARY_DIR}/include/${destination_subdir}")
 
-    string(REGEX REPLACE ".*/*inc/" "" destination ${subdir})
-
-    list(TRANSFORM input_files  PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
-    list(TRANSFORM output_files REPLACE ".*/" "${CMAKE_BINARY_DIR}/include/${destination}")
-
-    set(destination destination_${destination})
-
-    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_COPY_LISTS ${destination})
-    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_INPUT_${destination} ${input_files})
-    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_OUTPUT_${destination} ${output_files})
+    set(destination_target_name destination_${destination_subdir})
+    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_COPY_LISTS ${destination_target_name})
+    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_INPUT_${destination_target_name} ${input_files})
+    set_property(GLOBAL APPEND PROPERTY ROOT_HEADER_OUTPUT_${destination_target_name} ${output_files})
   endforeach()
 endfunction()
 
@@ -1314,6 +1408,7 @@ endmacro()
 #---------------------------------------------------------------------------------------------------
 #---ROOT_STANDARD_LIBRARY_PACKAGE(libname
 #                                 [NO_INSTALL_HEADERS]         : don't install headers for this package
+#                                 [NO_GLOB_HEADERS]            : don't glob for headers, only install listed ones
 #                                 [STAGE1]                     : use rootcling_stage1 for generating
 #                                 HEADERS header1 header2      : relative header path as #included; pass -I to find them. If not specified, globbing for *.h is used
 #                                 NODEPHEADERS header1 header2 : like HEADERS, but no dependency is generated
@@ -1332,7 +1427,7 @@ endmacro()
 #                                )
 #---------------------------------------------------------------------------------------------------
 function(ROOT_STANDARD_LIBRARY_PACKAGE libname)
-  set(options NO_INSTALL_HEADERS STAGE1 NO_HEADERS NO_SOURCES OBJECT_LIBRARY NO_CXXMODULE)
+  set(options NO_INSTALL_HEADERS NO_GLOB_HEADERS STAGE1 NO_HEADERS NO_SOURCES OBJECT_LIBRARY NO_CXXMODULE)
   set(oneValueArgs LINKDEF)
   set(multiValueArgs DEPENDENCIES HEADERS NODEPHEADERS SOURCES BUILTINS LIBRARIES DICTIONARY_OPTIONS INSTALL_OPTIONS)
   CMAKE_PARSE_ARGUMENTS(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -1369,10 +1464,20 @@ function(ROOT_STANDARD_LIBRARY_PACKAGE libname)
     set(NO_CXXMODULE_FLAG "NO_CXXMODULE")
   endif()
 
+  set(dummy_source)
   if(ARG_NO_SOURCES)
     # Workaround bug in CMake by adding a dummy source file if all sources are generated, since
     # in that case the initial call to add_library() may not list any sources and CMake complains.
-    add_custom_command(OUTPUT dummy.cxx COMMAND ${CMAKE_COMMAND} -E touch dummy.cxx)
+    #
+    # The file is written here at configure time rather than by a custom command on purpose: all
+    # the packages of one directory share it, and listing one custom command output in several
+    # independent targets that build in parallel is not supported. With MSBuild the touch ran
+    # again on every build, so the 15 STL dictionaries of core/clingutils kept recompiling and
+    # relinking, while Ninja and Make happened to get away with it.
+    set(dummy_source ${CMAKE_CURRENT_BINARY_DIR}/dummy.cxx)
+    if(NOT EXISTS ${dummy_source})
+      file(WRITE ${dummy_source} "")
+    endif()
   endif()
 
   if(runtime_cxxmodules)
@@ -1388,16 +1493,14 @@ function(ROOT_STANDARD_LIBRARY_PACKAGE libname)
   endif()
 
   if (ARG_OBJECT_LIBRARY)
-    ROOT_OBJECT_LIBRARY(${libname}Objs ${ARG_SOURCES}
-                        $<$<BOOL:${ARG_NO_SOURCES}>:dummy.cxx>)
+    ROOT_OBJECT_LIBRARY(${libname}Objs ${ARG_SOURCES} ${dummy_source})
     ROOT_LINKER_LIBRARY(${libname} $<TARGET_OBJECTS:${libname}Objs>
                         LIBRARIES ${ARG_LIBRARIES}
                         DEPENDENCIES ${ARG_DEPENDENCIES}
                         BUILTINS ${ARG_BUILTINS}
                        )
   else(ARG_OBJECT_LIBRARY)
-    ROOT_LINKER_LIBRARY(${libname} ${ARG_SOURCES}
-                        $<$<BOOL:${ARG_NO_SOURCES}>:dummy.cxx>
+    ROOT_LINKER_LIBRARY(${libname} ${ARG_SOURCES} ${dummy_source}
                         LIBRARIES ${ARG_LIBRARIES}
                         DEPENDENCIES ${ARG_DEPENDENCIES}
                         BUILTINS ${ARG_BUILTINS}
@@ -1430,7 +1533,11 @@ function(ROOT_STANDARD_LIBRARY_PACKAGE libname)
   # Install headers if we have any headers and if the user didn't explicitly
   # disabled this.
   if (NOT ARG_NO_INSTALL_HEADERS OR ARG_NO_HEADERS)
-    ROOT_INSTALL_HEADERS(${ARG_INSTALL_OPTIONS})
+    if(ARG_NO_GLOB_HEADERS)
+      ROOT_INSTALL_HEADERS(${ARG_INSTALL_OPTIONS} HEADERS ${ARG_HEADERS})
+    else()
+      ROOT_INSTALL_HEADERS(${ARG_INSTALL_OPTIONS})
+    endif()
   endif()
 endfunction()
 
@@ -1475,9 +1582,9 @@ function(ROOT_EXECUTABLE executable)
       endif()
     endforeach()
   endif()
-  if(TARGET ROOT::ROOTStaticSanitizerConfig)
+  if(TARGET ROOTStaticSanitizerConfig)
     set_property(TARGET ${executable}
-      APPEND PROPERTY LINK_LIBRARIES ROOT::ROOTStaticSanitizerConfig)
+      APPEND PROPERTY LINK_LIBRARIES ROOTStaticSanitizerConfig)
   endif()
   #----Installation details------------------------------------------------------
   if(NOT ARG_NOINSTALL AND CMAKE_RUNTIME_OUTPUT_DIRECTORY)
@@ -1559,7 +1666,8 @@ function(ROOT_PYTHON_PACKAGE pkgname)
     set(src ${CMAKE_CURRENT_SOURCE_DIR}/${py_source})
     set(tgt ${pkg_path_build}/${py_source})
 
-    list(APPEND copy_commands COMMAND ${CMAKE_COMMAND} -E copy_if_different ${src} ${tgt})
+    # Not copy_if_different: always refreshing the copies keeps the next build a no-op.
+    list(APPEND copy_commands COMMAND ${CMAKE_COMMAND} -E copy ${src} ${tgt})
 
     list(APPEND py_sources_in_source_dir ${src})
     list(APPEND py_sources_in_build_tree ${tgt})
@@ -1766,6 +1874,7 @@ function(ROOT_ADD_TEST test)
     list(FILTER theCommand INCLUDE REGEX "^-DCMD=.*python[0-9.]*[\\^]")
     if((theCommand AND
         NOT (_command MATCHES XMLParsing/parseXMLs.py OR
+             _command MATCHES roottest/root/rint/driveRedirect.py OR
              _command MATCHES roottest/root/rint/driveTabCom.py))
        OR (_command MATCHES roottest/python/cmdLineUtils AND
            NOT _command MATCHES MakeNameCyclesRootmvInput))
@@ -1953,6 +2062,11 @@ function(ROOT_ADD_GTEST test_suite)
   # against. For example, tests in Core should link only against libCore. This could be tricky
   # to implement because some ROOT components create more than one library.
   ROOT_EXECUTABLE(${test_suite} ${source_files} LIBRARIES ${ARG_LIBRARIES})
+  if(runtime_cxxmodules)
+    # Register the test so that the modules_idx dependency can be attached at
+    # the end of the top-level CMakeLists, where the modules_idx target exists.
+    set_property(GLOBAL APPEND PROPERTY ROOT_MODULES_IDX_GTESTS ${test_suite})
+  endif()
   target_link_libraries(${test_suite} PRIVATE GTest::gtest GTest::gmock GTest::gtest_main GTest::gmock_main)
   if(TARGET ROOT::TestSupport)
     target_link_libraries(${test_suite} PRIVATE ROOT::TestSupport)
@@ -2096,9 +2210,12 @@ function(ROOT_ADD_PYUNITTEST name file)
   endif()
 
   set(test_name pyunittests${clean_name_with_path})
+  # Don't write Python bytecode or pytest caches into the source directory,
+  # also for GENERIC tests, which don't run Python with -B.
   ROOT_ADD_TEST(${test_name}
               ${test_cmd}
-              ENVIRONMENT PYTHONPATH=${pythonpaths_native} ${ARG_ENVIRONMENT}
+              ENVIRONMENT PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS=-pno:cacheprovider
+                          PYTHONPATH=${pythonpaths_native} ${ARG_ENVIRONMENT}
               LABELS ${labels}
               ${copy_to_builddir}
               ${will_fail}
@@ -2362,7 +2479,7 @@ if(CMAKE_GENERATOR MATCHES Makefiles)
   set(always-make --always-make)
 endif()
 if(MSVC AND NOT CMAKE_GENERATOR MATCHES Ninja)
-  set(always-make -v:m)
+  set(always-make -v:m -clp:Summary -p:BuildProjectReferences=false)
 endif()
 #-------------------------------------------------------------------------------
 #
@@ -2749,8 +2866,6 @@ macro(ROOTTEST_GENERATE_REFLEX_DICTIONARY dictionary)
     set(CMAKE_ROOTTEST_NOROOTMAP OFF)
   endif()
 
-  set(ROOT_genreflex_CMD ${ROOT_BINDIR}/genreflex)
-
   ROOTTEST_TARGETNAME_FROM_FILE(targetname ${dictionary})
 
   set(targetname_libgen ${targetname}-libgen)
@@ -2872,19 +2987,13 @@ macro(ROOTTEST_GENERATE_EXECUTABLE executable)
           set(libraries ${libraries} ${library})
         endif()
       endforeach()
-      target_link_libraries(${executable} ${libraries})
+      target_link_libraries(${executable} PUBLIC ${libraries})
     else()
-      target_link_libraries(${executable} ${ARG_LIBRARIES})
+      target_link_libraries(${executable} PUBLIC ${ARG_LIBRARIES})
     endif()
   endif()
-  if(MSVC AND DEFINED ROOT_SOURCE_DIR)
-    if(TARGET ROOTStaticSanitizerConfig)
-      target_link_libraries(${executable} ROOTStaticSanitizerConfig)
-    endif()
-  else()
-    if(TARGET ROOT::ROOTStaticSanitizerConfig)
-      target_link_libraries(${executable} ROOT::ROOTStaticSanitizerConfig)
-    endif()
+  if(TARGET ROOTStaticSanitizerConfig)
+    target_link_libraries(${executable} PRIVATE ROOTStaticSanitizerConfig)
   endif()
 
   if(ARG_COMPILE_FLAGS)
@@ -2937,36 +3046,6 @@ macro(ROOTTEST_GENERATE_EXECUTABLE executable)
   endif()
 
 endmacro()
-
-#-------------------------------------------------------------------------------
-#
-# function ROOTTEST_ADD_OLDTEST()
-#
-# This function defines a single tests in the current directory that calls the legacy
-# make system to run the defined tests.
-#
-#-------------------------------------------------------------------------------
-
-find_program(ROOT_GMAKE_PROGRAM gmake)
-if (${ROOT_GMAKE_PROGRAM} MATCHES NOTFOUND)
-  set(ROOT_GMAKE_PROGRAM make)
-endif()
-
-function(ROOTTEST_ADD_OLDTEST)
-  CMAKE_PARSE_ARGUMENTS(ARG "" "" "LABELS;TIMEOUT" ${ARGN})
-
-  ROOTTEST_ADD_TEST( make
-                     COMMAND ${ROOT_GMAKE_PROGRAM} cleantest ${ROOTTEST_PARALLEL_MAKE}
-                     WORKING_DIR ${CMAKE_CURRENT_SOURCE_DIR}
-                     DEPENDS roottest-root-io-event
-                     FIXTURES_REQUIRED UtilsLibraryBuild
-                     LABELS ${ARG_LABELS} TIMEOUT ${ARG_TIMEOUT})
-  if(MSVC)
-    ROOTTEST_TARGETNAME_FROM_FILE(testprefix .)
-    set(fulltestname "${testprefix}-make")
-    set_property(TEST ${fulltestname} PROPERTY DISABLED true)
-  endif()
-endfunction()
 
 #-------------------------------------------------------------------------------
 # macro ROOTTEST_SETUP_MACROTEST()
@@ -3317,7 +3396,11 @@ function(ROOTTEST_ADD_TEST testname)
   set(pythonpaths ${localruntimedir} $ENV{PYTHONPATH})
   cmake_path(CONVERT "${pythonpaths}" TO_NATIVE_PATH_LIST pythonpaths_native)
 
+  # Python (also when embedded in root.exe) and pytest must not write caches
+  # next to the test sources in the source directory.
   set(environment ENVIRONMENT
+                  PYTHONDONTWRITEBYTECODE=1
+                  PYTEST_ADDOPTS=-pno:cacheprovider
                   ${ROOTTEST_ENV_EXTRA}
                   ${ARG_ENVIRONMENT}
                   PYTHONPATH=${pythonpaths_native})
@@ -3490,14 +3573,8 @@ function(ROOTTEST_ADD_UNITTEST_DIR)
   target_link_libraries(${binary} PRIVATE GTest::gtest GTest::gtest_main ${libraries})
   set_property(TARGET ${binary} PROPERTY BUILD_WITH_INSTALL_RPATH OFF) # will never be installed anyway
 
-  if(MSVC AND DEFINED ROOT_SOURCE_DIR)
-    if(TARGET ROOTStaticSanitizerConfig)
-      target_link_libraries(${binary} ROOTStaticSanitizerConfig)
-    endif()
-  else()
-    if(TARGET ROOT::ROOTStaticSanitizerConfig)
-      target_link_libraries(${binary} PRIVATE ROOT::ROOTStaticSanitizerConfig)
-    endif()
+  if(TARGET ROOTStaticSanitizerConfig)
+    target_link_libraries(${binary} PRIVATE ROOTStaticSanitizerConfig)
   endif()
 
   # Mark the test as known to fail.

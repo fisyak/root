@@ -73,13 +73,21 @@ public:
                            std::vector<size_t> kernelShape, std::vector<size_t> outputPadding,
                            std::vector<size_t> outputShape, std::vector<size_t> pads, std::vector<size_t> strides,
                            std::string nameX, std::string nameW, std::string nameB, std::string nameY)
-      : fAttrAutopad(autopad), fAttrDilations(dilations), fAttrGroup(group), fAttrKernelShape(kernelShape),
-        fAttrOutputPadding(outputPadding), fAttrOutputShape(outputShape), fAttrPads(pads), fAttrStrides(strides),
-        fNX(UTILITY::Clean_name(nameX)), fNW(UTILITY::Clean_name(nameW)), fNB(UTILITY::Clean_name(nameB)),
+      : fAttrAutopad(autopad),
+        fAttrDilations(dilations),
+        fAttrGroup(group),
+        fAttrKernelShape(kernelShape),
+        fAttrOutputPadding(outputPadding),
+        fAttrOutputShape(outputShape),
+        fAttrPads(pads),
+        fAttrStrides(strides),
+        fNX(UTILITY::Clean_name(nameX)),
+        fNW(UTILITY::Clean_name(nameW)),
+        fNB(UTILITY::Clean_name(nameB)),
         fNY(UTILITY::Clean_name(nameY))
    {
-      fInputTensorNames = { fNX, fNW };
-      fOutputTensorNames = { fNY };
+      fInputTensorNames = {fNX, fNW};
+      fOutputTensorNames = {fNY};
       if (!fNB.empty()) {
          fInputTensorNames.emplace_back(fNB);
       }
@@ -91,19 +99,10 @@ public:
       }
    }
 
-   /*! \brief Infers the type of the output tensor
-    * \param input type of the input tensors
-    */
-   std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override
-   {
-      ETensorType out = input[0];
-      return {out};
-   }
-
    /*! \brief Infers the shape of the input tensors
     * \param input shape of the input tensors
     */
-   std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> /*input*/) override;
+   std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> /*input*/);
 
    /*! \brief Initialize the model
     * \param model Model
@@ -121,7 +120,7 @@ public:
 
    /*! \brief Returns the blas routines needed to compile the generated code
     */
-   std::vector<std::string> GetBlasRoutines() override { return { std::string("Gemm"), std::string("Axpy") }; }
+   std::vector<std::string> GetBlasRoutines() override { return {std::string("Gemm"), std::string("Axpy")}; }
 };
 
 template <typename T>
@@ -162,30 +161,7 @@ auto ROperator_ConvTranspose<T>::ShapeInference(std::vector<std::vector<size_t>>
    // Generate the padding
    if (fAttrPads.empty()) {
       fAttrPads = std::vector<size_t>(2 * fDim, 0);
-      if (fAttrOutputShape.size() == fDim) {
-         // LM: to be checked...
-         //  for time being not support
-         throw std::runtime_error("ConvTranspose with output_shape explicitly set not yet supported.");
-         /*
-         std::vector<size_t> totalPadding(fDim, 1);
-         for (size_t i = 0; i < fDim; i++) {
-            size_t j = i + 2;
-            totalPadding[i] =
-               fAttrStrides[i] * (fAttrOutputShape[i] - 1) + fAttrOutputPadding[i] + fAttrKernelShape[i] - fShapeX[j];
-         }
 
-         for (size_t i = 0; i < fDim; i++) {
-            size_t end_i = i + fDim;
-            if (fAttrAutopad == "SAME_UPPER") {
-               fAttrPads[i] = totalPadding[i] / 2;
-               fAttrPads[end_i] = totalPadding[i] - fAttrPads[i];
-            } else {
-               fAttrPads[end_i] = totalPadding[i] / 2;
-               fAttrPads[i] = totalPadding[i] - fAttrPads[end_i];
-            }
-         }
-         */
-      }
       if (fAttrAutopad != "NOTSET") {
          throw std::runtime_error("ConvTranspose with padding SAME_UPPER or SMAE_LOWER not supported");
       }
@@ -199,8 +175,29 @@ auto ROperator_ConvTranspose<T>::ShapeInference(std::vector<std::vector<size_t>>
       }
    } else {
       // The shape of the output is explicitly set
-      // TODO Generate the padding from the output shape and the input shape
-      throw std::runtime_error("ConvTranspose with output_shape explicitly set not yet supported.");
+      fAttrPads = std::vector<size_t>(2 * fDim, 0);
+      for (size_t i = 0; i < fDim; ++i) {
+         size_t input_shape = inputShape[i + 2];
+         size_t output_shape = fAttrOutputShape[i];
+         size_t kernel_shape = weightShape[i + 2];
+
+         size_t stride = fAttrStrides[i];
+         size_t dilation = fAttrDilations[i];
+         size_t output_padding = fAttrOutputPadding[i];
+
+         size_t effective_kernel_shape = (kernel_shape - 1) * dilation + 1;
+         size_t expected_shape_without_pad = (input_shape - 1) * stride + output_padding + effective_kernel_shape;
+
+         if (expected_shape_without_pad < output_shape) {
+            throw std::runtime_error("ConvTranspose: explicitly set output_shape is too large for "
+                                     "the given input and kernel shapes.");
+         }
+
+         size_t total_padding = expected_shape_without_pad - output_shape;
+
+         fAttrPads[i + fDim] = total_padding / 2;
+         fAttrPads[i] = total_padding - fAttrPads[i + fDim];
+      }
    }
 
    for (size_t i = 0; i < fDim; i++)
@@ -213,7 +210,6 @@ template <typename T>
 void ROperator_ConvTranspose<T>::Initialize(RModel &model)
 {
 
-   fUseSession = model.UseSession();
    if (!model.CheckIfTensorAlreadyExist(fNX)) {
       throw std::runtime_error("TMVA SOFIE Conv Transpose op Input Tensor " + fNX + " is not found in model");
    }
@@ -256,27 +252,13 @@ void ROperator_ConvTranspose<T>::Initialize(RModel &model)
             throw std::runtime_error("TMVA SOFIE ConvTrans op: Bias Tensor has wrong shape: " +
                                      ConvertShapeToString(fShapeB));
 
-         auto original_data = model.GetInitializedTensorData(fNB);
-
          if (fType != "float")
             throw std::runtime_error(
                "TMVA SOFIE ConvTrans op: Broadcasting for non-float type tensors is not supported");
-         // here the acual broadcasting
-         if (!fUseSession) {
-            // Broadcast B from M to N x M x Od x Oh x Ow
-            std::shared_ptr<void> new_data_ptr(
-               UTILITY::BroadcastConvBias<float>(static_cast<float *>(original_data.get()), bsize, fShapeY),
-               std::default_delete<float[]>());
-
-            model.UpdateInitializedTensor(fNB, model.GetTensorType(fNB), fShapeY, new_data_ptr);
-            fShapeB = model.GetTensorShape(fNB);
-            fNBroadcastedB = fNB; // use same name
-         } else {
-            // In case of session add broadcasting code in Session constructor and in GenerateInitCode
-            // we need to add a new intermediate tensor for broadcasted bias tensor
-            fNBroadcastedB = "Broadcasted" + fNB;
-            model.AddIntermediateTensor(fNBroadcastedB, model.GetTensorType(fNB), fShapeY);
-         }
+         // Add broadcasting code in Session constructor and in GenerateInitCode:
+         // we need to add a new intermediate tensor for broadcasted bias tensor
+         fNBroadcastedB = "Broadcasted" + fNB;
+         model.AddIntermediateTensor(fNBroadcastedB, model.GetTensorType(fNB), fShapeY);
       } else {
          // bias tensor is already correct shape, no need to broadcast
          if (fShapeY != fShapeB)
@@ -295,12 +277,19 @@ void ROperator_ConvTranspose<T>::Initialize(RModel &model)
 
    std::vector<size_t> shape1 = {fShapeW[0], fShapeW[1], kernelSize};
    std::vector<size_t> shape2 = {fShapeW[1], kernelSize, inputSize};
-   model.AddIntermediateTensor(fNX + "_f", ConvertStringToType(fType), shape1);
-   model.AddIntermediateTensor(fNX + "_xcol", ConvertStringToType(fType), shape2);
-   fConvK = fNX + "_f";
-   fImcol = fNX + "_xcol";
+   // private workspaces of this node, named after its output (see ROperator_Conv)
+   model.AddIntermediateTensor(fNY + "_f", ConvertStringToType(fType), shape1);
+   model.AddIntermediateTensor(fNY + "_xcol", ConvertStringToType(fType), shape2);
+   fConvK = fNY + "_f";
+   fImcol = fNY + "_xcol";
    fOutputTensorNames.emplace_back(fConvK);
    fOutputTensorNames.emplace_back(fImcol);
+
+   // register the inference helper functions used by the generated code
+   // (only the <3D case is supported, which uses col2im)
+   model.AddNeededHelperFunction("col2im");
+   if (!fNB.empty())
+      model.AddNeededHelperFunction("BroadcastConvBias");
 }
 
 template <typename T>
@@ -313,8 +302,8 @@ std::string ROperator_ConvTranspose<T>::GenerateInitCode()
    if (bsize != ysize && !fNBroadcastedB.empty()) {
       // include a separate scope to avoid defining unique operator temp variables
       out << SP << "{\n";
-      out << SP << SP << "float * data = TMVA::Experimental::SOFIE::UTILITY::BroadcastConvBias<float>(tensor_" << fNB
-          << ", " << bsize << ", " << ConvertShapeToString(fShapeY) << ");\n";
+      out << SP << SP << "float * data = UTILITY::BroadcastConvBias<float>(tensor_" << fNB << ", " << bsize << ", "
+          << ConvertShapeToString(fShapeY) << ");\n";
       out << SP << SP << "std::copy(data, data + " << ConvertShapeToLength(fShapeY) << ", tensor_" << fNBroadcastedB
           << ");\n";
       out << SP << SP << "delete[] data;\n";
@@ -348,14 +337,6 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
    size_t oWidth = fShapeY[fDim + 1];               // output width
 
    out << "\n//----  operator ConvTranspose " << OpName << "\n";
-
-   // create first matrix with convolution kernels
-   if (!fUseSession) {
-      size_t kernelSize = fAttrKernelShape[0];
-      if (fDim > 1)
-         kernelSize *= fAttrKernelShape[1];
-      out << SP << fType << " tensor_" << fNX << "_f[" << fShapeW[0] * fShapeW[1] * kernelSize << "] = {0};\n";
-   }
 
    // vectorize the (dilated)convolution kernels into a matrix
    // The shape of the kernel is W for 1d image, H x W for 2d image and D x H x W
@@ -392,7 +373,7 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
       out << SP << SP << SP << "for (std::size_t kh = 0; kh < " << kHeight << "; kh++) {\n";
    out << SP << SP << SP << SP << "for (std::size_t kw = 0; kw < " << kWidth << "; kw++) {\n";
 
-   out << SP << SP << SP << SP << SP << "tensor_" << fNX << "_f[ic * " << ocstrideDil << " + oc * " << icstrideDil;
+   out << SP << SP << SP << SP << SP << "tensor_" << fConvK << "[ic * " << ocstrideDil << " + oc * " << icstrideDil;
    if (fDim > 2)
       out << " + kd * " << dstrideDil;
    if (fDim > 1)
@@ -426,11 +407,6 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
    out << SP << "float " << OpName << "_alpha = 1.0;\n";
    out << SP << "float " << OpName << "_beta = 0.0;\n";
 
-   if (!fUseSession) {
-      out << SP << fType << " tensor_" << fNX << "_xcol[" << fShapeW[0] * icstrideDil * oDepth * oHeight * oWidth
-          << "] = {0};\n";
-   }
-
    // Loop on batch size
    out << SP << "for (size_t n = 0; n < " << bsize << "; n++) {\n";
 
@@ -441,31 +417,6 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
    // trick for speed is using caffe im2col and output a matrix which contains filtered values as rows.
    // By doing this one has consecutive memory reads and writes
    // Resulting matrix op_xcol is (output channels * filter_h * filter_w , output_h * output_w)
-   if (fDim == 1) {
-      if (fAttrPads[0] != fAttrPads[1]) {
-         std::cout << "TMVA SOFIE Operator Conv:  asymmetric padding not supported. Assume an average padding "
-                   << std::endl;
-         fAttrPads[0] = (fAttrPads[0] + fAttrPads[1]) / 2;
-      }
-      fAttrPads[1] = 0;
-   }
-   if (fDim == 2) {
-      if (fAttrPads[0] != fAttrPads[2] || fAttrPads[1] != fAttrPads[3]) {
-         std::cout << "TMVA SOFIE Operator ConvTranspose:  asymmetric padding not supported. Assume an average padding "
-                   << std::endl;
-         fAttrPads[0] = (fAttrPads[0] + fAttrPads[2]) / 2;
-         fAttrPads[1] = (fAttrPads[1] + fAttrPads[3]) / 2;
-      }
-   }
-   if (fDim == 3) {
-      if (fAttrPads[0] != fAttrPads[3] || fAttrPads[1] != fAttrPads[4] || fAttrPads[2] != fAttrPads[5]) {
-         std::cout << "TMVA SOFIE Operator ConvTranspose:  asymmetric padding not supported. Assume an average padding "
-                   << std::endl;
-         fAttrPads[0] = (fAttrPads[0] + fAttrPads[3]) / 2;
-         fAttrPads[1] = (fAttrPads[1] + fAttrPads[4]) / 2;
-         fAttrPads[2] = (fAttrPads[2] + fAttrPads[5]) / 2;
-      }
-   }
 
    if (fAttrGroup == 1) {
       out << SP << SP << "size_t x_offset = n * " << fShapeX[1] * iDepth * iHeight * iWidth << ";\n";
@@ -477,45 +428,45 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
           << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, "
           << "tensor_" << fNX << " + x_offset, &" << OpName
           << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-      out << SP << SP << SP << "tensor_" << fNX << "_f, &" << OpName << "_n, &" << OpName << "_beta, tensor_" << fNX
-          << "_xcol, &" << OpName << "_m);\n";
+      out << SP << SP << SP << "tensor_" << fConvK << ", &" << OpName << "_n, &" << OpName << "_beta, tensor_" << fImcol
+          << ", &" << OpName << "_m);\n";
 
       // when using im2col - resulting matrix is transposed, is (input_c * filter_h * filter_w,  output_h *
       // output_w)
       // before using col2im I need to transpose matrix
       if (fDim < 3) {
-         out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::col2im<float>(tensor_" << fNX
-             << "_xcol,"
-             //  channels, height, width, kernel_h, kernel_w, pad_h, pad_w, stride_h, stride_w, dilation_h,
-             //  dilation_w,
+         out << SP << SP << "UTILITY::col2im<float>(tensor_" << fImcol
+             << ","
+             //  channels, height, width, kernel_h, kernel_w, pad_h_begin, pad_h_end, pad_w_begin, pad_w_end,
+             //  stride_h, stride_w, dilation_h, dilation_w,
              << fShapeY[1] << "," << oHeight << "," << oWidth << ",";
          if (fDim == 1)
-            out << "1, " << fAttrKernelShape[0] << ",0," << fAttrPads[0] << ",1," << fAttrStrides[0] << ",1,"
-                << fAttrDilations[0];
+            out << "1, " << fAttrKernelShape[0] << ",0,0," << fAttrPads[0] << "," << fAttrPads[1] << ",1,"
+                << fAttrStrides[0] << ",1," << fAttrDilations[0];
          else // dim ==2
-            out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[1]
-                << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrDilations[0] << ","
-                << fAttrDilations[1];
+            out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[2]
+                << "," << fAttrPads[1] << "," << fAttrPads[3] << "," << fAttrStrides[0] << "," << fAttrStrides[1] << ","
+                << fAttrDilations[0] << "," << fAttrDilations[1];
          out << ", tensor_" << fNY << " + out_offset);\n\n ";
       } else {
          // 3d : needs a col2im for 3d
          throw std::runtime_error("TMVA SOFIE 3D Conv Transpose not yet supported");
-         out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col_3d<float>(tensor_" << fNX
+         out << SP << SP << "UTILITY::Im2col_3d<float>(tensor_" << fNX
              << " + x_offset,"
-             //  channels, d, h, w, k_d, k_h, k_w, pad_d, pad_h, pad_w, stride_d, stride_h, stride_w,
-             //  dilation_d, dilation_h, dilation_w,
+             //  channels, d, h, w, k_d, k_h, k_w, pad_d_begin, pad_d_end, pad_h_begin, pad_h_end,
+             //  pad_w_begin, pad_w_end, stride_d, stride_h, stride_w, dilation_d, dilation_h, dilation_w,
              //
              << fShapeX[1] << "," << oDepth << "," << oHeight << "," << oWidth << "," << fAttrKernelShape[0] << ","
-             << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[1] << ","
-             << fAttrPads[2] << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << ","
-             << fAttrDilations[0] << "," << fAttrDilations[1] << "," << fAttrDilations[2] << ",tensor_" << fNX
-             << "_xcol);\n\n ";
+             << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[3] << ","
+             << fAttrPads[1] << "," << fAttrPads[4] << "," << fAttrPads[2] << "," << fAttrPads[5] << ","
+             << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << "," << fAttrDilations[0] << ","
+             << fAttrDilations[1] << "," << fAttrDilations[2] << ",tensor_" << fImcol << ");\n\n ";
       }
       // // BLAS
       // out << SP << SP << "BLAS::sgemm_(&" << OpName << "_transA, &" << OpName << "_transB, &" << OpName << "_m, &"
-      //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << fNX << "_xcol, &" << OpName
+      //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << fImcol << ", &" << OpName
       //     << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-      // out << SP << SP << SP <<"tensor_" << fNX << "_f, &" << OpName << "_k, &" << OpName << "_beta, tensor_" << fNY
+      // out << SP << SP << SP <<"tensor_" << fConvK << ", &" << OpName << "_k, &" << OpName << "_beta, tensor_" << fNY
       //     << " + out_offset, &" << OpName << "_m);\n";
    } else {
       // case of group transposed convolution
@@ -532,37 +483,37 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
           << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, "
           << "tensor_" << fNX << " + x_offset, &" << OpName
           << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-      out << SP << SP << SP << "tensor_" << fNX << "_f, &" << OpName << "_n, &" << OpName << "_beta, tensor_" << fNX
-          << "_xcol , &" << OpName << "_m);\n";
+      out << SP << SP << SP << "tensor_" << fConvK << ", &" << OpName << "_n, &" << OpName << "_beta, tensor_" << fImcol
+          << " , &" << OpName << "_m);\n";
 
       if (fDim < 3) {
-         out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::col2im<float>(tensor_" << fNX
-             << "_xcol,"
-             //  channels, height, width, kernel_h, kernel_w, pad_h, pad_w, stride_h, stride_w, dilation_h,
-             //  dilation_w,
+         out << SP << SP << "UTILITY::col2im<float>(tensor_" << fImcol
+             << ","
+             //  channels, height, width, kernel_h, kernel_w, pad_h_begin, pad_h_end, pad_w_begin, pad_w_end,
+             //  stride_h, stride_w, dilation_h, dilation_w,
              << fShapeY[1] << "," << oHeight << "," << oWidth << ",";
          if (fDim == 1)
-            out << "1, " << fAttrKernelShape[0] << ",0," << fAttrPads[0] << ",1," << fAttrStrides[0] << ",1,"
-                << fAttrDilations[0];
+            out << "1, " << fAttrKernelShape[0] << ",0,0," << fAttrPads[0] << "," << fAttrPads[1] << ",1,"
+                << fAttrStrides[0] << ",1," << fAttrDilations[0];
          else // dim ==2
-            out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[1]
-                << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrDilations[0] << ","
-                << fAttrDilations[1];
+            out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[2]
+                << "," << fAttrPads[1] << "," << fAttrPads[3] << "," << fAttrStrides[0] << "," << fAttrStrides[1] << ","
+                << fAttrDilations[0] << "," << fAttrDilations[1];
          out << ", tensor_" << fNY << " + out_offset);\n\n ";
       } else {
          // 3d im2col
          throw std::runtime_error("TMVA SOFIE 3D Conv Transpose not yet supported");
 
-         out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col_3d<float>(tensor_" << fNX
+         out << SP << SP << "UTILITY::Im2col_3d<float>(tensor_" << fNX
              << " + x_offset,"
-             //  channels, d, h, w, k_d, k_h, k_w, pad_d, pad_h, pad_w, stride_d, stride_h, stride_w,
-             //  dilation_d, dilation_h, dilation_w,
+             //  channels, d, h, w, k_d, k_h, k_w, pad_d_begin, pad_d_end, pad_h_begin, pad_h_end,
+             //  pad_w_begin, pad_w_end, stride_d, stride_h, stride_w, dilation_d, dilation_h, dilation_w,
              //
              << fShapeX[1] << "," << oDepth << "," << oHeight << "," << oWidth << "," << fAttrKernelShape[0] << ","
-             << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[1] << ","
-             << fAttrPads[2] << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << ","
-             << fAttrDilations[0] << "," << fAttrDilations[1] << "," << fAttrDilations[2] << "," << "tensor_" << fNX
-             << "_xcol);\n\n ";
+             << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[3] << ","
+             << fAttrPads[1] << "," << fAttrPads[4] << "," << fAttrPads[2] << "," << fAttrPads[5] << ","
+             << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << "," << fAttrDilations[0] << ","
+             << fAttrDilations[1] << "," << fAttrDilations[2] << "," << "tensor_" << fImcol << ");\n\n ";
       }
 
       // // BLAS
@@ -570,9 +521,9 @@ std::string ROperator_ConvTranspose<T>::Generate(std::string OpName)
       // out << SP << SP << SP << "size_t offset_f = g * " << fShapeW[0] * fShapeW[1] * icstrideDil / fAttrGroup <<
       // ";\n"; out << SP << SP << "BLAS::sgemm_(&" << OpName << "_transA, &" << OpName << "_transB, &" << OpName <<
       // "_m, &"
-      //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << fNX << "_xcol, &" << OpName
+      //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << fImcol << ", &" << OpName
       //     << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-      // out << SP << SP << SP << "tensor_" << fNX << "_f + offset_f, &" << OpName << "_k, &" << OpName << "_beta,
+      // out << SP << SP << SP << "tensor_" << fConvK << " + offset_f, &" << OpName << "_k, &" << OpName << "_beta,
       // tensor_" << fNY
       //     << " + out_offset"
       //     << ", &" << OpName << "_m);\n";

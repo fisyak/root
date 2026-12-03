@@ -680,13 +680,9 @@ void TGeoVolume::CheckOverlaps(Double_t ovlp, Option_t *option)
    timer.Start();
    pool.Foreach(
       [&](const std::pair<size_t, size_t> &range) {
-         // one-time init per OS thread
-         static thread_local bool navInit = false;
-         if (!navInit) {
-            if (!geom->GetCurrentNavigator())
-               geom->AddNavigator();
-            navInit = true;
-         }
+         // Make sure this manager has a navigator for the current worker.
+         if (!geom->GetCurrentNavigator())
+            geom->AddNavigator();
 
          std::vector<TGeoOverlapResult> local;
          local.reserve(32);
@@ -1551,12 +1547,10 @@ void TGeoVolume::Raytrace(Bool_t flag)
       gGeoManager = fGeoManager;
    TVirtualGeoPainter *painter = fGeoManager->GetGeomPainter();
    Bool_t drawn = (painter->GetDrawnVolume() == this) ? kTRUE : kFALSE;
-   if (!drawn) {
+   if (!drawn)
       painter->DrawVolume(this, "");
-      TGeoAtt::SetVisRaytrace(flag);
-      painter->ModifiedPad();
-      return;
-   }
+   if (!flag)
+      painter->Raytrace("cleanup");
    TGeoAtt::SetVisRaytrace(flag);
    painter->ModifiedPad();
 }
@@ -2977,91 +2971,11 @@ void TGeoVolumeMulti::SetVisibility(Bool_t vis)
    }
 }
 
-////////////////////////////////////////////////////////////////////////////////
-/// Constructor.
-
-TGeoVolumeAssembly::ThreadData_t::ThreadData_t() : fCurrent(-1), fNext(-1) {}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Destructor.
-
-TGeoVolumeAssembly::ThreadData_t::~ThreadData_t() {}
-
-////////////////////////////////////////////////////////////////////////////////
-
-TGeoVolumeAssembly::ThreadData_t &TGeoVolumeAssembly::GetThreadData() const
-{
-   Int_t tid = TGeoManager::ThreadId();
-   return *fThreadData[tid];
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TGeoVolumeAssembly::ClearThreadData() const
-{
-   std::lock_guard<std::mutex> guard(fMutex);
-   TGeoVolume::ClearThreadData();
-   std::vector<ThreadData_t *>::iterator i = fThreadData.begin();
-   while (i != fThreadData.end()) {
-      delete *i;
-      ++i;
-   }
-   fThreadData.clear();
-   fThreadSize = 0;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TGeoVolumeAssembly::CreateThreadData(Int_t nthreads)
-{
-   std::lock_guard<std::mutex> guard(fMutex);
-   // Create assembly thread data here
-   fThreadData.resize(nthreads);
-   fThreadSize = nthreads;
-   for (Int_t tid = 0; tid < nthreads; tid++) {
-      if (fThreadData[tid] == nullptr) {
-         fThreadData[tid] = new ThreadData_t;
-      }
-   }
-   TGeoVolume::CreateThreadData(nthreads);
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-Int_t TGeoVolumeAssembly::GetCurrentNodeIndex() const
-{
-   return fThreadData[TGeoManager::ThreadId()]->fCurrent;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-Int_t TGeoVolumeAssembly::GetNextNodeIndex() const
-{
-   return fThreadData[TGeoManager::ThreadId()]->fNext;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TGeoVolumeAssembly::SetCurrentNodeIndex(Int_t index)
-{
-   fThreadData[TGeoManager::ThreadId()]->fCurrent = index;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void TGeoVolumeAssembly::SetNextNodeIndex(Int_t index)
-{
-   fThreadData[TGeoManager::ThreadId()]->fNext = index;
-}
-
+std::atomic<UInt_t> TGeoVolumeAssembly::fgInstanceCount{0};
 ////////////////////////////////////////////////////////////////////////////////
 /// Default constructor
 
-TGeoVolumeAssembly::TGeoVolumeAssembly() : TGeoVolume()
-{
-   fThreadSize = 0;
-   CreateThreadData(1);
-}
+TGeoVolumeAssembly::TGeoVolumeAssembly() : TGeoVolume() {}
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Constructor. Just the name has to be provided. Assemblies does not have their own
@@ -3074,8 +2988,6 @@ TGeoVolumeAssembly::TGeoVolumeAssembly(const char *name) : TGeoVolume()
    fShape = new TGeoShapeAssembly(this);
    if (fGeoManager)
       fNumber = fGeoManager->AddVolume(this);
-   fThreadSize = 0;
-   CreateThreadData(1);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -164,6 +164,12 @@ def rs401d_FeldmanCousins(doFeldmanCousins=False, doMCMC=True):
     dataCanvas.Draw()
     dataCanvas.SaveAs("3.png")
 
+    # The profile likelihood and the NLL are not needed anymore. Delete them
+    # already here, so that the NLL evaluation machinery is not torn down at
+    # interpreter shutdown, where the order of cleanups is less controlled.
+    del pll
+    del nll
+
     # --------------------------------------------------------------
     # show use of Feldman-Cousins utility in RooStats
     # set the distribution creator, which encodes the test statistic
@@ -194,7 +200,7 @@ def rs401d_FeldmanCousins(doFeldmanCousins=False, doMCMC=True):
 
     # --------------------------------------------
     # show use of MCMCCalculator utility in RooStats
-    mcInt = ROOT.kNone
+    mcInt = ROOT.nullptr
 
     if doMCMC:
         # turn some messages back on
@@ -255,7 +261,7 @@ def rs401d_FeldmanCousins(doFeldmanCousins=False, doMCMC=True):
             forContour.SetLineColor(ROOT.kRed)
             forContour.Draw("cont2,same")
 
-    mcPlot = ROOT.kNone
+    mcPlot = ROOT.nullptr
     if mcInt:
         print(f"MCMC actual confidence level: ", mcInt.GetActualConfidenceLevel())
         mcPlot = ROOT.RooStats.MCMCIntervalPlot(mcInt)

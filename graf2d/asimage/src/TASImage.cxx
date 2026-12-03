@@ -57,10 +57,6 @@ Several examples showing how to use this class are available in the
 ROOT tutorials: `$ROOTSYS/tutorials/visualisation/image/`
 */
 
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_GLYPH_H
-
 #include "RConfigure.h"
 #include "TArrayD.h"
 #include "TArrayL.h"
@@ -82,7 +78,7 @@ ROOT tutorials: `$ROOTSYS/tutorials/visualisation/image/`
 #include "TStyle.h"
 #include "TSystem.h"
 #include "TText.h"
-#include "TTF.h"
+#include "TTFhandle.h"
 #include "TVectorD.h"
 #include "TVirtualPad.h"
 #include "TVirtualPadPainter.h"
@@ -90,9 +86,9 @@ ROOT tutorials: `$ROOTSYS/tutorials/visualisation/image/`
 #include "TVirtualX.h"
 
 #include <iostream>
+#include <vector>
 #include <memory>
-
-#include "snprintf.h"
+#include <cstdio>
 
 #ifndef WIN32
 #ifndef R__HAS_COCOA
@@ -121,6 +117,7 @@ extern "C" {
 
 
 ASVisual *TASImage::fgVisual = nullptr;
+ASVisual *TASImage::fgBatchVisual = nullptr;
 Bool_t TASImage::fgInit = kFALSE;
 Bool_t TASImage::fgBatch = kFALSE;
 
@@ -306,25 +303,8 @@ TASImage::TASImage(const TASImage &img) : TImage(img)
 {
    SetDefaults();
 
-   if (img.IsValid()) {
-      fImage = clone_asimage(img.fImage, SCL_DO_ALL);
-      fScaledImage   = img.fScaledImage ? static_cast<TASImage *>(img.fScaledImage->Clone()) : nullptr;
-      fGrayImage     = img.fGrayImage ? clone_asimage(img.fGrayImage, SCL_DO_ALL) : nullptr;
-
-      if (img.fImage->alt.vector) {
-         Int_t size = img.fImage->width * img.fImage->height * sizeof(double);
-         fImage->alt.vector = (double*)malloc(size);
-         memcpy(fImage->alt.vector, img.fImage->alt.vector, size);
-      }
-
-      fZoomUpdate = kNoZoom;
-      fZoomOffX   = img.fZoomOffX;
-      fZoomOffY   = img.fZoomOffY;
-      fZoomWidth  = img.fZoomWidth;
-      fZoomHeight = img.fZoomHeight;
-      fEditable   = img.fEditable;
-      fIsGray     = img.fIsGray;
-   }
+   if (img.IsValid())
+      CloneImageData(img);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -338,24 +318,7 @@ TASImage &TASImage::operator=(const TASImage &img)
       DestroyImage();
       DestroyScaledImage();
 
-      fImage = clone_asimage(img.fImage, SCL_DO_ALL);
-      fScaledImage = img.fScaledImage ? static_cast<TASImage *>(img.fScaledImage->Clone()) : nullptr;
-      fGrayImage = img.fGrayImage ? clone_asimage(img.fGrayImage, SCL_DO_ALL) : nullptr;
-
-      if (img.fImage->alt.vector) {
-         Int_t size = img.fImage->width * img.fImage->height * sizeof(double);
-         fImage->alt.vector = (double*)malloc(size);
-         memcpy(fImage->alt.vector, img.fImage->alt.vector, size);
-      }
-
-      fZoomUpdate = kNoZoom;
-      fZoomOffX   = img.fZoomOffX;
-      fZoomOffY   = img.fZoomOffY;
-      fZoomWidth  = img.fZoomWidth;
-      fZoomHeight = img.fZoomHeight;
-      fEditable   = img.fEditable;
-      fIsGray     = img.fIsGray;
-      fPaintMode  = 1;
+      CloneImageData(img);
    }
 
    return *this;
@@ -369,6 +332,42 @@ TASImage::~TASImage()
    DestroyImage();
    DestroyScaledImage();
 }
+
+
+////////////////////////////////////////////////////////////////////////////////
+/// Clone image data
+/// Used for clones and assign operator
+
+void TASImage::CloneImageData(const TASImage &img)
+{
+   fImage = img.fImage ? clone_asimage(img.fImage, SCL_DO_ALL) : nullptr;
+   fScaledImage = img.fScaledImage ? static_cast<TASImage *>(img.fScaledImage->Clone()) : nullptr;
+   fGrayImage = img.fGrayImage ? clone_asimage(img.fGrayImage, SCL_DO_ALL) : nullptr;
+
+   if (img.fImage && img.fImage->alt.vector) {
+      Int_t size = img.fImage->width * img.fImage->height * sizeof(double);
+      fImage->alt.vector = (double*)malloc(size);
+      memcpy(fImage->alt.vector, img.fImage->alt.vector, size);
+   }
+
+   if (img.fImage && img.fImage->alt.argb32) {
+      Int_t size = img.fImage->width * img.fImage->height * sizeof(ARGB32);
+      fImage->alt.argb32 = (ARGB32*)safemalloc(size);
+      memcpy(fImage->alt.argb32, img.fImage->alt.argb32, size);
+   }
+
+   fPaintMode  = img.fPaintMode;
+   fZoomOffX   = img.fZoomOffX;
+   fZoomOffY   = img.fZoomOffY;
+   fZoomWidth  = img.fZoomWidth;
+   fZoomHeight = img.fZoomHeight;
+   fZoomUpdate = img.fZoomUpdate;
+   fEditable   = img.fEditable;
+   fIsGray     = img.fIsGray;
+   fMaxValue   = img.fMaxValue;
+   fMinValue   = img.fMinValue;
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Set icons paths.
@@ -1083,7 +1082,7 @@ void TASImage::SetImage(const TVectorD &imageData, UInt_t width, TImagePalette *
 /// Create an image from the given pad, afterwards this image can be
 /// saved in any of the supported image formats.
 
-void TASImage::FromPad(TVirtualPad *pad, Int_t x, Int_t y, UInt_t w, UInt_t h)
+void TASImage::FromPad(TVirtualPad *pad, Int_t /* x */, Int_t /* y */, UInt_t /* w */, UInt_t  /* h */)
 {
    if (!pad) {
       Error("FromPad", "pad cannot be 0");
@@ -1100,7 +1099,7 @@ void TASImage::FromPad(TVirtualPad *pad, Int_t x, Int_t y, UInt_t w, UInt_t h)
    DestroyImage();
    DestroyScaledImage();
 
-   if (gROOT->IsBatch()) { // in batch mode
+   if (gROOT->IsBatch() || pad->IsBatch() || pad->IsWeb()) { // in batch mode
       TVirtualPS *psave = gVirtualPS;
       gVirtualPS = new TImageDump();
       gVirtualPS->Open(pad->GetName(), 114); // in memory
@@ -1130,39 +1129,9 @@ void TASImage::FromPad(TVirtualPad *pad, Int_t x, Int_t y, UInt_t w, UInt_t h)
       return;
    }
 
-   // X11 Synchronization
-   gVirtualX->Update(1);
-   if (!gThreadXAR) {
-      gSystem->Sleep(100);
-      gSystem->ProcessEvents();
-      gSystem->Sleep(10);
-      gSystem->ProcessEvents();
-   }
-
-   TVirtualPad *canvas = (TVirtualPad*)pad->GetCanvas();
-   Int_t wid = (pad == canvas) ? pad->GetCanvasID() : pad->GetPixmapID();
-   gVirtualX->SelectWindow(wid);
-
-   Window_t wd = (Window_t)gVirtualX->GetCurrentWindow();
-   if (!wd) return;
-
-   if (w == 0) w = TMath::Abs(pad->UtoPixel(1.));
-   if (h == 0) h = pad->VtoPixel(0.);
-
-   static int x11 = -1;
-   if (x11 < 0) x11 = gVirtualX->InheritsFrom("TGX11");
-
-   if (x11) { //use built-in optimized version
-      fImage = pixmap2asimage(fgVisual, wd, x, y, w, h, kAllPlanes, 0, 0);
-   } else {
-      unsigned char *bits = gVirtualX->GetColorBits(wd, 0, 0, w, h);
-
-      if (!bits) { // error
-         return;
-      }
-      fImage = bitmap2asimage(bits, w, h, 0, nullptr);
-      delete [] bits;
-   }
+   auto pp = pad->GetPainter();
+   if (pp)
+      pp->FillImageFromPad(this, pad);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1234,13 +1203,13 @@ void TASImage::Image2Drawable(ASImage *im, Drawable_t wid, Int_t x, Int_t y,
                               Int_t xsrc, Int_t ysrc, UInt_t wsrc, UInt_t hsrc,
                               Option_t *opt)
 {
-   if (!im) return;
+   if (!im)
+      return;
 
    wsrc = wsrc ? wsrc : im->width;
    hsrc = hsrc ? hsrc : im->height;
 
-   static int x11 = -1;
-   if (x11 < 0) x11 = gVirtualX->InheritsFrom("TGX11");
+   static int x11 = gVirtualX->InheritsFrom("TGX11");
 
    Pixmap_t mask = kNone;
 
@@ -1249,21 +1218,18 @@ void TASImage::Image2Drawable(ASImage *im, Drawable_t wid, Int_t x, Int_t y,
       UInt_t ow = wsrc%8;
       UInt_t ww = wsrc - ow + (ow ? 8 : 0);
 
-      UInt_t bit = 0;
-      int i = 0;
-      UInt_t yy = 0;
-      UInt_t xx = 0;
+      UInt_t bit = 0, i = 0;
 
-      char *bits = new char[ww*hh]; //an array of bits
+      std::vector<char> bits(ww*hh); //an array of bits
 
       ASImageDecoder *imdec = start_image_decoding(fgVisual, im, SCL_DO_ALPHA,
                                                    xsrc, ysrc, ww, 0, nullptr);
       if (imdec) {
-         for (yy = 0; yy < hh; yy++) {
+         for (UInt_t yy = 0; yy < hh; yy++) {
             imdec->decode_image_scanline(imdec);
             CARD32 *a = imdec->buffer.alpha;
 
-            for (xx = 0; xx < ww; xx++) {
+            for (UInt_t xx = 0; xx < ww; xx++) {
                if (a[xx]) {
                   SETBIT(bits[i], bit);
                } else {
@@ -1281,8 +1247,7 @@ void TASImage::Image2Drawable(ASImage *im, Drawable_t wid, Int_t x, Int_t y,
       stop_image_decoding(&imdec);
 
       mask = gVirtualX->CreateBitmap(gVirtualX->GetDefaultRootWindow(),
-                                          (const char *)bits, ww, hh);
-      delete [] bits;
+                                     bits.data(), ww, hh);
    }
 
    GCValues_t gv;
@@ -1299,7 +1264,7 @@ void TASImage::Image2Drawable(ASImage *im, Drawable_t wid, Int_t x, Int_t y,
       gVirtualX->ChangeGC(gc, &gv);
    }
 
-   if (x11 && (!gPad || gPad->GetGLDevice() == -1)) { //use built-in optimized version
+   if (x11) { //use built-in optimized version
       asimage2drawable(fgVisual, wid, im, (GC)gc, xsrc, ysrc, x, y, wsrc, hsrc, 1);
    } else {
       ASImage *img = nullptr;
@@ -1315,33 +1280,29 @@ void TASImage::Image2Drawable(ASImage *im, Drawable_t wid, Int_t x, Int_t y,
          TString option(opt);
          option.ToLower();
 
-         if (gPad && gPad->GetGLDevice() != -1) {
-            if (TVirtualPadPainter *painter = gPad->GetPainter())
-               painter->DrawPixels(bits, wsrc, hsrc, x, y, !option.Contains("opaque"));
-         } else {
-            Pixmap_t pic = gVirtualX->CreatePixmapFromData(bits, wsrc, hsrc);
-            if (pic) {
-               if (!option.Contains("opaque")) {
-                  SETBIT(wsrc,31);
-                  SETBIT(hsrc,31);
-               }
-               gVirtualX->CopyArea(pic, wid, gc, 0, 0, wsrc, hsrc, x, y);
-               gVirtualX->DeletePixmap(pic);
+         Pixmap_t pic = gVirtualX->CreatePixmapFromData(bits, wsrc, hsrc);
+         if (pic) {
+            if (!option.Contains("opaque")) {
+               SETBIT(wsrc,31);
+               SETBIT(hsrc,31);
             }
+            gVirtualX->CopyArea(pic, wid, gc, 0, 0, wsrc, hsrc, x, y);
+            gVirtualX->DeletePixmap(pic);
          }
       }
 
-      if (img) {
+      if (img)
          destroy_asimage(&img);
-      }
    }
 
    // free mask pixmap
-   if (gv.fClipMask != kNone) gVirtualX->DeletePixmap(gv.fClipMask);
+   if (mask != kNone)
+      gVirtualX->DeletePixmap(mask);
 
    gv.fMask = kGCClipMask;
    gv.fClipMask = kNone;
-   if (gc) gVirtualX->ChangeGC(gc, &gv);
+   if (gc)
+      gVirtualX->ChangeGC(gc, &gv);
 }
 
 
@@ -1414,6 +1375,9 @@ void TASImage::Paint(Option_t *option)
          Vectorize(256);
       }
    }
+
+   // opaque flag used in some X11
+   Int_t flags = opt.Contains("opaque") ? 0 : 1;
 
    ASImage *image = fImage;
 
@@ -1540,176 +1504,42 @@ void TASImage::Paint(Option_t *option)
    int tox = expand  ? 0 : int(gPad->UtoPixel(1.) * gPad->GetLeftMargin());
    int toy = expand  ? 0 : int(gPad->VtoPixel(0.) * gPad->GetTopMargin());
 
-   auto ps = gPad->GetPainter()->GetPS();
+   auto pp = gPad->GetPainter();
 
-   if (!ps) {
-      Window_t wid = (Window_t)gVirtualX->GetWindowID(gPad->GetPixmapID());
-      Image2Drawable(fScaledImage ? fScaledImage->fImage : fImage, wid, tox, toy);
+   pp->DrawImage(fScaledImage ? fScaledImage : this, tox, toy, flags);
 
-      if (grad_im && fPaletteEnabled) {
-         // draw color bar
-         Image2Drawable(grad_im, wid, pal_x, pal_y);
+   if (grad_im && fPaletteEnabled) {
+      TASImage pimg;
+      pimg.fImage = grad_im;
+      grad_im = nullptr; // will be delete with pimg destructor
 
-         // values of palette
-         TGaxis axis;
-         Int_t ndiv = 510;
-         double min = fMinValue;
-         double max = fMaxValue;
+      // draw color bar
+      pp->DrawImage(&pimg, pal_x, pal_y, flags);
+
+      // values of palette
+      TGaxis axis;
+      Int_t ndiv = 510;
+      Double_t min = fMinValue;
+      Double_t max = fMaxValue;
+      Double_t pal_Xpos = gPad->AbsPixeltoX(pal_Ax + pal_w);
+      if (!pp->GetPS()) {
+         // TODO: check why here special drawing for none-PS
          axis.SetLineColor(0);       // draw white ticks
-         Double_t pal_Xpos = gPad->AbsPixeltoX(pal_Ax + pal_w);
          axis.PaintAxis(pal_Xpos, gPad->PixeltoY(pal_Ay + pal_h - 1),
                         pal_Xpos, gPad->PixeltoY(pal_Ay),
                         min, max, ndiv, "+LU");
          min = fMinValue;
          max = fMaxValue;
-         axis.SetLineColor(1);       // draw black ticks
-         axis.PaintAxis(pal_Xpos, gPad->AbsPixeltoY(pal_Ay + pal_h),
-                        pal_Xpos, gPad->AbsPixeltoY(pal_Ay + 1),
-                        min, max, ndiv, "+L");
-      }
-   } else {
-      // loop over pixmap and draw image to PostScript
-
-      Bool_t paint_as_png = kFALSE;
-
-      if (ps->InheritsFrom("TImageDump")) { // PostScript is asimage
-         TImage *dump = (TImage *)ps->GetStream();
-         if (!dump) return;
-         dump->Merge(fScaledImage ? fScaledImage : this, "alphablend",
-                     gPad->XtoAbsPixel(0), gPad->YtoAbsPixel(1));
-
-         if (grad_im) {
-            TASImage tgrad;
-            tgrad.fImage = grad_im;
-            dump->Merge(&tgrad, "alphablend", pal_Ax, pal_Ay);
-
-            // values of palette
-            TGaxis axis;
-            Int_t ndiv = 510;
-            double min = fMinValue;
-            double max = fMaxValue;
-            axis.SetLineColor(1);       // draw black ticks
-            Double_t pal_Xpos = gPad->AbsPixeltoX(pal_Ax + pal_w);
-            axis.PaintAxis(pal_Xpos, gPad->AbsPixeltoY(pal_Ay + pal_h),
-                           pal_Xpos, gPad->AbsPixeltoY(pal_Ay + 1),
-                           min, max, ndiv, "+L");
-         }
-         return;
-      } else if (ps->InheritsFrom("TPDF")) {
-         Warning("Paint", "PDF not implemented yet");
-         return;
-      } else if (ps->InheritsFrom("TSVG")) {
-         paint_as_png = kTRUE;
       }
 
-      Double_t dx = gPad->GetX2() - gPad->GetX1();
-      Double_t dy = gPad->GetY2() - gPad->GetY1();
-      Double_t x1, x2, y1, y2;
-
-      if (expand) {
-         x1 = gPad->GetX1();
-         x2 = x1+dx/image->width;
-         y1 = gPad->GetY2();
-         y2 = y1+dy/image->height;
-      } else {
-         x1 = gPad->GetX1()+dx*gPad->GetLeftMargin();
-         x2 = x1+(dx*(1-gPad->GetRightMargin()-gPad->GetLeftMargin()))/image->width;
-         y1 = gPad->GetY2()-dy*gPad->GetTopMargin();
-         y2 = y1+(dy*(1-gPad->GetTopMargin()-gPad->GetBottomMargin()))/image->height;
-      }
-
-      // get special color cell to be reused during image printing
-      ps->SetFillColor(TColor::GetColor((Float_t) 1., (Float_t) 1., (Float_t) 1.));
-      ps->SetFillStyle(1001);
-
-      ps->CellArrayBegin(image->width, image->height, x1, x2, y1, y2);
-
-      if (paint_as_png) {
-         char *buffer = nullptr;
-         int size = 0;
-         ASImageExportParams params;
-         params.png.type = ASIT_Png;
-         params.png.flags = EXPORT_ALPHA;
-         params.png.compression = GetImageCompression();
-         if (!params.png.compression)
-            params.png.compression = -1;
-         if (ASImage2PNGBuff(image, (CARD8 **)&buffer, &size, &params)) {
-            ps->CellArrayPng(buffer, size);
-            free(buffer);
-         }
-      } else {
-         auto imdec = start_image_decoding(fgVisual, image, SCL_DO_ALL,
-                                           0, 0, image->width, image->height, nullptr);
-         if (imdec)
-            for (Int_t yt = 0; yt < (Int_t)image->height; yt++) {
-               imdec->decode_image_scanline(imdec);
-               for (Int_t xt = 0; xt < (Int_t)image->width; xt++)
-                  ps->CellArrayFill(imdec->buffer.red[xt],
-                                    imdec->buffer.green[xt],
-                                    imdec->buffer.blue[xt]);
-            }
-         stop_image_decoding(&imdec);
-      }
-      ps->CellArrayEnd();
-
-      // print the color bar
-      if (grad_im) {
-         Double_t xconv = (gPad->AbsPixeltoX(pal_Ax + pal_w) - gPad->AbsPixeltoX(pal_Ax)) / grad_im->width;
-         Double_t yconv = (gPad->AbsPixeltoY(pal_Ay - pal_h) - gPad->AbsPixeltoY(pal_Ay)) / grad_im->height;
-         x1 = gPad->AbsPixeltoX(pal_Ax);
-         x2 = x1 + xconv;
-         y2 = gPad->AbsPixeltoY(pal_Ay);
-         y1 = y2 - yconv;
-         ps->CellArrayBegin(grad_im->width, grad_im->height,
-                            x1, x2, y1, y2);
-
-         if (paint_as_png) {
-            char *buffer = nullptr;
-            int size = 0;
-            ASImageExportParams params;
-            params.png.type = ASIT_Png;
-            params.png.flags = EXPORT_ALPHA;
-            params.png.compression = GetImageCompression();
-            if (!params.png.compression)
-               params.png.compression = -1;
-
-            if (ASImage2PNGBuff(grad_im, (CARD8 **)&buffer, &size, &params)) {
-               ps->CellArrayPng(buffer, size);
-               free(buffer);
-            }
-         } else {
-            auto imdec = start_image_decoding(fgVisual, grad_im, SCL_DO_ALL,
-                                              0, 0, grad_im->width, grad_im->height, nullptr);
-            if (imdec)
-               for (Int_t yt = 0; yt < (Int_t)grad_im->height; yt++) {
-                  imdec->decode_image_scanline(imdec);
-                  for (Int_t xt = 0; xt < (Int_t)grad_im->width; xt++)
-                     ps->CellArrayFill(imdec->buffer.red[xt],
-                                       imdec->buffer.green[xt],
-                                       imdec->buffer.blue[xt]);
-               }
-            stop_image_decoding(&imdec);
-         }
-         ps->CellArrayEnd();
-
-         // values of palette
-         TGaxis axis;
-         Int_t ndiv = 510;
-         double min = fMinValue;
-         double max = fMaxValue;
-         axis.SetLineColor(1);       // draw black ticks
-         Double_t pal_Xpos = gPad->AbsPixeltoX(pal_Ax + pal_w);
-         // TODO: provide PaintAxisOn method
-         axis.PaintAxis(pal_Xpos, gPad->AbsPixeltoY(pal_Ay + pal_h),
-                        pal_Xpos, gPad->AbsPixeltoY(pal_Ay + 1),
-                        min, max, ndiv, "+L");
-
-      }
+      axis.SetLineColor(1);       // draw black ticks
+      axis.PaintAxis(pal_Xpos, gPad->AbsPixeltoY(pal_Ay + pal_h),
+                     pal_Xpos, gPad->AbsPixeltoY(pal_Ay + 1),
+                     min, max, ndiv, "+L");
    }
 
-   if (grad_im) {
+   if (grad_im)
       destroy_asimage(&grad_im);
-   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1735,113 +1565,113 @@ Int_t TASImage::DistancetoPrimitive(Int_t px, Int_t py)
    return 999999;
 }
 
+class TASImageInteractive : public TVirtualPad::TInteractive {
+   Int_t px1, py1, px2, py2;                                     // pad coordinates
+   Int_t zoom_px1 = 0, zoom_py1 = 0, zoom_px2 = 0, zoom_py2 = 0; // zoom start/stop coordinates
+public:
+
+   Int_t zx1, zy1, zx2, zy2; // pixel coordinates of zoom area
+
+   TASImageInteractive(TVirtualPad &parent, Int_t px, Int_t py)
+   {
+      px1 = parent.XtoAbsPixel(parent.GetX1());
+      py1 = parent.YtoAbsPixel(parent.GetY1());
+      px2 = parent.XtoAbsPixel(parent.GetX2());
+      py2 = parent.YtoAbsPixel(parent.GetY2());
+      zoom_px2 = zoom_px1 = px;
+      zoom_py2 = zoom_py1 = py;
+   }
+
+   void PerformMove(Int_t px, Int_t py)
+   {
+      zoom_px2 = px;
+      zoom_py2 = py;
+      zx1 = TMath::Max(px1, TMath::Min(zoom_px1, zoom_px2));
+      zx2 = TMath::Min(px2, TMath::Max(zoom_px1, zoom_px2));
+      zy1 = TMath::Min(py1, TMath::Max(zoom_py1, zoom_py2));
+      zy2 = TMath::Max(py2, TMath::Min(zoom_py1, zoom_py2));
+   }
+
+   void PaintBox(TVirtualPad &parent)
+   {
+      TAttLine{kBlack, 1, 2}.ModifyOn(parent);
+      parent.PaintBox(parent.AbsPixeltoX(zx1), parent.AbsPixeltoY(zy1), parent.AbsPixeltoX(zx2),
+                        parent.AbsPixeltoY(zy2), "ilasimage");
+      parent.UpdateAsync();
+   }
+
+
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 /// Execute mouse events.
 
 void TASImage::ExecuteEvent(Int_t event, Int_t px, Int_t py)
 {
-   static std::unique_ptr<TBox> ZoomBox;
-
    if (!gPad) return;
 
+   auto &parent = *gPad;
+
    if (IsEditable()) {
-      gPad->ExecuteEvent(event, px, py);
+      parent.ExecuteEvent(event, px, py);
       return;
    }
 
-   gPad->SetCursor(kCross);
+   parent.SetCursor(kCross);
 
-   static Int_t px1old, py1old, px2old, py2old;
-   static Int_t px1, py1, px2, py2, pxl, pyl, pxt, pyt;
+   if (event != kButton1Motion && event != kButton1Down  && event != kButton1Up)
+      return;
 
-   if (!IsValid()) return;
+   if (!IsValid())
+      return;
 
-   if (event == kButton1Motion || event == kButton1Down  ||
-       event == kButton1Up) {
+   switch (event) {
 
-      // convert to image pixel on screen
-      Int_t imgX = px - gPad->XtoAbsPixel(0);
-      Int_t imgY = py - gPad->YtoAbsPixel(1);
+      case kButton1Down:
+         parent.MakeInteractive<TASImageInteractive>(this, parent, px, py);
+         break;
 
-      if (imgX < 0)  px = px - imgX;
-      if (imgY < 0)  py = py - imgY;
+      case kButton1Motion:
+         if (auto inter = parent.GetInteractive<TASImageInteractive>(this)) {
+            inter->PerformMove(px, py);
+            inter->PaintBox(parent);
+         }
+         break;
 
-      ASImage *image = fImage;
-      if (fScaledImage && fScaledImage->fImage) image = fScaledImage->fImage;
+      case kButton1Up: {
 
-      if (imgX >= (int)image->width)  px = px - imgX + image->width - 1;
-      if (imgY >= (int)image->height) py = py - imgY + image->height - 1;
+         Int_t imgX1 = 0, imgY1 = 0, imgW = 0, imgH = 0;
 
-      switch (event) {
+         ASImage *image = fScaledImage ? fScaledImage->fImage : fImage;
 
-         case kButton1Down:
-            px1 = gPad->XtoAbsPixel(gPad->GetX1());
-            py1 = gPad->YtoAbsPixel(gPad->GetY1());
-            px2 = gPad->XtoAbsPixel(gPad->GetX2());
-            py2 = gPad->YtoAbsPixel(gPad->GetY2());
-            px1old = px; py1old = py;
-            break;
-
-         case kButton1Motion:
-            px2old = px;
-            px2old = TMath::Max(px2old, px1);
-            px2old = TMath::Min(px2old, px2);
-            py2old = py;
-            py2old = TMath::Max(py2old, py2);
-            py2old = TMath::Min(py2old, py1);
-            pxl = TMath::Min(px1old, px2old);
-            pxt = TMath::Max(px1old, px2old);
-            pyl = TMath::Max(py1old, py2old);
-            pyt = TMath::Min(py1old, py2old);
-
-            if (ZoomBox) {
-               ZoomBox->SetX1(gPad->AbsPixeltoX(pxl));
-               ZoomBox->SetY1(gPad->AbsPixeltoY(pyl));
-               ZoomBox->SetX2(gPad->AbsPixeltoX(pxt));
-               ZoomBox->SetY2(gPad->AbsPixeltoY(pyt));
-            } else {
-               ZoomBox = std::make_unique<TBox>(pxl, pyl, pxt, pyt);
-               ZoomBox->SetFillStyle(0);
-               ZoomBox->Draw("l*");
+         if (auto inter = parent.GetInteractive<TASImageInteractive>(this)) {
+            inter->PerformMove(px, py);
+            if (image) {
+               imgX1 = inter->zx1 - parent.XtoAbsPixel(0);
+               imgY1 = image->height - 1 - inter->zy1 + parent.YtoAbsPixel(1);
+               imgW = inter->zx2 - inter->zx1;
+               imgH = inter->zy1 - inter->zy2;
             }
-            gPad->Modified(kTRUE);
-            gPad->Update();
-            break;
+            parent.FreeInteractive(this);
+         }
 
-         case kButton1Up:
-            // do nothing if zoom area is too small
-            if ( TMath::Abs(pxl - pxt) < 5 || TMath::Abs(pyl - pyt) < 5)
-               return;
+         if ((imgW >= 5) && (imgH >= 5)) {
+            // do somthing if zoom area big enough
+            Double_t xfact = fScaledImage ? (Double_t)image->width  / fZoomWidth  : 1;
+            Double_t yfact = fScaledImage ? (Double_t)image->height / fZoomHeight : 1;
 
-            pxl = 0;
-            pxt = 0;
-            pyl = 0;
-            pyt = 0;
-
-            Double_t xfact = (fScaledImage) ? (Double_t)fScaledImage->fImage->width  / fZoomWidth  : 1;
-            Double_t yfact = (fScaledImage) ? (Double_t)fScaledImage->fImage->height / fZoomHeight : 1;
-
-            Int_t imgX1 = px1old - gPad->XtoAbsPixel(0);
-            Int_t imgY1 = py1old - gPad->YtoAbsPixel(1);
-            Int_t imgX2 = px  - gPad->XtoAbsPixel(0);
-            Int_t imgY2 = py  - gPad->YtoAbsPixel(1);
-
-            imgY1 = image->height - 1 - imgY1;
-            imgY2 = image->height - 1 - imgY2;
             imgX1 = (Int_t)(imgX1 / xfact) + fZoomOffX;
             imgY1 = (Int_t)(imgY1 / yfact) + fZoomOffY;
-            imgX2 = (Int_t)(imgX2 / xfact) + fZoomOffX;
-            imgY2 = (Int_t)(imgY2 / yfact) + fZoomOffY;
+            imgW = (Int_t)(imgW / xfact);
+            imgH = (Int_t)(imgH / yfact);
 
-            Zoom((imgX1 < imgX2) ? imgX1 : imgX2, (imgY1 < imgY2) ? imgY1 : imgY2,
-                 TMath::Abs(imgX1 - imgX2) + 1, TMath::Abs(imgY1 - imgY2) + 1);
+            Zoom(imgX1, imgY1, imgW + 1, imgH + 1);
 
-            if (ZoomBox)
-               ZoomBox.reset();
+            parent.Modified();
+            parent.Update();
+         }
 
-            gPad->Modified(kTRUE);
-            gPad->Update();
-            break;
+         break;
       }
    }
 }
@@ -2157,7 +1987,8 @@ void TASImage::Mirror(Bool_t vert)
       return;
    }
 
-   if (!InitVisual()) {
+   auto vis = InitVisual(true);
+   if (!vis) {
       Warning("Mirror", "Visual not initiated");
       return;
    }
@@ -2167,7 +1998,7 @@ void TASImage::Mirror(Bool_t vert)
       return;
    }
 
-   ASImage *img = mirror_asimage(fgVisual, fImage, 0, 0,
+   ASImage *img = mirror_asimage(vis, fImage, 0, 0,
                                  fImage->width, fImage->height, vert,
                                  ASA_ASImage, GetImageCompression(),
                                  GetImageQuality());
@@ -2225,14 +2056,19 @@ void TASImage::GetZoomPosition(UInt_t &x, UInt_t &y, UInt_t &w, UInt_t &h) const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Static function to initialize the ASVisual.
+/// Static internal method to initialize the ASVisual
+/// Many operations do not require X11 display so plain "batch" visual can be used
 
-Bool_t TASImage::InitVisual()
+ASVisual *TASImage::InitVisual(Bool_t plain)
 {
-   Bool_t noX = gROOT->IsBatch() || !gVirtualX->InheritsFrom("TGX11");
+   // this is new API, means return value must be used
+   if (fgBatchVisual && plain)
+      return fgBatchVisual;
 
-   if (fgVisual && (noX == fgBatch))
-      return kTRUE;
+   Bool_t noX = plain || gROOT->IsBatch() || !gVirtualX->InheritsFrom("TGX11");
+
+   if (fgVisual && !noX && !fgBatch)
+      return fgVisual;
 
    fgVisual = nullptr;
    fgBatch = false;
@@ -2256,20 +2092,17 @@ Bool_t TASImage::InitVisual()
 #endif
 #endif
 
-   static ASVisual *vis_batch = nullptr;
-
    if (!fgVisual) {
-      if (!vis_batch) {
+      if (!fgBatchVisual) {
          // create dummy visual for batch mode
-         vis_batch = create_asvisual(nullptr, 0, 0, nullptr);
-         vis_batch->dpy = nullptr; // fake (not used)
+         fgBatchVisual = create_asvisual(nullptr, 0, 0, nullptr);
+         fgBatchVisual->dpy = nullptr; // fake (not used)
       }
-
-      fgVisual = vis_batch;
+      fgVisual = fgBatchVisual;
       fgBatch = true;
    }
 
-   return kTRUE;
+   return fgVisual;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2315,7 +2148,9 @@ void TASImage::StartPaletteEditor()
    TAttImage::StartPaletteEditor();
 }
 
+
 ////////////////////////////////////////////////////////////////////////////////
+/// DEPRECATED. Method left for backward compatibility and will be removed in ROOT7!
 /// Returns image pixmap.
 /// The pixmap must deleted by user.
 
@@ -2326,64 +2161,59 @@ Pixmap_t TASImage::GetPixmap()
       return 0;
    }
 
-   Pixmap_t ret;
+   static Bool_t x11 = gVirtualX->InheritsFrom("TGX11");
 
-   ASImage *img = fScaledImage ? fScaledImage->fImage : fImage;
+   if (x11) {
+      ASImage *img = fScaledImage ? fScaledImage->fImage : fImage;
 
-   static int x11 = -1;
-   if (x11 < 0) x11 = gVirtualX->InheritsFrom("TGX11");
-
-   if (x11) {   // use builtin version
-      ret = (Pixmap_t)asimage2pixmap(fgVisual, gVirtualX->GetDefaultRootWindow(),
-                                       img, nullptr, kTRUE);
-   } else {
-      if (!fImage->alt.argb32) {
-         BeginPaint();
-      }
-      ret = gVirtualX->CreatePixmapFromData((unsigned char*)fImage->alt.argb32,
-                                             fImage->width, fImage->height);
+      return (Pixmap_t)asimage2pixmap(fgVisual, gVirtualX->GetDefaultRootWindow(), img, nullptr, kTRUE);
    }
 
-   return ret;
+   auto argb = GetArgbArray();
+   if (!argb) {
+      Error("GetPixmap", "ARGB array is not exists");
+      return 0;
+   }
+
+   return gVirtualX->CreatePixmapFromData((unsigned char*) argb, GetScaledWidth(), GetScaledHeight());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Returns image mask pixmap (alpha channel).
-/// The pixmap must deleted by user.
+/// Returns image mask bits - only alpha channel of the image.
+/// Also provides width and height which is aligned to 8 bits
+/// Returns kTRUE if operation was successful
 
-Pixmap_t TASImage::GetMask()
+Bool_t TASImage::GetMaskBits(UInt_t &width, UInt_t &height, std::vector<char> &bits)
 {
-   Pixmap_t pxmap = 0;
-
    if (!InitVisual()) {
-      Warning("GetMask", "Visual not initiated");
-      return pxmap;
+      Warning("GetMaskBits", "Visual not initiated");
+      return kFALSE;
    }
 
    ASImage *img = fScaledImage ? fScaledImage->fImage : fImage;
 
    if (!img) {
-      Warning("GetMask", "No image");
-      return pxmap;
+      Warning("GetMaskBits", "No image");
+      return kFALSE;
    }
 
-   UInt_t hh = img->height;
-   UInt_t ow = img->width%8;
-   UInt_t ww = img->width - ow + (ow ? 8 : 0);
+   height = img->height;
+   UInt_t ow = img->width % 8;
+   width = img->width - ow + (ow ? 8 : 0);
 
    ASImageDecoder *imdec = start_image_decoding(fgVisual, img, SCL_DO_ALPHA,
-                                                0, 0, ww, 0, nullptr);
+                                                0, 0, width, 0, nullptr);
    if (!imdec)
-      return pxmap;
+      return kFALSE;
 
-   std::vector<char> bits(ww * hh / 8); //an array of bits
+   bits.resize(height * width / 8); //an array of bits
 
    UInt_t bit = 0, i = 0;
-   for (UInt_t y = 0; y < hh; y++) {
+   for (UInt_t y = 0; y < height; y++) {
       imdec->decode_image_scanline(imdec);
       CARD32 *a = imdec->buffer.alpha;
 
-      for (UInt_t x = 0; x < ww; x++) {
+      for (UInt_t x = 0; x < width; x++) {
          if (a[x]) {
             SETBIT(bits[i], bit);
          } else {
@@ -2397,11 +2227,29 @@ Pixmap_t TASImage::GetMask()
    }
 
    stop_image_decoding(&imdec);
-   pxmap = gVirtualX->CreateBitmap(gVirtualX->GetDefaultRootWindow(), bits.data(), ww, hh);
-   return pxmap;
+
+   return kTRUE;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// DEPRECATED! Method left for backward compatibility and will be removed in ROOT7!
+/// Returns image mask pixmap (alpha channel).
+/// The pixmap must deleted by user.
+
+Pixmap_t TASImage::GetMask()
+{
+   Pixmap_t pixmap = 0;
+
+   UInt_t ww = 0, hh = 0;
+   std::vector<char> bits;
+   if (GetMaskBits(ww, hh, bits))
+      pixmap = gVirtualX->CreateBitmap(gVirtualX->GetDefaultRootWindow(), bits.data(), ww, hh);
+
+   return pixmap;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// DEPRECATED. Method left for backward compatibility and will be removed in ROOT7!
 /// Create image from pixmap.
 
 void TASImage::SetImage(Pixmap_t pxm, Pixmap_t mask)
@@ -2418,10 +2266,10 @@ void TASImage::SetImage(Pixmap_t pxm, Pixmap_t mask)
    UInt_t w, h;
    gVirtualX->GetWindowSize(pxm, xy, xy, w, h);
 
-   if (fName.IsNull()) fName.Form("img_%dx%d",w, h);
+   if (fName.IsNull())
+      fName.Form("img_%dx%d",w, h);
 
-   static int x11 = -1;
-   if (x11 < 0) x11 = gVirtualX->InheritsFrom("TGX11");
+   static Bool_t x11 = gVirtualX->InheritsFrom("TGX11");
 
    if (x11) { //use built-in optimized version
       fImage = picture2asimage(fgVisual, pxm, mask, 0, 0, w, h, kAllPlanes, 1, 0);
@@ -2633,17 +2481,17 @@ void TASImage::DrawText(Int_t x, Int_t y, const char *text, Int_t size,
    fn.Strip();
 
    // This is for backward compatibility...
-   if (fn.Last('/') == 0) fn = fn(1, fn.Length() - 1);
+   if (fn.Last('/') == 0)
+      fn = fn(1, fn.Length() - 1);
 
    const char *ttpath = gEnv->GetValue("Root.TTFontPath",
                                        TROOT::GetTTFFontDir());
-   char *tmpstr = gSystem->Which(ttpath, fn, kReadPermission);
-   fn = tmpstr;
-   delete [] tmpstr;
 
-   if (fn.EndsWith(".pfa") || fn.EndsWith(".PFA") || fn.EndsWith(".pfb") || fn.EndsWith(".PFB") || fn.EndsWith(".ttf") || fn.EndsWith(".TTF") || fn.EndsWith(".otf") || fn.EndsWith(".OTF")) {
+   // if file will be found, fn will contain full name - otherwise empty
+   gSystem->FindFile(ttpath, fn, kReadPermission);
+
+   if (fn.EndsWith(".pfa") || fn.EndsWith(".PFA") || fn.EndsWith(".pfb") || fn.EndsWith(".PFB") || fn.EndsWith(".ttf") || fn.EndsWith(".TTF") || fn.EndsWith(".otf") || fn.EndsWith(".OTF"))
       ttfont = kTRUE;
-   }
 
    if (color) {
       parse_argb_color(color, &text_color);
@@ -2663,7 +2511,7 @@ void TASImage::DrawText(Int_t x, Int_t y, const char *text, Int_t size,
       return;
    }
 
-   ASFont *font = get_asfont(gFontManager, fn.Data(), 0, size, ASF_GuessWho);
+   ASFont *font = fn.IsNull() ? nullptr : get_asfont(gFontManager, fn.Data(), 0, size, ASF_GuessWho);
 
    if (!font) {
       font = get_asfont(gFontManager, "fixed", 0, size, ASF_GuessWho);
@@ -2825,37 +2673,11 @@ void TASImage::Blur(Double_t hr, Double_t vr)
 
 TObject *TASImage::Clone(const char *newname) const
 {
-   if (!InitVisual() || !fImage) {
-      Warning("Clone", "Image not initiated");
-      return nullptr;
-   }
-
-   TASImage *im = static_cast<TASImage *>(TImage::Create());
-
-   if (!im) {
-      Warning("Clone", "Failed to create image");
-      return nullptr;
-   }
-
-   im->SetName(newname);
-
-   im->fImage = clone_asimage(fImage, SCL_DO_ALL);
-   im->fMaxValue = fMaxValue;
-   im->fMinValue = fMinValue;
-   im->fZoomOffX = fZoomOffX;
-   im->fZoomOffY = fZoomOffY;
-   im->fZoomWidth = fZoomWidth;
-   im->fZoomHeight = fZoomHeight;
-   im->fZoomUpdate = fZoomUpdate;
-   im->fScaledImage = fScaledImage ? static_cast<TASImage *>(fScaledImage->Clone()) : nullptr;
-
-   if (fImage->alt.argb32) {
-      UInt_t sz = fImage->width * fImage->height;
-      im->fImage->alt.argb32 = (ARGB32*)safemalloc(sz*sizeof(ARGB32));
-      memcpy(im->fImage->alt.argb32, fImage->alt.argb32, sz * sizeof(ARGB32));
-   }
-
-   return im;
+   auto newimg = new TASImage();
+   if (newname)
+      newimg->SetName(newname);
+   newimg->CloneImageData(*this);
+   return newimg;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3466,13 +3288,19 @@ void TASImage::Crop(Int_t x, Int_t y, UInt_t width, UInt_t height)
    x = x < 0 ? 0 : x;
    y = y < 0 ? 0 : y;
 
+   if ((x >= (Int_t) fImage->width) || (y >= (Int_t) fImage->height)) {
+      Warning("Crop", "specified x/y position larger than image");
+      return;
+   }
+
    width = x + width > fImage->width ? fImage->width - x : width;
    height = y + height > fImage->height ? fImage->height - y : height;
 
    if ((width == fImage->width) && (height == fImage->height)) {
-      Warning("Crop", "input size larger than image");
+      Warning("Crop", "specified size larger than image");
       return;
    }
+
    ASImageDecoder *imdec = start_image_decoding(fgVisual, fImage, SCL_DO_ALL,
                                                 x, y, width, height, nullptr);
 
@@ -3484,7 +3312,7 @@ void TASImage::Crop(Int_t x, Int_t y, UInt_t width, UInt_t height)
    ASImage *img = create_asimage(width, height, 0);
 
    if (!img) {
-      delete [] imdec;
+      stop_image_decoding(&imdec);
       Warning("Crop", "Failed to create image");
       return;
    }
@@ -3495,7 +3323,7 @@ void TASImage::Crop(Int_t x, Int_t y, UInt_t width, UInt_t height)
    if (!imout) {
       Warning("Crop", "Failed to start image output");
       destroy_asimage(&img);
-      if (imdec) delete [] imdec;
+      stop_image_decoding(&imdec);
       return;
    }
 
@@ -3538,7 +3366,9 @@ void TASImage::Append(const TImage *im, const char *option, const char *color )
    }
 
    if (!fImage) {
-      fImage = ((TASImage*)im)->fImage;
+      // if image not exists - just clone data from source image
+      if (auto asimg = dynamic_cast<const TASImage *>(im))
+         CloneImageData(*asimg);
       return;
    }
 
@@ -3703,22 +3533,22 @@ UInt_t *TASImage::GetRgbaArray()
 
 UInt_t *TASImage::GetScanline(UInt_t y)
 {
-   if (!fImage) {
+   ASImage *img = fScaledImage ? fScaledImage->fImage : fImage;
+
+   if (!img) {
       Warning("GetScanline", "no image");
       return nullptr;
    }
-
-   ASImage *img = fScaledImage ? fScaledImage->fImage : fImage;
-   CARD32 *ret = new CARD32[img->width];
 
    ASImageDecoder *imdec = start_image_decoding(fgVisual, img, SCL_DO_ALL,
                                                 0, y, img->width, 1, nullptr);
 
    if (!imdec) {
-      delete [] ret;
       Warning("GetScanline", "Failed to start image decoding");
       return nullptr;
    }
+
+   CARD32 *ret = new CARD32[img->width];
 
 #ifdef HAVE_MMX
    mmx_init();
@@ -5607,63 +5437,10 @@ void TASImage::DrawWideLine(UInt_t x1, UInt_t y1, UInt_t x2, UInt_t y2,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Draw glyph bitmap.
+/// Draw TTF glyphs .
 
-void TASImage::DrawGlyph(void *bitmap, UInt_t color, Int_t bx, Int_t by, TVirtualPad *clippad, Int_t offx, Int_t offy)
+void TASImage::DrawFTGlyphs(TTFhandle &ttf, UInt_t color, Int_t px, Int_t py, TVirtualPad *clippad, Int_t offx, Int_t offy)
 {
-   static UInt_t col[5];
-   Int_t x, y, yy, y0, xx;
-   Bool_t has_alpha = (color & 0xff000000) != 0xff000000;
-
-   ULong_t r, g, b;
-   int idx = 0;
-   FT_Bitmap *source = (FT_Bitmap*)bitmap;
-   UChar_t d = 0, *s = source->buffer;
-
-   Int_t dots = Int_t(source->width * source->rows);
-   r = g = b = 0;
-   Int_t bxx, byy;
-
-   yy = y0 = by > 0 ? by * fImage->width : 0;
-   for (y = 0; y < (int) source->rows; y++) {
-      byy = by + y;
-      if ((byy >= (int)fImage->height) || (byy <0)) continue;
-
-      for (x = 0; x < (int) source->width; x++) {
-         bxx = bx + x;
-         if ((bxx >= (int)fImage->width) || (bxx < 0)) continue;
-
-         idx = Idx(bxx + yy);
-         r += ((fImage->alt.argb32[idx] & 0xff0000) >> 16);
-         g += ((fImage->alt.argb32[idx] & 0x00ff00) >> 8);
-         b += (fImage->alt.argb32[idx] & 0x0000ff);
-      }
-      yy += fImage->width;
-   }
-   if (dots != 0) {
-      r /= dots;
-      g /= dots;
-      b /= dots;
-   }
-
-   col[0] = (r << 16) + (g << 8) + b;
-   col[4] = color;
-   Int_t col4r = (col[4] & 0xff0000) >> 16;
-   Int_t col4g = (col[4] & 0x00ff00) >> 8;
-   Int_t col4b = (col[4] & 0x0000ff);
-
-   // interpolate between fore and background colors
-   for (x = 3; x > 0; x--) {
-      xx = 4-x;
-      Int_t colxr = (col4r*x + r*xx) >> 2;
-      Int_t colxg = (col4g*x + g*xx) >> 2;
-      Int_t colxb = (col4b*x + b*xx) >> 2;
-      col[x] = (colxr << 16) + (colxg << 8) + colxb;
-   }
-
-   yy = y0;
-   ARGB32 acolor;
-
    Int_t clipx1 = 0, clipx2 = 0, clipy1 = 0, clipy2 = 0;
    Bool_t noClip = kTRUE;
 
@@ -5676,31 +5453,95 @@ void TASImage::DrawGlyph(void *bitmap, UInt_t color, Int_t bx, Int_t by, TVirtua
       noClip = kFALSE;
    }
 
-   for (y = 0; y < (int) source->rows; y++) {
-      byy = by + y;
+   UInt_t col[5];
+   Bool_t has_alpha = (color & 0xff000000) != 0xff000000;
 
-      for (x = 0; x < (int) source->width; x++) {
-         bxx = bx + x;
+   ttf.SetSmoothing(kTRUE);
 
-         d = *s++ & 0xff;
-         d = ((d + 10) * 5) >> 8;
-         if (d > 4) d = 4;
+   for (UInt_t nglyph = 0; nglyph < ttf.GetNumGlyphs(); nglyph++) {
+      Int_t bx = 0, by = 0;
+      UChar_t *buffer = nullptr;
+      UInt_t width = 0, rows = 0, pitch = 0;
+      if (!ttf.GetGlyphData(nglyph, bx, by, buffer, width, rows, pitch))
+         continue;
 
-         if (d) {
-            if ( noClip || ((x < (int) source->width) &&
-                 (bxx <  (int)clipx2) && (bxx >= (int)clipx1) &&
-                 (byy >= (int)clipy2) && (byy <  (int)clipy1) )) {
-               idx    = Idx(bxx + yy);
-               acolor = (ARGB32)col[d];
-               if (has_alpha) {
-                  _alphaBlend(&fImage->alt.argb32[idx], &acolor);
-               } else {
-                  fImage->alt.argb32[idx] = acolor;
+      bx += px;
+      by += py;
+
+      auto ndots = width * rows;
+      ULong_t r = 0, g = 0, b = 0;
+
+      const Int_t y0 = by > 0 ? by * fImage->width : 0;
+      Int_t yy = y0;
+      for (UInt_t y = 0; y < rows; y++) {
+         Int_t byy = by + y;
+         if ((byy >= (Int_t) fImage->height) || (byy < 0)) continue;
+
+         for (UInt_t x = 0; x < width; x++) {
+            Int_t bxx = bx + x;
+            if ((bxx >= (Int_t) fImage->width) || (bxx < 0)) continue;
+
+            auto idx = Idx(bxx + yy);
+            r += ((fImage->alt.argb32[idx] & 0xff0000) >> 16);
+            g += ((fImage->alt.argb32[idx] & 0x00ff00) >> 8);
+            b += (fImage->alt.argb32[idx] & 0x0000ff);
+         }
+         yy += fImage->width;
+      }
+      if (ndots > 0) {
+         r /= ndots;
+         g /= ndots;
+         b /= ndots;
+      }
+
+      col[0] = (r << 16) + (g << 8) + b;
+      col[4] = color;
+      Int_t col4r = (col[4] & 0xff0000) >> 16;
+      Int_t col4g = (col[4] & 0x00ff00) >> 8;
+      Int_t col4b = (col[4] & 0x0000ff);
+
+      // interpolate between fore and background colors
+      for (Int_t x = 3; x > 0; x--) {
+         Int_t xx = 4 - x;
+         Int_t colxr = (col4r*x + r*xx) >> 2;
+         Int_t colxg = (col4g*x + g*xx) >> 2;
+         Int_t colxb = (col4b*x + b*xx) >> 2;
+         col[x] = (colxr << 16) + (colxg << 8) + colxb;
+      }
+
+      yy = y0;
+
+      for (UInt_t y = 0; y < rows; y++) {
+         Int_t byy = by + y;
+
+         UChar_t *s = buffer;
+
+         for (UInt_t x = 0; x < width; x++) {
+            Int_t bxx = bx + x;
+
+            UChar_t d = *s++ & 0xff;
+            d = ((d + 10) * 5) >> 8;
+            if (d > 4) d = 4;
+
+            if (d > 0) {
+               if (noClip || ((bxx <  clipx2) && (bxx >= clipx1) &&
+                              (byy >= clipy2) && (byy <  clipy1))) {
+                  auto idx = Idx(bxx + yy);
+                  auto acolor = (ARGB32) col[d];
+                  if (has_alpha) {
+                     _alphaBlend(&fImage->alt.argb32[idx], &acolor);
+                  } else {
+                     fImage->alt.argb32[idx] = acolor;
+                  }
                }
             }
          }
+
+         // ttf has own alignment for rows
+         buffer += pitch;
+
+         yy += fImage->width;
       }
-      yy += fImage->width;
    }
 }
 
@@ -5713,40 +5554,31 @@ void TASImage::DrawText(TText *text, Int_t x, Int_t y)
       DrawTextOnPad(text, x, y, gPad, 0, 0);
 }
 
-
 ////////////////////////////////////////////////////////////////////////////////
 /// Draw text at the pixel position (x,y) checking clip on pad.
 
 void TASImage::DrawTextOnPad(TText *text, Int_t x, Int_t y, TVirtualPad *pad, Int_t offx, Int_t  offy)
 {
-   if (!text)
-      return;
-   if (!InitImage("DrawTextOnPad"))
+   if (!text || !pad || !InitImage("DrawTextOnPad"))
       return;
 
-   TTF::Init();
+   TTFhandle ttf;
 
    // set text font
-   TTF::SetTextFont(text->GetTextFont());
-
-   UInt_t padw = pad ? pad->GetPadWidth() : 100;
-   UInt_t padh = pad ? pad->GetPadHeight() : 100;
-
+   ttf.SetTextFont(text->GetTextFont());
    // set text size
-   Float_t ttfsize = text->GetTextSize() * TMath::Min(padw, padh);
-   TTF::SetTextSize(ttfsize*kScale);
-
+   ttf.SetTextSize(text->GetTextSizePixels(*pad)*kScale);
    // set text angle
-   TTF::SetRotationMatrix(text->GetTextAngle());
+   ttf.SetRotationMatrix(text->GetTextAngle());
 
    // set text
    const wchar_t *wcsTitle = reinterpret_cast<const wchar_t *>(text->GetWcsTitle());
-   if (wcsTitle != NULL) {
-      TTF::PrepareString(wcsTitle);
-   } else {
-      TTF::PrepareString(text->GetTitle());
-   }
-   TTF::LayoutGlyphs();
+   if (wcsTitle)
+      ttf.PrepareString(wcsTitle);
+   else
+      ttf.PrepareString(text->GetTitle());
+
+   ttf.LayoutGlyphs();
 
    // color
    TColor *col = gROOT->GetColor(text->GetTextColor());
@@ -5757,93 +5589,8 @@ void TASImage::DrawTextOnPad(TText *text, Int_t x, Int_t y, TVirtualPad *pad, In
    ARGB32 color = ARGB32_White;
    parse_argb_color(col->AsHexString(), &color);
 
-   // Align()
-   Int_t align = 0;
-   Int_t txalh = text->GetTextAlign()/10;
-   Int_t txalv = text->GetTextAlign()%10;
-
-   switch (txalh) {
-      case 0 :
-      case 1 :
-         switch (txalv) {  //left
-            case 1 :
-               align = 7;   //bottom
-               break;
-            case 2 :
-               align = 4;   //center
-               break;
-            case 3 :
-               align = 1;   //top
-               break;
-         }
-         break;
-      case 2 :
-         switch (txalv) { //center
-            case 1 :
-               align = 8;   //bottom
-               break;
-            case 2 :
-               align = 5;   //center
-               break;
-            case 3 :
-               align = 2;   //top
-               break;
-         }
-         break;
-      case 3 :
-         switch (txalv) {  //right
-            case 1 :
-               align = 9;   //bottom
-               break;
-            case 2 :
-               align = 6;   //center
-               break;
-            case 3 :
-               align = 3;   //top
-               break;
-         }
-         break;
-   }
-
-   FT_Vector ftal;
-
-   // vertical alignment
-   if (align == 1 || align == 2 || align == 3) {
-      ftal.y = TTF::GetAscent();
-   } else if (align == 4 || align == 5 || align == 6) {
-      ftal.y = TTF::GetAscent()/2;
-   } else {
-      ftal.y = 0;
-   }
-
-   // horizontal alignment
-   if (align == 3 || align == 6 || align == 9) {
-      ftal.x = TTF::GetWidth();
-   } else if (align == 2 || align == 5 || align == 8) {
-      ftal.x = TTF::GetWidth()/2;
-   } else {
-      ftal.x = 0;
-   }
-
-   FT_Vector_Transform(&ftal, TTF::GetRotMatrix());
-   ftal.x = (ftal.x >> 6);
-   ftal.y = (ftal.y >> 6);
-
-   TTF::TTGlyph *glyph = TTF::GetGlyphs();
-
-   for (int n = 0; n < TTF::GetNumGlyphs(); n++, glyph++) {
-      if (FT_Glyph_To_Bitmap(&glyph->fImage, ft_render_mode_normal, nullptr, 1 )) continue;
-
-      FT_BitmapGlyph bitmap = (FT_BitmapGlyph)glyph->fImage;
-      FT_Bitmap *source = &bitmap->bitmap;
-
-      Int_t bx = x - ftal.x + bitmap->left;
-      Int_t by = y + ftal.y - bitmap->top;
-
-      DrawGlyph(source, color, bx, by, pad, offx, offy);
-   }
-
-   TTF::CleanupGlyphs();
+   if (ttf.ApplyAlignRotate(x, y, text->GetTextAlign(), GetWidth(), GetHeight()))
+      DrawFTGlyphs(ttf, color, x, y, pad, offx, offy);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -5852,34 +5599,19 @@ void TASImage::DrawTextOnPad(TText *text, Int_t x, Int_t y, TVirtualPad *pad, In
 void TASImage::DrawTextTTF(Int_t x, Int_t y, const char *text, Int_t size,
                            UInt_t color, const char *font_name, Float_t angle)
 {
-   if (!InitImage("DrawTextTTF"))
+   if (!text || !InitImage("DrawTextTTF"))
       return;
 
-   TTF::Init();
+   TTFhandle ttf;
 
-   TTF::SetTextFont(font_name);
-   TTF::SetTextSize(size);
-   TTF::SetRotationMatrix(angle);
-   TTF::PrepareString(text);
-   TTF::LayoutGlyphs();
+   ttf.SetTextFont(font_name);
+   ttf.SetTextSize(size);
+   ttf.SetRotationMatrix(angle);
+   ttf.PrepareString(text);
+   ttf.LayoutGlyphs();
 
-   TTF::TTGlyph *glyph = TTF::GetGlyphs();
-
-   // compute the size and position  that will contain the text
-   // Int_t Xoff = 0; if (TTF::GetBox().xMin < 0) Xoff = -TTF::GetBox().xMin;
-   Int_t Yoff = 0; if (TTF::GetBox().yMin < 0) Yoff = -TTF::GetBox().yMin;
-   Int_t h    = TTF::GetBox().yMax + Yoff;
-
-   for (int n = 0; n < TTF::GetNumGlyphs(); n++, glyph++) {
-      if (FT_Glyph_To_Bitmap(&glyph->fImage, ft_render_mode_normal, nullptr, 1 )) continue;
-
-      FT_BitmapGlyph bitmap = (FT_BitmapGlyph)glyph->fImage;
-      FT_Bitmap *source = &bitmap->bitmap;
-
-      Int_t bx = x + bitmap->left;
-      Int_t by = y + h - bitmap->top;
-      DrawGlyph(source, color, bx, by);
-   }
+   if (ttf.ApplyAlignRotate(x, y, 13, GetWidth(), GetHeight()))
+      DrawFTGlyphs(ttf, color, x, y);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6550,6 +6282,7 @@ void TASImage::Gray(Bool_t on)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// DEPRECATED. Method left for backward compatibility and will be removed in ROOT7!
 /// Create an image (screenshot) from specified window.
 
 void TASImage::FromWindow(Drawable_t wid, Int_t x, Int_t y, UInt_t w, UInt_t h)
@@ -6601,23 +6334,48 @@ void TASImage::FromWindow(Drawable_t wid, Int_t x, Int_t y, UInt_t w, UInt_t h)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Creates an image (screenshot) from a RGBA buffer.
+/// DEPRECATED. Method left for backward compatibility and will be removed in ROOT7!
+/// Creates an image (screenshot) from a RGBA buffer provided by GL.
 
 void TASImage::FromGLBuffer(UChar_t* buf, UInt_t w, UInt_t h)
+{
+   // swap lines in the buffer provided by GL
+   std::vector<UChar_t> xx(4 * w);
+   for (UInt_t i = 0; i < h / 2; ++i) {
+      memcpy(xx.data(), buf + 4*w*i, 4*w);
+      memcpy(buf + 4*w*i, buf + 4*w*(h-i-1), 4*w);
+      memcpy(buf + 4*w*(h-i-1), xx.data(), 4*w);
+   }
+
+   FromBitmap(buf, w, h);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Creates an image from a RGBA buffer
+
+void TASImage::FromBitmap(const UChar_t *buf, UInt_t width, UInt_t height, const UChar_t *mask)
 {
    DestroyImage();
    DestroyScaledImage();
 
-   UChar_t* xx = new UChar_t[4*w];
-   for (UInt_t i = 0; i < h/2; ++i) {
-      memcpy(xx, buf + 4*w*i, 4*w);
-      memcpy(buf + 4*w*i, buf + 4*w*(h-i-1), 4*w);
-      memcpy(buf + 4*w*(h-i-1), xx, 4*w);
-   }
-   delete [] xx;
-
-   fImage = bitmap2asimage(buf, w, h, 0, nullptr);
+   fImage = bitmap2asimage(const_cast<unsigned char *>(buf), width, height, 0, const_cast<unsigned char *>(mask));
 }
+
+
+////////////////////////////////////////////////////////////////////////////////
+/// Creates an image from ASGradient
+
+void TASImage::FromGradient(ASGradient *as_gradient, UInt_t width, UInt_t height)
+{
+   DestroyImage();
+   DestroyScaledImage();
+
+   if (!InitVisual())
+      Warning("FromGradient", "Visual not initiated");
+   else
+      fImage = make_gradient(fgVisual, as_gradient, width, height, SCL_DO_COLOR, ASA_ARGB32, 0, GetImageQuality());
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Switch on/off the image palette.

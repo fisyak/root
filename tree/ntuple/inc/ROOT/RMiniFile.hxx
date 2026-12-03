@@ -1,5 +1,4 @@
 /// \file ROOT/RMiniFile.hxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2019-12-22
 
@@ -34,12 +33,7 @@ class TVirtualStreamerInfo;
 namespace ROOT {
 
 class RNTupleWriteOptions;
-
-namespace Experimental {
-
 class RFile;
-
-}
 
 namespace Internal {
 
@@ -69,6 +63,10 @@ private:
    /// what happens in `RNTupleFileWriter::WriteBlob()`.
    std::uint64_t fMaxKeySize = 0;
 
+   /// Information about the streamer info record cache on file open from the TFile header. Used in LoadStreamerInfo.
+   std::uint64_t fSeekKeyInfo = 0;
+   std::uint64_t fNbytesKeyAndInfo = 0;
+
    /// Used when the file container turns out to be a bare file
    RResult<RNTuple> GetNTupleBare(std::string_view ntupleName);
    /// Used when the file turns out to be a TFile container. The ntuplePath variable is either the ntuple name
@@ -97,7 +95,7 @@ public:
    void ReadBuffer(void *buffer, size_t nbytes, std::uint64_t offset);
    /// Like ReadBuffer but returns a RResult instead of throwing.
    ROOT::RResult<void> TryReadBuffer(void *buffer, size_t nbytes, std::uint64_t offset);
-   /// Attempts to load the streamer info from the file.
+   /// Load the streamer info from the file into the global list of streamer infos
    void LoadStreamerInfo();
 
    std::uint64_t GetMaxKeySize() const { return fMaxKeySize; }
@@ -136,7 +134,7 @@ private:
    };
 
    struct RImplRFile {
-      ROOT::Experimental::RFile *fFile = nullptr;
+      ROOT::RFile *fFile = nullptr;
       std::string fDir;
       /// Low-level writing using a TFile
       void Write(const void *buffer, size_t nbytes, std::int64_t offset);
@@ -157,29 +155,38 @@ private:
       /// aligned to kBlockAlign...
       static constexpr std::size_t kHeaderBlockSize = 4096;
 
-      // fHeaderBlock and fBlock are raw pointers because we have to manually call operator new and delete.
-      unsigned char *fHeaderBlock = nullptr;
-      std::size_t fBlockSize = 0;
-      std::uint64_t fBlockOffset = 0;
-      unsigned char *fBlock = nullptr;
+      /// Data that is shared between a "main" RImplSimple and all its clones.
+      /// Note that only the main file will write the header and footer, while all the clones are only
+      /// used to (sequentially) push data into the same underlying file from multiple locations.
+      struct RSharedData {
+         /// For the simplest cases, a C file stream can be used for writing
+         FILE *fFile = nullptr;
+         /// Keeps track of the seek offset
+         std::uint64_t fFilePos = 0;
+         /// Keeps track of the next key offset
+         std::uint64_t fKeyOffset = 0;
+         /// Whether the C file stream has been opened with Direct I/O, introducing alignment requirements.
+         bool fDirectIO = false;
 
-      /// For the simplest cases, a C file stream can be used for writing
-      FILE *fFile = nullptr;
-      /// Whether the C file stream has been opened with Direct I/O, introducing alignment requirements.
-      bool fDirectIO = false;
-      /// Keeps track of the seek offset
-      std::uint64_t fFilePos = 0;
-      /// Keeps track of the next key offset
-      std::uint64_t fKeyOffset = 0;
-      /// Keeps track of TFile control structures, which need to be updated on committing the data set
-      std::unique_ptr<ROOT::Internal::RTFileControlBlock> fControlBlock;
+         // fHeaderBlock and fBlock are raw pointers because we have to manually call operator new and delete.
+         unsigned char *fHeaderBlock = nullptr;
+         std::size_t fBlockSize = 0;
+         std::uint64_t fBlockOffset = 0;
+         unsigned char *fBlock = nullptr;
+
+         /// Keeps track of TFile control structures, which need to be updated on committing the data set
+         std::unique_ptr<ROOT::Internal::RTFileControlBlock> fControlBlock;
+
+         explicit RSharedData(FILE *file);
+         ~RSharedData();
+      };
+      std::shared_ptr<RSharedData> fShared;
 
       RImplSimple();
       RImplSimple(const RImplSimple &other) = delete;
       RImplSimple(RImplSimple &&other) = delete;
       RImplSimple &operator=(const RImplSimple &other) = delete;
       RImplSimple &operator=(RImplSimple &&other) = delete;
-      ~RImplSimple();
 
       void AllocateBuffers(std::size_t bufferSize);
       void Flush();
@@ -195,7 +202,7 @@ private:
       /// it must be written *before* the returned offset. (Note that the array type is purely documentation, the
       /// argument is actually just a pointer.)
       std::uint64_t ReserveBlobKey(std::size_t nbytes, std::size_t len, unsigned char keyBuffer[kBlobKeyLen] = nullptr);
-      operator bool() const { return fFile; }
+      operator bool() const { return fShared->fFile; }
    };
 
    template <typename T>
@@ -223,13 +230,19 @@ private:
    /// The RNTuple class description is always present.
    ROOT::Internal::RNTupleSerializer::StreamerInfoMap_t fStreamerInfoMap;
 
+   /// Private constructor used by all factory methods.
+   /// Note that, in case of "owned" files (those created via Recreate) there must be exactly one non-hidden
+   /// RNTupleFileWriter which is responsible for serializing the ROOT file metadata.
+   /// This is enforced by the public API, as the only way to create a hidden FileWriter is via CloneAsHidden (which
+   /// creates a secondary hidden writer over the same file) and Append (which never writes the file metadata because
+   /// they are already handled by the "real" TFile).
    explicit RNTupleFileWriter(std::string_view name, std::uint64_t maxKeySize, bool isHidden);
 
    /// For a TFile container written by a C file stream, write the header and TFile object
    void WriteTFileSkeleton(int defaultCompression);
    /// The only key that will be visible in file->ls()
-   /// Returns the size on disk of the anchor object
-   std::uint64_t WriteTFileNTupleKey(int compression);
+   /// Returns the link to the RNTuple anchor.
+   ROOT::Internal::RNTupleLink WriteTFileNTupleKey(int compression);
    /// Write the TList with the RNTuple key
    void WriteTFileKeysList(std::uint64_t anchorSize);
    /// Write the compressed streamer info record with the description of the RNTuple class
@@ -255,8 +268,8 @@ public:
    static std::unique_ptr<RNTupleFileWriter>
    Append(std::string_view ntupleName, TDirectory &fileOrDirectory, std::uint64_t maxKeySize, bool isHidden);
 
-   static std::unique_ptr<RNTupleFileWriter> Append(std::string_view ntupleName, ROOT::Experimental::RFile &file,
-                                                    std::string_view dirPath, std::uint64_t maxKeySize);
+   static std::unique_ptr<RNTupleFileWriter>
+   Append(std::string_view ntupleName, ROOT::RFile &file, std::string_view dirPath, std::uint64_t maxKeySize);
 
    RNTupleFileWriter(const RNTupleFileWriter &other) = delete;
    RNTupleFileWriter(RNTupleFileWriter &&other) = delete;

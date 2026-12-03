@@ -75,7 +75,7 @@ private:
 
    void SetupErrorBuffer();
    void SetOptions();
-   RResult<void> SetUrl(const std::string &url);
+   void ResetHandle();
    void Perform(RStatus &status);
 
 public:
@@ -108,6 +108,10 @@ public:
    void ClearCredentials();
    EHTTPCredentialsType GetCredentialsType() const;
 
+   /// Retargets this connection to `url`, reusing the underlying handle so curl can keep the connection
+   /// to the same host alive across requests. Call before a Send*Req to address a different object.
+   /// Returns an error if the URL cannot be set on the handle.
+   RResult<void> SetUrl(const std::string &url);
    /// Checks if the resource exists and if it does, return the value of the content-length header as size
    RStatus SendHeadReq(std::uint64_t &remoteSize);
    /// Reads the given ranges from the remote resource. The ranges can be in any order and also overlapping. They
@@ -116,6 +120,8 @@ public:
    /// a valid batching of requests into multiple multi-range requests takes place automatically.
    /// The fNBytesRecv member of the ranges is only well-defined on success.
    RStatus SendRangesReq(std::size_t N, RUserRange *ranges);
+   /// Uploads data to the URL using an HTTP PUT request.
+   RStatus SendPutReq(const unsigned char *data, std::size_t length);
 
    const std::string &GetEscapedUrl() const { return fEscapedUrl; }
 

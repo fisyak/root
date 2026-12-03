@@ -23,6 +23,13 @@ struct RFlat2DMatrix {
 
    const float *GetData() const { return fRVec.data(); }
 
+   ROOT::RVecF ReleaseData()
+   {
+      fRows = 0;
+      fCols = 0;
+      return std::move(fRVec);
+   }
+
    // Used in the pythonization
    std::pair<std::size_t, std::size_t> GetShape() const { return {fRows, fCols}; }
 
@@ -38,6 +45,8 @@ struct RFlat2DMatrix {
       fCols = cols;
       fRVec.resize(rows * cols);
    }
+
+   void Reserve(std::size_t rows, std::size_t cols) { fRVec.reserve(rows * cols); }
 
    void Reshape(std::size_t rows, std::size_t cols)
    {

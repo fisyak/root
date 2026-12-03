@@ -30,31 +30,15 @@
 #include "TBits.h"
 #include "TInetAddress.h"
 #include "MessageTypes.h"
-#include "TSecContext.h"
 #include "TTimeStamp.h"
 #include "TVirtualMutex.h"
 
 class TMessage;
 class TSocket;
 
-namespace ROOT::Deprecated {
-struct TSocketFriend {
-   static Bool_t IsAuthenticated(const TSocket &s);
-   static void SetSecContext(TSocket &s, TSecContext *ctx);
-   static TSecContext *GetSecContext(const TSocket &s);
-
-   static TSocket *CreateAuthSocket(const char *user, const char *host,
-                                    Int_t port, Int_t size = 0,
-                                    Int_t tcpwindowsize = -1, TSocket *s = nullptr, Int_t *err = nullptr);
-   static TSocket *CreateAuthSocket(const char *url, Int_t size = 0,
-                                    Int_t tcpwindowsize = -1, TSocket *s = nullptr, Int_t *err = nullptr);
-};
-} // namespace ROOT::Deprecated
-
 class TSocket : public TNamed {
 
 friend class TServerSocket;
-friend struct ROOT::Deprecated::TSocketFriend;
 
 public:
    enum EStatusBits { kIsUnix = BIT(16),    // set if unix socket
@@ -82,13 +66,11 @@ protected:
    Int_t         fCompress;       // Compression level and algorithm
    TInetAddress  fLocalAddress;   // local internet address and port #
    Int_t         fRemoteProtocol; // protocol of remote daemon
-   ROOT::Deprecated::TSecContext  *fSecContext; // after a successful Authenticate call
-                                                // points to related security context
    TString       fService;        // name of service (matches remote port #)
    EServiceType  fServType;       // remote service type
    Int_t         fSocket;         // socket descriptor
    Int_t         fTcpWindowSize;  // TCP window size (default 65535);
-   TString       fUrl;            // needs this for special authentication options
+   TString       fUrl;            // used to hold special authentication options
    TBits         fBitsInfo;       // bits array to mark TStreamerInfo classes already sent
    TList        *fUUIDs;          // list of TProcessIDs already sent through the socket
 
@@ -101,11 +83,10 @@ protected:
    static Int_t  fgClientProtocol; // client "protocol" version
 
    TSocket() : fAddress(), fBytesRecv(0), fBytesSent(0), fCompress(ROOT::RCompressionSetting::EAlgorithm::kUseGlobal),
-               fLocalAddress(), fRemoteProtocol(), fSecContext(nullptr), fService(),
+               fLocalAddress(), fRemoteProtocol(), fService(),
                fServType(kSOCKD), fSocket(-1), fTcpWindowSize(0), fUrl(),
                fBitsInfo(), fUUIDs(nullptr), fLastUsageMtx(nullptr), fLastUsage() {}
 
-   Bool_t       Authenticate(const char *user);
    void         SetDescriptor(Int_t desc) { fSocket = desc; }
    void         SendStreamerInfos(const TMessage &mess);
    Bool_t       RecvStreamerInfos(TMessage *mess);
@@ -144,15 +125,9 @@ public:
    Int_t                 GetErrorCode() const;
    virtual Int_t         GetOption(ESockOptions opt, Int_t &val);
    Int_t                 GetRemoteProtocol() const { return fRemoteProtocol; }
-   ROOT::Deprecated::TSecContext *GetSecContext() const
-      R__DEPRECATED(6, 42, "TSocket::GetSecContext is deprecated")
-      { return ROOT::Deprecated::TSocketFriend::GetSecContext(*this); }
    Int_t                 GetTcpWindowSize() const { return fTcpWindowSize; }
    TTimeStamp            GetLastUsage() { R__LOCKGUARD2(fLastUsageMtx); return fLastUsage; }
    const char           *GetUrl() const { return fUrl.Data(); }
-   virtual Bool_t        IsAuthenticated() const
-      R__DEPRECATED(6, 42, "TSocket::IsAuthenticated is deprecated")
-      { return ROOT::Deprecated::TSocketFriend::IsAuthenticated(*this); }
    virtual Bool_t        IsValid() const { return fSocket < 0 ? kFALSE : kTRUE; }
    virtual Int_t         Recv(TMessage *&mess);
    virtual Int_t         Recv(Int_t &status, Int_t &kind);
@@ -173,9 +148,6 @@ public:
    void                  SetCompressionSettings(Int_t settings = ROOT::RCompressionSetting::EDefaults::kUseCompiledDefault);
    virtual Int_t         SetOption(ESockOptions opt, Int_t val);
    void                  SetRemoteProtocol(Int_t rproto) { fRemoteProtocol = rproto; }
-   void                  SetSecContext(ROOT::Deprecated::TSecContext *ctx)
-      R__DEPRECATED(6, 42, "TSocket::SetSecContext is deprecated")
-      { ROOT::Deprecated::TSocketFriend::SetSecContext(*this, ctx); }
    void                  SetService(const char *service) { fService = service; }
    void                  SetServType(Int_t st) { fServType = (EServiceType)st; }
    void                  SetUrl(const char *url) { fUrl = url; }
@@ -186,17 +158,6 @@ public:
 
    static ULong64_t      GetSocketBytesSent();
    static ULong64_t      GetSocketBytesRecv();
-
-   static TSocket       *CreateAuthSocket(const char *user, const char *host,
-                                          Int_t port, Int_t size = 0,
-                                          Int_t tcpwindowsize = -1, TSocket *s = nullptr, Int_t *err = nullptr)
-                        R__DEPRECATED(6, 42, "Socket authentication is deprecated. See README.AUTH for details.")
-                        { return ROOT::Deprecated::TSocketFriend::CreateAuthSocket(
-                           user, host, port, size, tcpwindowsize, s, err); }
-   static TSocket       *CreateAuthSocket(const char *url, Int_t size = 0,
-                                          Int_t tcpwindowsize = -1, TSocket *s = nullptr, Int_t *err = nullptr)
-                        R__DEPRECATED(6, 42, "Socket authentication is deprecated. See README.AUTH for details.")
-                        { return ROOT::Deprecated::TSocketFriend::CreateAuthSocket(url, size, tcpwindowsize, s, err); }
 
    static void           NetError(const char *where, Int_t error);
 

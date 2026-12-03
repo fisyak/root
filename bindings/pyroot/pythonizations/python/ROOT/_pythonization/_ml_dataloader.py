@@ -16,64 +16,129 @@
 from __future__ import annotations
 
 import atexit
+import os
 from typing import TYPE_CHECKING, Any, Callable, Tuple
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import numpy as np
     import tensorflow as tf
     import torch
 
     import ROOT
 
+    # a dataset read from files: the name of its TTree or RNTuple, and one or more file paths
+    Spec = Tuple[str, str | os.PathLike | Iterable[str | os.PathLike]]
+
+
+def _normalize_target(target: str | list[str] | None) -> list[str]:
+    """`target` can be a string, list of strings, or None. Normalize to a list of strings
+    to be consistent with `columns`."""
+    if target is None or target == "":
+        return []
+    if isinstance(target, str):
+        return [target]
+    return list(target)
+
+
+def _exclude_target_and_weights(columns: list[str], target_columns: list[str], weights_column: str) -> list[str]:
+    """Drop any target/weights column names that also appear in `columns`."""
+    excluded = set(target_columns) | ({weights_column} if weights_column else set())
+    return [str(f) for f in columns if str(f) not in excluded]
+
+
+def _raise_if_implicit_mt(rdfs: list) -> None:
+    """Raise if ImplicitMT is enabled, or was when one of the RDataFrames was created."""
+    import ROOT
+
+    if ROOT.IsImplicitMTEnabled() or any(rdf.GetNSlots() > 1 for rdf in rdfs):
+        raise RuntimeError(
+            "Cannot use RDataLoader with implicit multi-threading enabled, call ROOT.DisableImplicitMT() before creating the data loader and its inputs."
+        )
+
+
+def _is_spec(item: Any) -> bool:
+    """Whether `item` is a `(dataset_name, files)` tuple."""
+    return isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str)
+
+
+def _open_files(inputs: Any) -> list:
+    """Return the inputs as a list of RDataFrames, each `(dataset_name, files)` tuple being read into one RDataFrame."""
+    import ROOT
+
+    if _is_spec(inputs) or not hasattr(inputs, "__iter__"):
+        inputs = [inputs]
+
+    rdataframes = []
+    for item in inputs:
+        if isinstance(item, (str, os.PathLike)):
+            raise TypeError("File paths are given together with the dataset to read, as (dataset_name, files) tuples")
+        if _is_spec(item):
+            dataset_name, files = item
+            files = [files] if isinstance(files, (str, os.PathLike)) else list(files)
+            item = ROOT.RDataFrame(dataset_name, [os.fspath(f) for f in files])
+        rdataframes.append(item)
+    return rdataframes
+
 
 class _RDataLoader:
-    def get_template(
+    def _resolve_columns(
         self,
         x_rdf: ROOT.RDF.RNode,
-        columns: list[str] | None = None,
+        columns: list[str] | None,
+        target_columns: list[str],
+        weights_column: str,
         max_vec_sizes: dict[str, int] | None = None,
-    ) -> Tuple[str, list[int]]:
+    ) -> list[int]:
         """
-        Generate a template for the DataLoader based on the given
-        RDataFrame and columns.
+        Resolve the columns to load based on the given RDataFrame and columns.
 
         Args:
             x_rdf (RNode): RDataFrame or RNode object.
-            columns (list[str], optional): Columns that should be loaded.
-                                 Defaults to loading all columns
-                                 in the given RDataFrame
+            columns (list[str], optional): Feature columns to load.
+                                 Defaults to all columns in the RDataFrame,
+                                 except for target_columns and weights_column.
+            target_columns (list[str]): Name(s) of target column(s).
+            weights_column (str): Name of the weight column, or "" for none.
             max_vec_sizes (dict[str, int], optional):
                                  Mapping from vector column name
                                  to the maximum size of the vector.
                                  Required when using vector based columns.
 
         Returns:
-            Tuple[str, list[int]]: Template string for the DataLoader and list of max vector sizes
+            list[int]: List of max vector sizes
         """
-        if not columns:
-            columns = x_rdf.GetColumnNames()
         if max_vec_sizes is None:
             max_vec_sizes = {}
 
-        template_string = ""
+        if columns:
+            columns = _exclude_target_and_weights(columns, target_columns, weights_column)
+        else:
+            rdf_column_names = [str(c) for c in x_rdf.GetColumnNames()]
+            columns = _exclude_target_and_weights(rdf_column_names, target_columns, weights_column)
+
+        ordered_columns = columns + target_columns + ([weights_column] if weights_column else [])
 
         self.given_columns = []
         self.all_columns = []
 
         max_vec_sizes_list = []
+        num_feature_expanded = 0
+        num_target_expanded = 0
 
-        for name in columns:
+        for i, name in enumerate(ordered_columns):
             name_str = str(name)
             self.given_columns.append(name_str)
             column_type = x_rdf.GetColumnType(name_str)
-            template_string = f"{template_string}{column_type},"
 
             if "RVec" in column_type:
                 # Add column for each element if column is a vector
                 if name_str in max_vec_sizes:
                     max_vec_sizes_list.append(max_vec_sizes[name_str])
-                    for i in range(max_vec_sizes[name_str]):
-                        self.all_columns.append(f"{name_str}_{i}")
+                    for j in range(max_vec_sizes[name_str]):
+                        self.all_columns.append(f"{name_str}_{j}")
+                    n_added = max_vec_sizes[name_str]
 
                 else:
                     raise ValueError(
@@ -83,12 +148,23 @@ class _RDataLoader:
 
             else:
                 self.all_columns.append(name_str)
+                n_added = 1
 
-        return template_string[:-1], max_vec_sizes_list
+            if i < len(columns):
+                num_feature_expanded += n_added
+            elif i < len(columns) + len(target_columns):
+                num_target_expanded += n_added
+
+        self.train_slice = slice(0, num_feature_expanded)
+        self.target_slice = slice(num_feature_expanded, num_feature_expanded + num_target_expanded)
+        self.feature_columns = self.all_columns[self.train_slice]
+
+        return max_vec_sizes_list
 
     def __init__(
         self,
-        rdataframes: ROOT.RDF.RNode | list[ROOT.RDF.RNode] | None = None,
+        inputs: ROOT.RDF.RNode | Spec | Iterable[ROOT.RDF.RNode | Spec],
+        *,
         batch_size: int = 0,
         batches_in_memory: int = 1,
         columns: list[str] | None = None,
@@ -108,8 +184,9 @@ class _RDataLoader:
         """Wrapper around the C++ DataLoader
 
         Args:
-            rdataframes (ROOT.RDF.RNode | list[ROOT.RDF.RNode] | None):
-                RDataFrame or list of RDataFrames to load from.
+            inputs (ROOT.RDF.RNode | Spec | Iterable[ROOT.RDF.RNode | Spec]):
+                RDataFrame or ``(dataset_name, files)`` tuple, or a list of them, to load from.
+                A tuple is used to construct a single RDataFrame to read ``dataset_name`` from one or more files.
             batch_size (int):
                 Number of entries per batch returned by the generator.
             batches_in_memory (int):
@@ -117,7 +194,7 @@ class _RDataLoader:
                 the same time. Higher value results in faster loading, but
                 also higher memory usage. Defaults to 1.
             columns (list[str] | None):
-                Names of columns to load. If not given, all columns are used.
+                Names of feature columns to load. If not given, all columns are used.
             max_vec_sizes (dict[str, int] | None):
                 Mapping from vector column name to the maximum size of the vector.
                 Required when using vector based columns.
@@ -162,64 +239,31 @@ class _RDataLoader:
 
         from ROOT import RDF
 
-        if rdataframes is None:
-            rdataframes = []
-        if columns is None:
-            columns = []
-        if max_vec_sizes is None:
-            max_vec_sizes = {}
-        if target is None or target == "":
-            target = []
+        rdataframes = [] if inputs is None else _open_files(inputs)
+        if not rdataframes:
+            raise ValueError("Detected empty input, at least one valid input is required.")
 
-        if not hasattr(rdataframes, "__iter__"):
-            rdataframes = [rdataframes]
         self.noded_rdfs = [RDF.AsRNode(rdf) for rdf in rdataframes]
+        _raise_if_implicit_mt(self.noded_rdfs)
 
-        if isinstance(target, str):
-            target = [target]
-
-        self.target_columns = target
+        self.target_columns = _normalize_target(target)
         self.weights_column = weights
+        self.target_given = len(self.target_columns) > 0
+        self.weights_given = len(self.weights_column) > 0
 
-        template, max_vec_sizes_list = self.get_template(self.noded_rdfs[0], columns, max_vec_sizes)
+        if self.weights_given and not self.target_given:
+            raise ValueError("Weights can only be used when a target is provided")
+
+        max_vec_sizes_list = self._resolve_columns(
+            self.noded_rdfs[0], columns, self.target_columns, self.weights_column, max_vec_sizes
+        )
 
         self.num_columns = len(self.all_columns)
         self.batch_size = batch_size
 
-        # Handle target
-        self.target_given = len(self.target_columns) > 0
-        self.weights_given = len(self.weights_column) > 0
-        if self.target_given:
-            for target in self.target_columns:
-                if target not in self.all_columns:
-                    raise ValueError(
-                        f"Provided target not in given columns: \ntarget => \
-                            {target}\ncolumns => {self.all_columns}"
-                    )
-
-            self.target_indices = [self.all_columns.index(target) for target in self.target_columns]
-
-            # Handle weights
-            if self.weights_given:
-                if weights in self.all_columns:
-                    self.weights_index = self.all_columns.index(self.weights_column)
-                    self.train_indices = [
-                        c for c in range(len(self.all_columns)) if c not in self.target_indices + [self.weights_index]
-                    ]
-                else:
-                    raise ValueError(
-                        f"Provided weights not in given columns: \nweights => \
-                            {weights}\ncolumns => {self.all_columns}"
-                    )
-            else:
-                self.train_indices = [c for c in range(len(self.all_columns)) if c not in self.target_indices]
-
-        elif self.weights_given:
-            raise ValueError("Weights can only be used when a target is provided")
-        else:
-            self.train_indices = [c for c in range(len(self.all_columns))]
-
-        self.train_columns = [c for c in self.all_columns if c not in self.target_columns + [self.weights_column]]
+        if self.weights_given:
+            # The weight column is always the single column right after the target(s)
+            self.weights_index = self.target_slice.stop
 
         import ROOT
 
@@ -229,7 +273,7 @@ class _RDataLoader:
         # cling via cppyy) and the I/O thread.
         ROOT.EnableThreadSafety()
 
-        self.engine = ROOT.Experimental.Internal.ML.RDataLoaderEngine(template)(
+        self.engine = ROOT.Experimental.Internal.ML.RDataLoaderEngine(
             self.noded_rdfs,
             batch_size,
             batches_in_memory,
@@ -268,10 +312,12 @@ class _RDataLoader:
 
     def ActivateTrainingEpoch(self):
         """Activate the training epoch of the generator"""
+        _raise_if_implicit_mt(self.noded_rdfs)
         self.engine.ActivateTrainingEpoch()
 
     def ActivateValidationEpoch(self):
         """Activate the validation epoch of the generator"""
+        _raise_if_implicit_mt(self.noded_rdfs)
         self.engine.ActivateValidationEpoch()
 
     def DeActivateTrainingEpoch(self):
@@ -324,145 +370,148 @@ class _RDataLoader:
         if not self.target_given:
             return np.zeros((self.batch_size, self.num_columns))
 
+        num_feature_columns = self.train_slice.stop - self.train_slice.start
+        num_target_columns = self.target_slice.stop - self.target_slice.start
+
         if not self.weights_given:
-            if len(self.target_indices) == 1:
-                return np.zeros((self.batch_size, self.num_columns - 1)), np.zeros((self.batch_size)).reshape(-1, 1)
+            if num_target_columns == 1:
+                return np.zeros((self.batch_size, num_feature_columns)), np.zeros((self.batch_size)).reshape(-1, 1)
 
-            return np.zeros((self.batch_size, self.num_columns - 1)), np.zeros(
-                (self.batch_size, len(self.target_indices))
-            )
+            return np.zeros((self.batch_size, num_feature_columns)), np.zeros((self.batch_size, num_target_columns))
 
-        if len(self.target_indices) == 1:
+        if num_target_columns == 1:
             return (
-                np.zeros((self.batch_size, self.num_columns - 2)),
+                np.zeros((self.batch_size, num_feature_columns)),
                 np.zeros((self.batch_size)).reshape(-1, 1),
                 np.zeros((self.batch_size)).reshape(-1, 1),
             )
 
         return (
-            np.zeros((self.batch_size, self.num_columns - 2)),
-            np.zeros((self.batch_size, len(self.target_indices))),
+            np.zeros((self.batch_size, num_feature_columns)),
+            np.zeros((self.batch_size, num_target_columns)),
             np.zeros((self.batch_size)).reshape(-1, 1),
         )
 
-    def ConvertBatchToNumpy(self, batch) -> np.ndarray:
-        """Convert a RTensor into a NumPy array
-
-        Args:
-            batch (RTensor): Batch returned from the DataLoader
-
-        Returns:
-            np.ndarray: converted batch
-        """
+    def _get_raw_array(self, batch) -> np.ndarray:
         try:
             import numpy as np
         except ImportError:
             raise ImportError("Failed to import numpy needed for the ML dataloader")
 
-        data = batch.GetData()
         batch_size, num_columns = tuple(batch.GetShape())
+        rvec = batch.ReleaseData()
+        return np.asarray(rvec).reshape(batch_size, num_columns)
 
-        data.reshape((batch_size * num_columns,))
-
-        return_data = np.asarray(data).reshape(batch_size, num_columns)
-
+    def _split_target_and_weights(
+        self, data: np.ndarray
+    ) -> np.ndarray | Tuple[np.ndarray, np.ndarray] | Tuple[np.ndarray, np.ndarray, np.ndarray]:
         # Splice target column from the data if target is given
         if self.target_given:
-            train_data = return_data[:, self.train_indices]
-            target_data = return_data[:, self.target_indices]
+            train_data = data[:, self.train_slice]
+            target_data = data[:, self.target_slice]
 
             # Splice weight column from the data if weight is given
             if self.weights_given:
-                weights_data = return_data[:, self.weights_index]
+                weights_data = data[:, self.weights_index]
 
-                if len(self.target_indices) == 1:
+                if self.target_slice.stop - self.target_slice.start == 1:
                     return train_data, target_data.reshape(-1, 1), weights_data.reshape(-1, 1)
 
                 return train_data, target_data, weights_data.reshape(-1, 1)
 
-            if len(self.target_indices) == 1:
+            if self.target_slice.stop - self.target_slice.start == 1:
                 return train_data, target_data.reshape(-1, 1)
 
             return train_data, target_data
 
-        return return_data
+        return data
 
-    def ConvertBatchToPyTorch(self, batch: Any, device=None) -> torch.Tensor:
-        """Convert a RTensor into a PyTorch tensor
+    def ConvertBatchToNumpy(self, batch) -> np.ndarray:
+        """Convert the batch into a NumPy array
 
         Args:
-            batch (RTensor): Batch returned from the DataLoader
+            batch: Batch returned from the DataLoader
+
+        Returns:
+            np.ndarray: converted batch
+        """
+        return self._split_target_and_weights(self._get_raw_array(batch))
+
+    def ConvertBatchToPyTorch(self, batch: Any, device=None) -> torch.Tensor:
+        """Convert the batch into a PyTorch tensor
+
+        Args:
+            batch: Batch returned from the DataLoader
 
         Returns:
             torch.Tensor: converted batch
         """
-        import numpy as np
         import torch
 
-        data = batch.GetData()
-        batch_size, num_columns = tuple(batch.GetShape())
-
-        data.reshape((batch_size * num_columns,))
-
-        return_data = torch.as_tensor(np.asarray(data), device=device).reshape(batch_size, num_columns)
-
-        # Splice target column from the data if target is given
-        if self.target_given:
-            train_data = return_data[:, self.train_indices]
-            target_data = return_data[:, self.target_indices]
-
-            # Splice weight column from the data if weight is given
-            if self.weights_given:
-                weights_data = return_data[:, self.weights_index]
-
-                if len(self.target_indices) == 1:
-                    return train_data, target_data.reshape(-1, 1), weights_data.reshape(-1, 1)
-
-                return train_data, target_data, weights_data.reshape(-1, 1)
-
-            if len(self.target_indices) == 1:
-                return train_data, target_data.reshape(-1, 1)
-
-            return train_data, target_data
-
-        return return_data
+        split = self._split_target_and_weights(self._get_raw_array(batch))
+        return (
+            tuple(torch.as_tensor(arr, device=device) for arr in split)
+            if isinstance(split, tuple)
+            else torch.as_tensor(split, device=device)
+        )
 
     def ConvertBatchToTF(self, batch: Any) -> Any:
         """
-        Convert a RTensor into a TensorFlow tensor
+        Convert the batch into a TensorFlow tensor
 
         Args:
-            batch (RTensor): Batch returned from the DataLoader
+            batch: Batch returned from the DataLoader
 
         Returns:
             tensorflow.Tensor: converted batch
         """
         import tensorflow as tf
 
-        data = batch.GetData()
-        batch_size, num_columns = tuple(batch.GetShape())
-
-        data.reshape((batch_size * num_columns,))
-
-        return_data = tf.constant(data, shape=(batch_size, num_columns))
+        arr = self._get_raw_array(batch)
+        batch_size = arr.shape[0]
+        return_data = tf.constant(arr)
 
         if batch_size != self.batch_size:
             return_data = tf.pad(return_data, tf.constant([[0, self.batch_size - batch_size], [0, 0]]))
 
-        # Splice target column from the data if weight is given
+        # Splice target column from the data if target is given
         if self.target_given:
-            train_data = tf.gather(return_data, indices=self.train_indices, axis=1)
-            target_data = tf.gather(return_data, indices=self.target_indices, axis=1)
+            train_data = return_data[:, self.train_slice]
+            target_data = return_data[:, self.target_slice]
 
             # Splice weight column from the data if weight is given
             if self.weights_given:
-                weights_data = tf.gather(return_data, indices=[self.weights_index], axis=1)
+                weights_data = return_data[:, self.weights_index : self.weights_index + 1]
 
                 return train_data, target_data, weights_data
 
             return train_data, target_data
 
         return return_data
+
+    def ConvertBatchToJAX(self, batch: Any, device=None) -> Any:
+        """
+        Convert the batch into a JAX array
+
+        Args:
+            batch: Batch returned from the DataLoader
+
+        Returns:
+            jax.Array: converted batch
+        """
+        import jax
+        import jax.numpy as jnp
+
+        split = self._split_target_and_weights(jnp.asarray(self._get_raw_array(batch)))
+
+        if isinstance(device, str):
+            device = jax.devices(device)[0]
+
+        return (
+            tuple(jax.device_put(arr, device=device) for arr in split)
+            if isinstance(split, tuple)
+            else jax.device_put(split, device=device)
+        )
 
     # Return a batch when available
     def GetTrainBatch(self) -> Any:
@@ -484,6 +533,10 @@ class _RDataLoader:
 
         batch = self.engine.GetValidationBatch()
         return batch if (batch and batch.GetSize() > 0) else None
+
+    def Save(self, dataset_name: str, filename: str, is_training: bool, output_format: str) -> None:
+        _raise_if_implicit_mt(self.noded_rdfs)
+        self.engine.Save(dataset_name, filename, is_training, output_format)
 
 
 # context managers for the loading thread
@@ -518,7 +571,8 @@ class _ValidationEpochContext:
 
 # formatted iterator (returned by as_torch / as_numpy / as_tensorflow)
 class FormattedLoader:
-    """
+    r"""
+    \ingroup Py_ML
     Iterable that converts each batch to the requested format.
     Returned by the as_torch / as_numpy / as_tensorflow methods on RDataLoader.
     """
@@ -549,7 +603,8 @@ class FormattedLoader:
 
 
 class RDataLoader:
-    """
+    r"""
+    \ingroup Py_ML
     Entry point for ML batch loading from a ROOT RDataFrame.
 
     Usage without a validation split::
@@ -570,7 +625,8 @@ class RDataLoader:
 
     def __init__(
         self,
-        rdataframes: ROOT.RDF.RNode | list[ROOT.RDF.RNode],
+        inputs: ROOT.RDF.RNode | Spec | Iterable[ROOT.RDF.RNode | Spec],
+        *,
         batch_size: int = 64,
         batches_in_memory: int = 10,
         columns: list[str] | None = None,
@@ -586,10 +642,13 @@ class RDataLoader:
         sampling_ratio: float = 1.0,
         replacement: bool = False,
     ) -> None:
-        """
+        r"""
+        \ingroup Py_ML
+
         Args:
-            rdataframes:
-                RDataFrame or list of RDataFrames to load from.
+            inputs:
+                RDataFrame or (dataset_name, files) tuple, or a list of them, to load from.
+                A tuple is used to construct a single RDataFrame to read dataset_name from one or more files.
             batch_size:
                 Number of entries per batch.
             batches_in_memory:
@@ -598,7 +657,7 @@ class RDataLoader:
                 boundaries at the cost of higher memory usage. Acts as a soft
                 cap: the buffer may temporarily exceed this. Defaults to 10.
             columns:
-                Names of columns to load. If not given, all columns are used.
+                Names of feature columns to load. If not given, all columns are used.
             max_vec_sizes:
                 Maximum size per vector column. Required for RVec columns.
             vec_padding:
@@ -632,7 +691,7 @@ class RDataLoader:
         # created lazily on the first call to as_torch/as_numpy/as_tensorflow or
         # train_test_split.
         self._params = dict(
-            rdataframes=rdataframes,
+            inputs=inputs,
             batch_size=batch_size,
             batches_in_memory=batches_in_memory,
             columns=columns,
@@ -683,7 +742,8 @@ class RDataLoader:
         self._test_size = test_size
 
     def train_test_split(self, test_size: float = 0.2) -> Tuple[RDataLoader, RDataLoader]:
-        """
+        r"""
+        \ingroup Py_ML
         Partition the dataset into training and validation splits.
         Returns two RDataLoader instances that share the same underlying C++
         backend and can each be iterated independently.
@@ -697,51 +757,82 @@ class RDataLoader:
             RDataLoader._from_internal(self._internal, is_training=False),
         )
 
-    def as_numpy(self) -> FormattedLoader:
+    def save(self, dataset_name: str, filename: str | os.PathLike, *, output_format: str = "ttree") -> None:
+        r"""
+        \ingroup Py_ML
+        Write this split to disk as it would be loaded for training. This function preserves the
+        input column names when writing the output dataset. Input columns of collection types keep
+        the same type, but their values will be fixed-sized and padded according to the
+        configuration during loading (e.g. via `max_vec_sizes` and `vec_padding`).
+
+        Args:
+            dataset_name: Name of the output TTree (or RNTuple).
+            filename: Output file path.
+            output_format: `"ttree"` (default) or `"rntuple"`.
         """
+        output_formats = ("ttree", "rntuple")
+        if output_format not in output_formats:
+            raise ValueError(f"output_format must be one of {list(output_formats)}, got {output_format!r}")
+
+        self._ensure_created()
+        self._internal.Save(dataset_name, str(filename), self._is_training, output_format)
+
+    def as_numpy(self) -> FormattedLoader:
+        r"""
+        \ingroup Py_ML
         Return an iterable that yields batches as NumPy arrays.
         """
         self._ensure_created()
         return FormattedLoader(self._internal, self._internal.ConvertBatchToNumpy, self._is_training)
 
     def as_torch(self, device: str | torch.device | None = None) -> FormattedLoader:
-        """
+        r"""
+        \ingroup Py_ML
         Return an iterable that yields batches as PyTorch tensors.
 
         Args:
             device: If given, the returned tensors are moved to the specified device.
         """
+        try:
+            import torch  # noqa F401
+        except ImportError:
+            raise ImportError("Failed to import torch needed for the ML dataloader")
+
         self._ensure_created()
         conversion_fn = lambda batch: self._internal.ConvertBatchToPyTorch(batch, device)  # noqa: E731
         return FormattedLoader(self._internal, conversion_fn, self._is_training)
 
     def as_tensorflow(self) -> tf.data.Dataset:
-        """
+        r"""
+        \ingroup Py_ML
         Return a tf.data.Dataset over batches as TensorFlow tensors.
         """
-        import tensorflow as tf
+        try:
+            import tensorflow as tf
+        except ImportError:
+            raise ImportError("Failed to import tensorflow needed for the ML dataloader")
 
         self._ensure_created()
 
         batch_size = self._internal.batch_size
-        num_train_columns = len(self._internal.train_columns)
+        num_feature_columns = len(self._internal.feature_columns)
         num_target_columns = len(self._internal.target_columns)
 
         # No target and weights given
         if not self._internal.target_given:
-            batch_signature = tf.TensorSpec(shape=(batch_size, num_train_columns), dtype=tf.float32)
+            batch_signature = tf.TensorSpec(shape=(batch_size, num_feature_columns), dtype=tf.float32)
 
         # Target given, no weights given
         elif not self._internal.weights_given:
             batch_signature = (
-                tf.TensorSpec(shape=(batch_size, num_train_columns), dtype=tf.float32),
+                tf.TensorSpec(shape=(batch_size, num_feature_columns), dtype=tf.float32),
                 tf.TensorSpec(shape=(batch_size, num_target_columns), dtype=tf.float32),
             )
 
         # Target and weights given
         else:
             batch_signature = (
-                tf.TensorSpec(shape=(batch_size, num_train_columns), dtype=tf.float32),
+                tf.TensorSpec(shape=(batch_size, num_feature_columns), dtype=tf.float32),
                 tf.TensorSpec(shape=(batch_size, num_target_columns), dtype=tf.float32),
                 tf.TensorSpec(shape=(batch_size, 1), dtype=tf.float32),
             )
@@ -749,39 +840,74 @@ class RDataLoader:
         loader = FormattedLoader(self._internal, self._internal.ConvertBatchToTF, self._is_training)
         return tf.data.Dataset.from_generator(lambda: loader, output_signature=batch_signature)
 
+    def as_jax(self, device: str | Any = None) -> FormattedLoader:
+        r"""
+        \ingroup Py_ML
+        Return an iterable that yields batches as JAX arrays.
+
+        Args:
+            device: If given, the returned arrays are moved to the specified device.
+                    Can be a string (e.g. "cpu", "gpu", "tpu") or any of JAX's device objects.
+        """
+        try:
+            import jax  # noqa F401
+        except ImportError:
+            raise ImportError("Failed to import jax needed for the ML dataloader")
+
+        self._ensure_created()
+        conversion_fn = lambda batch: self._internal.ConvertBatchToJAX(batch, device)  # noqa: E731
+        return FormattedLoader(self._internal, conversion_fn, self._is_training)
+
     @property
     def columns(self) -> list[str]:
-        """All column names as they appear in each batch tensor."""
+        r"""
+        \ingroup Py_ML
+        All column names as they appear in each batch tensor.
+        """
         if self._internal is None:
-            return self._params["columns"]
+            columns = _exclude_target_and_weights(
+                self._params["columns"] or [], self.target_columns, self.weights_column
+            )
+            weights = self.weights_column
+            return columns + self.target_columns + ([weights] if weights else [])
         return self._internal.all_columns
 
     @property
-    def train_columns(self) -> list[str]:
-        """Feature column names (columns minus target and weights)."""
+    def feature_columns(self) -> list[str]:
+        r"""
+        \ingroup Py_ML
+        Feature column names (columns minus target and weights).
+        """
         if self._internal is None:
-            target = self._params["target"] if self._params["target"] is not None else []
-            weights = self._params["weights"] if self._params["weights"] is not None else []
-            return [col for col in self._params["columns"] if col not in target and col not in weights]
-        return self._internal.train_columns
+            return _exclude_target_and_weights(self._params["columns"] or [], self.target_columns, self.weights_column)
+        return self._internal.feature_columns
 
     @property
     def target_columns(self) -> list[str]:
-        """Target column names."""
+        r"""
+        \ingroup Py_ML
+        Target column names.
+        """
         if self._internal is None:
-            return self._params["target"] if self._params["target"] is not None else []
+            return _normalize_target(self._params["target"])
         return self._internal.target_columns
 
     @property
     def weights_column(self) -> str:
-        """Weights column name, or empty string if not set."""
+        r"""
+        \ingroup Py_ML
+        Weights column name, or empty string if not set.
+        """
         if self._internal is None:
             return self._params["weights"] if self._params["weights"] is not None else ""
         return self._internal.weights_column
 
     @property
     def num_batches(self) -> int:
-        """Total number of batches in this split for one epoch."""
+        r"""
+        \ingroup Py_ML
+        Total number of batches in this split for one epoch.
+        """
         if self._internal is None:
             raise RuntimeError(
                 "num_batches is available after the first call to "
@@ -793,7 +919,10 @@ class RDataLoader:
 
     @property
     def last_batch_no_of_rows(self) -> int:
-        """Number of rows in the last (remainder) batch, 0 if no remainder."""
+        r"""
+        \ingroup Py_ML
+        Number of rows in the last (remainder) batch, 0 if no remainder.
+        """
         if self._internal is None:
             raise RuntimeError(
                 "last_batch_no_of_rows is available after the first call to "

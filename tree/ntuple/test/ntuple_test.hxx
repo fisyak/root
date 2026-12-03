@@ -6,6 +6,8 @@
 #include <ROOT/RField.hxx>
 #include <ROOT/RFieldVisitor.hxx>
 #include <ROOT/RMiniFile.hxx>
+#include <ROOT/RNTupleAttrReading.hxx>
+#include <ROOT/RNTupleAttrWriting.hxx>
 #include <ROOT/RNTupleDescriptor.hxx>
 #include <ROOT/RNTupleFillStatus.hxx>
 #include <ROOT/RNTupleJoinTable.hxx>
@@ -57,6 +59,7 @@
 using ROOT::EExtraTypeInfoIds;
 using ROOT::RNTupleLocalIndex;
 using ROOT::RNTupleLocator;
+using ROOT::RNTupleLocatorMulti;
 using ROOT::RNTupleLocatorObject64;
 using ROOT::Internal::RColumnIndex;
 using RClusterDescriptor = ROOT::RClusterDescriptor;
@@ -89,14 +92,15 @@ using RNTupleWriter = ROOT::RNTupleWriter;
 using RNTupleWriteOptions = ROOT::RNTupleWriteOptions;
 using RNTupleWriteOptionsDaos = ROOT::Experimental::RNTupleWriteOptionsDaos;
 using RNTupleMetrics = ROOT::Experimental::Detail::RNTupleMetrics;
-using RNTupleMerger = ROOT::Experimental::Internal::RNTupleMerger;
-using RNTupleMergeOptions = ROOT::Experimental::Internal::RNTupleMergeOptions;
-using ENTupleMergingMode = ROOT::Experimental::Internal::ENTupleMergingMode;
+using RNTupleMerger = ROOT::Internal::RNTupleMerger;
+using RNTupleMergeOptions = ROOT::Internal::RNTupleMergeOptions;
+using ENTupleMergingMode = ROOT::Internal::ENTupleMergingMode;
 using RNTupleModel = ROOT::RNTupleModel;
-using RNTupleOpenSpec = ROOT::Experimental::RNTupleOpenSpec;
+using RNTupleInputSpec = ROOT::RNTupleInputSpec;
 using RNTuplePlainCounter = ROOT::Experimental::Detail::RNTuplePlainCounter;
 using RNTuplePlainTimer = ROOT::Experimental::Detail::RNTuplePlainTimer;
-using RNTupleProcessor = ROOT::Experimental::RNTupleProcessor;
+using RNTupleProcessor = ROOT::RNTupleProcessor;
+using RNTupleProcessorOptions = ROOT::RNTupleProcessorOptions;
 using RNTupleSerializer = ROOT::Internal::RNTupleSerializer;
 using RPage = ROOT::Internal::RPage;
 using RPageAllocatorHeap = ROOT::Internal::RPageAllocatorHeap;
@@ -147,5 +151,12 @@ enum class EEndianness {
 void PatchRNTupleSection(std::string_view filePath, std::uint64_t sectionSeek, std::uint64_t sectionLen,
                          std::uint64_t patchedOffsetIntoSection, const std::byte *bytesToWrite,
                          std::size_t bytesToWriteLen, EEndianness sectionEndianness);
+
+// TStreamerInfo::Build will report a warning for interpreted classes (but only for members).
+// See also https://github.com/root-project/root/issues/9371
+#define EXPECT_NO_STREAMER_OR_DICTIONARY()                                                                          \
+   ROOT::TestSupport::CheckDiagsRAII diagNoStreamerOrDictRAII;                                                      \
+   diagNoStreamerOrDictRAII.optionalDiag(kWarning, "TStreamerInfo::Build", "has no streamer or dictionary", false); \
+   diagNoStreamerOrDictRAII.optionalDiag(kWarning, "TClass::Init", "no dictionary for class", false)
 
 #endif

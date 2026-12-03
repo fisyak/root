@@ -15,7 +15,6 @@
 #include "TAttLine.h"
 #include "TAttMarker.h"
 #include "TAttText.h"
-#include "TVirtualX.h"
 
 
 /** \class TVirtualPadPainter
@@ -193,29 +192,35 @@ const TAttText &TVirtualPadPainter::GetAttText() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Set double buffer mode for specified device, redirect to gVirtualX
+/// Draw image, need to be implemented in correspondent
 
-void TVirtualPadPainter::SetDoubleBuffer(Int_t device, Int_t mode)
+void TVirtualPadPainter::DrawImage(TImage *, Int_t, Int_t, Int_t)
 {
-   // TODO: move to actual painter classes, call only for selected device
-   if (gVirtualX)
-      gVirtualX->SetDoubleBuffer(device, mode);
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
+/// Store image as file of specified format
+/// @deprecated
+
+void TVirtualPadPainter::SaveImage(TVirtualPad *, const char *, Int_t) const
+{
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Set cursor for specified device, redirect to gVirtualX
+/// Store pad as image of specified format
+/// Returns 1 if image stored, 0 - in case of failure, -1 - when image format not implemented
 
-void TVirtualPadPainter::SetCursor(Int_t device, ECursor cursor)
+TVirtualPadPainter::ESaveImageResult TVirtualPadPainter::SaveAsImage(TVirtualPad * /* pad */, const char * /* fileName */ , Int_t /* type */) const
 {
-   // TODO: move to actual painter classes, call only for selected device
-   if (gVirtualX)
-      gVirtualX->SetCursor(device, cursor);
+   return kSaveNotImplemented;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Return true if TTF font can be used
+/// Fill TImage object by data from the pad
+/// Returns kFALSE if not supported or in case of failures
 
-Bool_t TVirtualPadPainter::HasTTFonts() const
+Bool_t TVirtualPadPainter::FillImageFromPad(TImage * /* image */, TVirtualPad * /* pad */) const
 {
-   return gVirtualX ? gVirtualX->HasTTFonts() : kFALSE;
+   return kFALSE;
 }

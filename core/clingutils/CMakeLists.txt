@@ -36,7 +36,7 @@ target_include_directories(ClingUtils PRIVATE
    ${CMAKE_SOURCE_DIR}/core/foundation/res
    ${CMAKE_SOURCE_DIR}/core/foundation/inc
    ${CMAKE_SOURCE_DIR}/core/base/inc
-   ${CMAKE_SOURCE_DIR}/core/clib/inc
+   ${CMAKE_SOURCE_DIR}/builtins/clib/inc
    ${CMAKE_SOURCE_DIR}/core/meta/inc
    ${CMAKE_BINARY_DIR}/ginclude)
 
@@ -81,7 +81,11 @@ endforeach()
 
 set(CLANG_RESOURCE_DIR_STEM)
 if (builtin_clang)
-  set(CLANG_RESOURCE_DIR_STEM ${CMAKE_BINARY_DIR}/interpreter/llvm-project/llvm/${CMAKE_CFG_INTDIR}/lib${LLVM_LIBDIR_SUFFIX}/clang)
+  if (builtin_llvm)
+    set(CLANG_RESOURCE_DIR_STEM ${CMAKE_BINARY_DIR}/interpreter/llvm-project/llvm/${CMAKE_CFG_INTDIR}/lib${LLVM_LIBDIR_SUFFIX}/clang)
+  else()
+    set(CLANG_RESOURCE_DIR_STEM ${CMAKE_BINARY_DIR}/lib${LLVM_LIBDIR_SUFFIX}/clang)
+  endif()
   set(CLANG_RESOURCE_DIR_VERSION ${LLVM_VERSION_MAJOR})
 else ()
   set(CLANG_RESOURCE_DIR_STEM ${CLANG_INSTALL_PREFIX}/lib${LLVM_LIBDIR_SUFFIX}/clang)
@@ -119,12 +123,7 @@ if (runtime_cxxmodules)
 
   # We need to override the default modulemap because instead of producing a
   # single std.pcm, produces hundreds of pcms. This changed with MacOSX14.4.sdk
-  # To support macOS 13 with LLVM 18, we need to patch the modulemap from
-  # MacOSX14.2.sdk
   if (APPLE)
-    if (CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15.0.0.15000309)
-      set(custom_modulemaps ${custom_modulemaps} std_darwin.MacOSX14.2.sdk.modulemap)
-    else()
       set(GENERATED_MODULEMAP ${CMAKE_CURRENT_BINARY_DIR}/std_darwin.modulemap)
 
       add_custom_command(
@@ -137,7 +136,6 @@ if (runtime_cxxmodules)
       list(APPEND copy_commands COMMAND ${CMAKE_COMMAND} -E copy ${GENERATED_MODULEMAP} ${CMAKE_BINARY_DIR}/etc/cling/std_darwin.modulemap)
       list(APPEND files_to_copy ${GENERATED_MODULEMAP})
       install(FILES ${CMAKE_BINARY_DIR}/etc/cling/std_darwin.modulemap DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/cling)
-    endif()
   endif()
 
   if (NOT libcxx)

@@ -118,17 +118,11 @@ protected:
    Bool_t     fHasTTFonts;         ///< True when TrueType fonts are used
    Bool_t     fHasXft;             ///< True when XftFonts are used
 
-   // needed by TGX11TTF
-   enum EAlign {
-      kAlignNone,
-      kTLeft, kTCenter, kTRight, kMLeft, kMCenter, kMRight,
-      kBLeft, kBCenter, kBRight };
-
    Bool_t     AllocColor(Colormap cmap, RXColor *color);
    void       QueryColors(Colormap cmap, RXColor *colors, Int_t ncolors);
    Window_t  GetWindow(WinContext_t wctxt) const;
    void      *GetGCW(WinContext_t wctxt, Int_t which) const;
-   EAlign     GetTextAlignW(WinContext_t wctxt) const;
+   const TAttText& GetTextAttW(WinContext_t wctxt) const;
 
    XColor_t  &GetColor(Int_t cid);
 
@@ -324,6 +318,7 @@ public:
    void         ChangeWindowAttributes(Window_t id, SetWindowAttributes_t *attr) override;
    void         ChangeProperty(Window_t id, Atom_t property, Atom_t type,
                                UChar_t *data, Int_t len) override;
+   void         SetWindowHint(Window_t id, EWindowHint hint) override;
    void         DrawLine(Drawable_t id, GContext_t gc, Int_t x1, Int_t y1, Int_t x2, Int_t y2) override;
    void         ClearArea(Window_t id, Int_t x, Int_t y, UInt_t w, UInt_t h) override;
    Bool_t       CheckEvent(Window_t id, EGEventType type, Event_t &ev) override;

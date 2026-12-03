@@ -1,4 +1,7 @@
+ROOT_CTEST_CUSTOM_FLAGS="-E ^tutorial-"
+CMAKE_CXX_STANDARD=23
 builtin_cfitsio=ON
+builtin_civetweb=ON
 builtin_fftw3=ON
 builtin_freetype=ON
 builtin_ftgl=ON
@@ -19,5 +22,6 @@ builtin_zstd=ON
 cocoa=ON
 davix=OFF
 minuit2_omp=OFF
-r=OFF
+test_distrdf_dask=OFF
+test_distrdf_pyspark=OFF
 x11=OFF

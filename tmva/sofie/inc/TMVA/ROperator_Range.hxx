@@ -27,9 +27,12 @@ private:
 public:
    ROperator_Range(){}
 
-   ROperator_Range(std::string start, std::string limit, std::string delta, std::string nameOutput):
-      fNStart(start), fNLimit(limit), fNDelta(delta),
-      fNOutput(UTILITY::Clean_name(nameOutput)) {
+   ROperator_Range(std::string start, std::string limit, std::string delta, std::string nameOutput)
+      : fNStart(UTILITY::Clean_name(start)),
+        fNLimit(UTILITY::Clean_name(limit)),
+        fNDelta(UTILITY::Clean_name(delta)),
+        fNOutput(UTILITY::Clean_name(nameOutput))
+   {
       if (std::is_same<T, float>::value) {
           fType = "float";
       } else if (std::is_same<T, int64_t>::value) {
@@ -81,12 +84,12 @@ public:
          return ftype;
       };
 
-      T start_value;
-      T limit_value;
-      T delta_value;
-      Dim start_dim;
-      Dim limit_dim;
-      Dim delta_dim;
+      T start_value{};
+      T limit_value{};
+      T delta_value{};
+      Dim start_dim{};
+      Dim limit_dim{};
+      Dim delta_dim{};
       int res1 = analyzeInput(fNStart, start_value, start_dim);
       int res2 = analyzeInput(fNLimit, limit_value, limit_dim);
       int res3 = analyzeInput(fNDelta, delta_value, delta_dim);
@@ -96,7 +99,7 @@ public:
          fShape = {Dim{"range_size_" + fNStart + "_" + fNLimit}};
          model.AddDynamicTensor(fNOutput, type, fShape);
       } else if (res1 == 1 && res2 == 1 && res3 == 1) {
-         size_t number_of_elements = std::max(static_cast<int>(std::ceil((limit_value - start_value) / delta_value )) , 0 );
+         size_t number_of_elements = std::max(static_cast<int>(std::ceil(static_cast<float>(limit_value - start_value) / delta_value)) , 0 );
          fIsOutputConstant = true;
 
          // compute output
@@ -123,12 +126,12 @@ public:
                if (start == "0")
                   s <<  limit;
                else
-                  s << "std::max((" << limit << " - " << start << "),0L)";
+                  s << "((" << limit << " > " << start << ") ? (" << limit << " - " << start << ") : 0)";
             } else {
                if (start == "0")
-                  s <<  "((" << limit << ")/" << delta << ")";
+                  s <<  "((" << limit << " + " << delta << " - 1)/" << delta << ")";
                else
-                  s << "std::max((" << limit << " - " << start << ")/"<< delta << "),0L)";
+                  s << "((" << limit << " > " << start << ") ? ((" << limit << " - " << start << " + " << delta << " - 1)/" << delta << ") : 0)";
             }
          } else {
             throw

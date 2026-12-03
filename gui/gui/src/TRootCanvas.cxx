@@ -49,6 +49,7 @@ drawing area. The widgets used are the new native ROOT GUI widgets.
 #include "TMath.h"
 #include <iostream>
 #include "TGDockableFrame.h"
+#include "TPadPainter.h"
 
 #include "TG3DLine.h"
 #include "TGToolBar.h"
@@ -57,6 +58,7 @@ drawing area. The widgets used are the new native ROOT GUI widgets.
 #include "TRootControlBar.h"
 #include "TGuiBuilder.h"
 #include "TImage.h"
+#include "TASUtils.h"
 #include "TError.h"
 #include "TGDNDManager.h"
 #include "TBufferFile.h"
@@ -123,6 +125,7 @@ enum ERootCanvasCommands {
    kFileSaveAsPS,
    kFileSaveAsEPS,
    kFileSaveAsPDF,
+   kFileSaveAsHTML,
    kFileSaveAsSVG,
    kFileSaveAsGIF,
    kFileSaveAsJPG,
@@ -216,6 +219,7 @@ static const char *gSaveAsTypes[] = { "PDF",          "*.pdf",
                                       "ROOT macros",  "*.C",
                                       "ROOT files",   "*.root",
                                       "XML",          "*.xml",
+                                      "HTML",         "*.html",
                                       "XPM",          "*.xpm",
                                       "TIFF",         "*.tiff",
                                       "XCF",          "*.xcf",
@@ -233,7 +237,7 @@ static ToolBarData_t gToolBarData[] = {
    { "refresh2.xpm",   "Refresh",          kFALSE,    kOptionRefresh,  0 },
    { "",               "",                 kFALSE,    -1,              0 },
    { "inspect.xpm",    "Inspect",          kFALSE,    kInspectRoot,    0 },
-   { "browser.xpm",    "Browser",          kFALSE,    kToolsBrowser, 0 },
+   { "browser.xpm",    "Browser",          kFALSE,    kToolsBrowser,   0 },
    { 0,                0,                  kFALSE,    0,               0 }
 };
 
@@ -385,6 +389,7 @@ void TRootCanvas::CreateCanvas(const char *name)
    fFileSaveMenu->AddEntry(TString::Format("%s.&ps",  name), kFileSaveAsPS);
    fFileSaveMenu->AddEntry(TString::Format("%s.&eps", name), kFileSaveAsEPS);
    fFileSaveMenu->AddEntry(TString::Format("%s.p&df", name), kFileSaveAsPDF);
+   fFileSaveMenu->AddEntry(TString::Format("%s.&html", name), kFileSaveAsHTML);
    fFileSaveMenu->AddEntry(TString::Format("%s.&svg", name), kFileSaveAsSVG);
    fFileSaveMenu->AddEntry(TString::Format("%s.&tex", name), kFileSaveAsTEX);
    fFileSaveMenu->AddEntry(TString::Format("%s.&gif", name), kFileSaveAsGIF);
@@ -726,7 +731,11 @@ void TRootCanvas::Close()
       else gged->Hide();
    }
 
-   gVirtualX->CloseWindow();
+   if (fCanvasID != -1) {
+      gVirtualX->SelectWindow(fCanvasID);
+      gVirtualX->CloseWindow();
+      fCanvasID = -1;
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -936,6 +945,7 @@ again:
                             fn.EndsWith(".ps")   ||
                             fn.EndsWith(".eps")  ||
                             fn.EndsWith(".pdf")  ||
+                            fn.EndsWith(".html") ||
                             fn.EndsWith(".svg")  ||
                             fn.EndsWith(".tex")  ||
                             fn.EndsWith(".gif")  ||
@@ -983,6 +993,9 @@ again:
                      break;
                   case kFileSaveAsPDF:
                      fCanvas->SaveAs(".pdf");
+                     break;
+                  case kFileSaveAsHTML:
+                     fCanvas->SaveAs(".html");
                      break;
                   case kFileSaveAsSVG:
                      fCanvas->SaveAs(".svg");
@@ -1348,6 +1361,15 @@ void TRootCanvas::SetCanvasSize(UInt_t w, UInt_t h)
    Layout();  // force layout (will update container to given size)
    fCanvas->Resize();
    fCanvas->Update();
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Set cursor for the canvas
+
+void TRootCanvas::SetCursor(ECursor cursor)
+{
+   if (fCanvasID != -1)
+      gVirtualX->SetCursor(fCanvasID, cursor);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1806,8 +1828,11 @@ Bool_t TRootCanvas::HandleContainerButton(Event_t *event)
    if (event->fType == kButtonPress) {
       if (fToolTip && fCanvas->GetShowToolTips()) {
          fToolTip->Hide();
-         gVirtualX->UpdateWindowW(gVirtualX->GetWindowContext(fCanvasID), 0);
-         gSystem->ProcessEvents();
+         // do not sync GL canvas - avoid flicking
+         if (!fCanvas->UseGL() && (fCanvasID != -1)) {
+            gVirtualX->UpdateWindowW(gVirtualX->GetWindowContext(fCanvasID), 0);
+            gSystem->ProcessEvents();
+         }
       }
       fButton = button;
       if (button == kButton1) {
@@ -2172,6 +2197,27 @@ void TRootCanvas::UpdateViewWithMenu()
       fViewWithMenu->EnableEntry(kViewX3D);
 }
 
+
+////////////////////////////////////////////////////////////////////////////////
+/// Update canvas display
+
+void TRootCanvas::UpdateDisplay(Int_t mode, Bool_t sleep)
+{
+   if (gVirtualX)
+      gVirtualX->Update(mode % 100);
+
+   if (mode == 101) {
+      // used by TGLPadPainter
+      // when requesting window atributes sync works better
+      // workaround for issue #22157
+      WindowAttributes_t attributes;
+      gVirtualX->GetWindowAttributes(GetMainFrame()->GetId(), attributes);
+   }
+
+   if (sleep)
+      gSystem->Sleep(30);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 /// Save a canvas container as a C++ statement(s) on output stream out.
 
@@ -2184,3 +2230,13 @@ void TRootContainer::SavePrimitive(std::ostream &out, Option_t * /*= ""*/)
    out << "   TGCompositeFrame *" << GetName() << " = new TGCompositeFrame(gClient, winC, " << GetParent()->GetName()
        << ");\n";
 }
+
+
+////////////////////////////////////////////////////////////////////////////////
+/// Create pad painter instance
+
+TVirtualPadPainter *TRootCanvas::CreatePadPainter()
+{
+   return new TPadPainter();
+}
+

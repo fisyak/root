@@ -1,5 +1,4 @@
 /// \file RNTupleReader.cxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2024-02-20
 
@@ -38,7 +37,7 @@ static bool IsReservedRNTupleAttrSetName(std::string_view name)
 
 ROOT::RNTupleWriter::RNTupleWriter(std::unique_ptr<ROOT::RNTupleModel> model,
                                    std::unique_ptr<ROOT::Internal::RPageSink> sink)
-   : fFillContext(std::move(model), std::move(sink)), fMetrics("RNTupleWriter")
+   : fFillContext(std::move(model), std::move(sink)), fMetrics("RNTupleWriter", fFillContext.fSink->GetNTupleName())
 {
 #ifdef R__USE_IMT
    if (IsImplicitMTEnabled() &&
@@ -56,7 +55,7 @@ ROOT::RNTupleWriter::~RNTupleWriter()
    try {
       CommitDataset();
    } catch (const RException &err) {
-      R__LOG_ERROR(ROOT::Internal::NTupleLog()) << "failure committing ntuple: " << err.GetError().GetReport();
+      R__LOG_ERROR(ROOT::Internal::NTupleLog()) << "failure committing ntuple: " << err.what();
    }
 }
 
@@ -164,11 +163,11 @@ ROOT::Internal::CreateRNTupleWriter(std::unique_ptr<ROOT::RNTupleModel> model,
    return std::unique_ptr<ROOT::RNTupleWriter>(new ROOT::RNTupleWriter(std::move(model), std::move(sink)));
 }
 
-std::unique_ptr<ROOT::RNTupleWriter>
-ROOT::Experimental::RNTupleWriter_Append(std::unique_ptr<ROOT::RNTupleModel> model, std::string_view ntupleName,
-                                         ROOT::Experimental::RFile &file, const ROOT::RNTupleWriteOptions &options)
+std::unique_ptr<ROOT::RNTupleWriter> ROOT::RNTupleWriter::Append(std::unique_ptr<ROOT::RNTupleModel> model,
+                                                                 std::string_view ntupleName, ROOT::RFile &file,
+                                                                 const ROOT::RNTupleWriteOptions &options)
 {
-   auto [ntupleDir, ntupleBasename] = ROOT::Experimental::Detail::DecomposePath(ntupleName);
+   auto [ntupleDir, ntupleBasename] = ROOT::Detail::DecomposePath(ntupleName);
    auto sink = std::make_unique<ROOT::Internal::RPageSinkFile>(ntupleBasename, file, ntupleDir, options);
    return ROOT::RNTupleWriter::Create(std::move(model), std::move(sink), options);
 }

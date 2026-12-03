@@ -1,4 +1,4 @@
-import { gStyle, kInspect, clTF1, clTF3, clTProfile3D, BIT, isFunc } from '../core.mjs';
+import { gStyle, kInspect, clTF1, clTF3, clTProfile3D, clTH3D, BIT, isFunc } from '../core.mjs';
 import { TRandom, floatToString } from '../base/BasePainter.mjs';
 import { ensureTCanvas } from '../gpad/TCanvasPainter.mjs';
 import { TAxisPainter } from '../gpad/TAxisPainter.mjs';
@@ -6,7 +6,7 @@ import { TFramePainter } from '../gpad/TFramePainter.mjs';
 import { createLineSegments, PointsCreator, Box3D, THREE } from '../base/base3d.mjs';
 import { THistPainter } from '../hist2d/THistPainter.mjs';
 import { crete3DFrame } from './hist3d.mjs';
-import { proivdeEvalPar, getTF1Value } from '../base/func.mjs';
+import { provideEvalPar, getTF1Value } from '../base/func.mjs';
 
 
 /**
@@ -155,10 +155,10 @@ class TH3Painter extends THistPainter {
                   np += w;
                   sumx3 += w * Math.pow(xx - res.meanx, 3);
                   sumy3 += w * Math.pow(yy - res.meany, 3);
-                  sumz3 += w * Math.pow(zz - res.meany, 3);
+                  sumz3 += w * Math.pow(zz - res.meanz, 3);
                   sumx4 += w * Math.pow(xx - res.meanx, 4);
                   sumy4 += w * Math.pow(yy - res.meany, 4);
-                  sumz4 += w * Math.pow(yy - res.meany, 4);
+                  sumz4 += w * Math.pow(zz - res.meanz, 4);
                }
             }
          }
@@ -259,7 +259,8 @@ class TH3Painter extends THistPainter {
 
    /** @summary Provide text information (tooltips) for histogram bin */
    getBinTooltips(ix, iy, iz) {
-      const lines = [], histo = this.getHisto();
+      const lines = [], histo = this.getHisto(),
+            is_profile3d = this.matchObjectType(clTProfile3D);
 
       lines.push(this.getObjectHint(),
                  `x = ${this.getAxisBinTip('x', histo.fXaxis, ix)}  xbin=${ix + 1}`,
@@ -269,10 +270,12 @@ class TH3Painter extends THistPainter {
       const binz = histo.getBinContent(ix + 1, iy + 1, iz + 1);
       if (binz === Math.round(binz))
          lines.push(`entries = ${binz}`);
-      else
-         lines.push(`entries = ${floatToString(binz, gStyle.fStatFormat)}`);
+      else {
+         const is_dbl = is_profile3d || this.matchObjectType(clTH3D);
+         lines.push(`entries = ${floatToString(binz, is_dbl)}`);
+      }
 
-      if (this.matchObjectType(clTProfile3D)) {
+      if (is_profile3d) {
          const errz = histo.getBinError(histo.getBin(ix + 1, iy + 1, iz + 1));
          lines.push('error = ' + ((errz === Math.round(errz)) ? errz.toString() : floatToString(errz, gStyle.fPaintTextFormat)));
       }
@@ -485,7 +488,7 @@ class TH3Painter extends THistPainter {
       const cntr = use_colors ? this.getContour() : null,
             palette = use_colors ? this.getHistPalette() : null,
             bins_matrixes = [], bins_colors = [], bins_ids = [], negative_matrixes = [], bin_opacities = [],
-            transfer = (this.transferFunc && proivdeEvalPar(this.transferFunc, true)) ? this.transferFunc : null,
+            transfer = (this.transferFunc && provideEvalPar(this.transferFunc, true)) ? this.transferFunc : null,
             get_bin_weight = content => {
                if ((exclude_content >= 0) && (content < exclude_content))
                   return 0;
@@ -650,7 +653,7 @@ class TH3Painter extends THistPainter {
       let pr = Promise.resolve(true), full_draw = true;
 
       if (reason === 'resize') {
-         const res = fp.resize3D();
+         const res = fp.resize3D(true);
          if (res !== 1) {
             full_draw = false;
             if (res)

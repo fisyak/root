@@ -10,14 +10,95 @@
 #include "RConfigure.h"
 #include "RZip.h"
 #include "Bits.h"
-#include "ZipLZMA.h"
-#include "ZipLZ4.h"
-#include "ZipZSTD.h"
+
+// TEMPORARY DUPLICATION OF ZipLZ4.h until header is removed from public interface and can be made fully private
+// Author: Brian Bockelman March 2015
+
+/*************************************************************************
+ * Copyright (C) 1995-2017, Rene Brun and Fons Rademakers.               *
+ * All rights reserved.                                                  *
+ *                                                                       *
+ * For the licensing terms see $ROOTSYS/LICENSE.                         *
+ * For the list of contributors see $ROOTSYS/README/CREDITS.             *
+ *************************************************************************/
+
+#ifndef ROOT_ZipLZ4
+#define ROOT_ZipLZ4
+
+// NOTE: the ROOT compression libraries aren't consistently written in C++; hence the
+// #ifdef's to avoid problems with C code.
+#ifdef __cplusplus
+extern "C" {
+#endif
+void R__zipLZ4(int cxlevel, int *srcsize, const char *src, int *tgtsize, char *tgt, int *irep);
+void R__unzipLZ4(int *srcsize, const unsigned char *src, int *tgtsize, unsigned char *tgt, int *irep);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+
+// TEMPORARY DUPLICATION OF ZipLZMA.h until header is removed from public interface and can be made fully private
+// @(#)root/lzma:$Id$
+// Author: David Dagenhart   May 2011
+
+/*************************************************************************
+ * Copyright (C) 1995-2011, Rene Brun and Fons Rademakers.               *
+ * All rights reserved.                                                  *
+ *                                                                       *
+ * For the licensing terms see $ROOTSYS/LICENSE.                         *
+ * For the list of contributors see $ROOTSYS/README/CREDITS.             *
+ *************************************************************************/
+
+#ifndef ROOT_ZipLZMA
+#define ROOT_ZipLZMA
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void R__zipLZMA(int cxlevel, int *srcsize, const char *src, int *tgtsize, char *tgt, int *irep);
+
+void R__unzipLZMA(int *srcsize, const unsigned char *src, int *tgtsize, unsigned char *tgt, int *irep);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+
+// TEMPORARY DUPLICATION OF ZipZSTD.h until header is removed from public interface and can be made fully private
+// Original Author: Brian Bockelman
+/*************************************************************************
+ * Copyright (C) 1995-2019, Rene Brun and Fons Rademakers.               *
+ * All rights reserved.                                                  *
+ *                                                                       *
+ * For the licensing terms see $ROOTSYS/LICENSE.                         *
+ * For the list of contributors see $ROOTSYS/README/CREDITS.             *
+ *************************************************************************/
+
+#ifndef ROOT_ZipZSTD
+#define ROOT_ZipZSTD
+
+// NOTE: the ROOT compression libraries aren't consistently written in C++; hence the
+// #ifdef's to avoid problems with C code.
+#ifdef __cplusplus
+extern "C" {
+#endif
+void R__zipZSTD(int cxlevel, int *srcsize, const char *src, int *tgtsize, char *tgt, int *irep);
+void R__unzipZSTD(int *srcsize, const unsigned char *src, int *tgtsize, unsigned char *tgt, int *irep);
+#ifdef __cplusplus
+}
+#endif
+
+#endif
+
 
 #include "zlib.h"
 
 #include <cstdio>
 #include <cassert>
+#include <memory>
 
 // The size of the ROOT block framing headers for compression:
 // - 3 bytes to identify the compression algorithm and version.
@@ -115,7 +196,6 @@ void R__zipMultipleAlgorithm(int cxlevel, int *srcsize, const char *src, int *tg
 static void R__zipOld(int cxlevel, int *srcsize, const char *src, int *tgtsize, char *tgt, int *irep)
 {
     int method   = Z_DEFLATED;
-    bits_internal_state state;
     ush att      = (ush)UNKNOWN;
     ush flags    = 0;
     if (cxlevel > 9) cxlevel = 9;
@@ -132,42 +212,49 @@ static void R__zipOld(int cxlevel, int *srcsize, const char *src, int *tgtsize, 
        return;
     }
 
+    auto state = std::make_unique<bits_internal_state>();
+    if (!state) {
+       R__error("fail to allocate bits_internal_state struct");
+       return;
+    }
+
 #ifdef DYN_ALLOC
-    state.R__window = 0;
-    state.R__prev = 0;
+    state->R__window = 0;
+    state->R__prev = 0;
 #endif
 
-    state.in_buf    = src;
-    state.in_size   = (unsigned) (*srcsize);
-    state.in_offset = 0;
+    state->in_buf    = src;
+    state->in_size   = (unsigned) (*srcsize);
+    state->in_offset = 0;
 
-    state.out_buf     = tgt;
-    state.out_size    = (unsigned) (*tgtsize);
-    state.out_offset  = HDRSIZE;
-    state.R__window_size = 0L;
+    state->out_buf     = tgt;
+    state->out_size    = (unsigned) (*tgtsize);
+    state->out_offset  = HDRSIZE;
+    state->R__window_size = 0L;
 
-    if (0 != R__bi_init(&state) ) return;       /* initialize bit routines */
-    state.t_state = R__get_thread_tree_state();
-    if (0 != R__ct_init(state.t_state,&att, &method)) return; /* initialize tree routines */
-    if (0 != R__lm_init(&state, gCompressionLevel, &flags)) return; /* initialize compression */
-    R__Deflate(&state,&state.error_flag);                  /* compress data */
-    if (state.error_flag != 0) return;
+    if (0 != R__bi_init(state.get())) return;       /* initialize bit routines */
+    state->t_state = R__get_thread_tree_state();
+    if (0 != R__ct_init(state->t_state,&att, &method)) return; /* initialize tree routines */
+    if (0 != R__lm_init(state.get(), gCompressionLevel, &flags)) return; /* initialize compression */
+    R__Deflate(state.get(), &(state->error_flag));                  /* compress data */
+    if (state->error_flag != 0) return;
 
     tgt[0] = 'C';               /* Signature 'C'-Chernyaev, 'S'-Smirnov */
     tgt[1] = 'S';
     tgt[2] = (char) method;
 
-    state.out_size  = state.out_offset - HDRSIZE;         /* compressed size */
-    tgt[3] = (char)(state.out_size & 0xff);
-    tgt[4] = (char)((state.out_size >> 8) & 0xff);
-    tgt[5] = (char)((state.out_size >> 16) & 0xff);
+    state->out_size  = state->out_offset - HDRSIZE;         /* compressed size */
+    tgt[3] = (char)(state->out_size & 0xff);
+    tgt[4] = (char)((state->out_size >> 8) & 0xff);
+    tgt[5] = (char)((state->out_size >> 16) & 0xff);
 
-    tgt[6] = (char)(state.in_size & 0xff);         /* decompressed size */
-    tgt[7] = (char)((state.in_size >> 8) & 0xff);
-    tgt[8] = (char)((state.in_size >> 16) & 0xff);
+    tgt[6] = (char)(state->in_size & 0xff);         /* decompressed size */
+    tgt[7] = (char)((state->in_size >> 8) & 0xff);
+    tgt[8] = (char)((state->in_size >> 16) & 0xff);
 
-    *irep     = state.out_offset;
-    return;
+    *irep     = state->out_offset;
+
+    R__lm_free(state.get());
 }
 
 /**

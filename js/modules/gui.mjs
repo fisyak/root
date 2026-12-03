@@ -50,7 +50,7 @@ function readStyleFromURL(url) {
 
    const b = d.get('batch');
    if (b !== undefined) {
-      setBatchMode(d !== 'off');
+      setBatchMode(b !== 'off');
       if (b === 'png')
          internals.batch_png = true;
    }
@@ -257,8 +257,8 @@ function readStyleFromURL(url) {
 
 /** @summary Build main GUI
   * @desc Used in many HTML files to create JSROOT GUI elements
-  * @param {String} gui_element - id of the `<div>` element
-  * @param {String} gui_kind - either 'online', 'nobrowser', 'draw'
+  * @param {string} gui_element - id of the `<div>` element
+  * @param {string} gui_kind - either 'online', 'nobrowser', 'draw'
   * @return {Promise} with {@link HierarchyPainter} instance
   * @example
   * import { buildGUI } from 'https://root.cern/js/latest/modules/gui.mjs';
@@ -297,9 +297,11 @@ async function buildGUI(gui_element, gui_kind = '') {
    if (divsize)
       myDiv.style('position', 'relative').style('width', divsize[0] + 'px').style('height', divsize[1] + 'px');
    else if (!isBatchMode()) {
-      d3_select('html').style('height', '100%');
-      d3_select('body').style('min-height', '100%').style('margin', 0).style('overflow', 'hidden');
-      myDiv.style('position', 'absolute').style('left', 0).style('top', 0).style('bottom', 0).style('right', 0).style('padding', '1px');
+      if (!nb) {
+         d3_select('html').style('height', '100%');
+         d3_select('body').style('min-height', '100%').style('margin', 0).style('overflow', 'hidden');
+      }
+      myDiv.style('position', 'absolute').style('inset', '0px').style('padding', '1px');
    }
    if (canvsize) {
       settings.CanvasWidth = canvsize[0];
@@ -334,7 +336,9 @@ async function buildGUI(gui_element, gui_kind = '') {
       if (d.has('websocket'))
          opt += ';websocket';
       return hpainter.display('', opt);
-   }).then(() => hpainter);
+   }).then(() => {
+      return hpainter;
+   });
 }
 
 export { buildGUI, internals, readStyleFromURL, HierarchyPainter, createMenu, closeMenu };

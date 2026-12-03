@@ -24,8 +24,7 @@ TObject's bits can be used as flags, bits 0 - 13 and 24-31 are
 reserved as  global bits while bits 14 - 23 can be used in different
 class hierarchies (watch out for overlaps).
 
-\Note
-   Class inheriting directly or indirectly from TObject should not use
+   Note: Class inheriting directly or indirectly from TObject should not use
    `= default` for any of the constructors.
    The default implementation for a constructor can sometime do 'more' than we
    expect (and still being standard compliant).  On some platforms it will reset
@@ -37,20 +36,6 @@ class hierarchies (watch out for overlaps).
    that the object was allocated on the heap).
 */
 
-#include <cstring>
-#if !defined(WIN32) && !defined(__MWERKS__) && !defined(R__SOLARIS)
-#include <strings.h>
-#endif
-#include <cstdlib>
-#include <cstdio>
-#include <sstream>
-#include <fstream>
-#include <iostream>
-#include <iomanip>
-#include <limits>
-
-#include "Varargs.h"
-#include "snprintf.h"
 #include "TObject.h"
 #include "TBuffer.h"
 #include "TClass.h"
@@ -65,13 +50,29 @@ class hierarchies (watch out for overlaps).
 #include "TRefTable.h"
 #include "TProcessID.h"
 
+#include <cstring>
+#if !defined(WIN32) && !defined(__MWERKS__) && !defined(R__SOLARIS)
+#include <strings.h>
+#endif
+
+#include <cstdarg>
+#include <cstdlib>
+#include <cstdio>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+
 Longptr_t TObject::fgDtorOnly   = 0;
 Bool_t    TObject::fgObjectStat = kTRUE;
 
 #if defined(__clang__) || defined(__GNUC__)
 #define ATTRIBUTE_NO_SANITIZE_ADDRESS __attribute__((no_sanitize_address))
+#define ATTRIBUTE_NO_SANITIZE_THREAD __attribute__((no_sanitize_thread))
 #else
 #define ATTRIBUTE_NO_SANITIZE_ADDRESS
+#define ATTRIBUTE_NO_SANITIZE_THREAD
 #endif
 
 namespace ROOT {
@@ -85,6 +86,7 @@ namespace Internal {
 // delete, we can still use it to detect the cases where the destructor was called.
 
 ATTRIBUTE_NO_SANITIZE_ADDRESS
+ATTRIBUTE_NO_SANITIZE_THREAD
 bool DeleteChangesMemoryImpl()
 {
    static constexpr UInt_t kGoldenUUID = 0x00000021;
@@ -871,7 +873,6 @@ void TObject::SetDrawOption(Option_t *option)
       return;
 
    TListIter next(gPad->GetListOfPrimitives());
-   delete gPad->FindObject("Tframe");
    while (auto obj = next())
       if (obj == this) {
          next.SetOption(option);
@@ -1066,11 +1067,11 @@ void TObject::DoError(int level, const char *location, const char *fmt, va_list 
 /// Issue info message. Use "location" to specify the method where the
 /// warning occurred. Accepts standard printf formatting arguments.
 
-void TObject::Info(const char *location, const char *va_(fmt), ...) const
+void TObject::Info(const char *location, const char *fmt, ...) const
 {
    va_list ap;
-   va_start(ap, va_(fmt));
-   DoError(kInfo, location, va_(fmt), ap);
+   va_start(ap, fmt);
+   DoError(kInfo, location, fmt, ap);
    va_end(ap);
 }
 
@@ -1078,11 +1079,11 @@ void TObject::Info(const char *location, const char *va_(fmt), ...) const
 /// Issue warning message. Use "location" to specify the method where the
 /// warning occurred. Accepts standard printf formatting arguments.
 
-void TObject::Warning(const char *location, const char *va_(fmt), ...) const
+void TObject::Warning(const char *location, const char *fmt, ...) const
 {
    va_list ap;
-   va_start(ap, va_(fmt));
-   DoError(kWarning, location, va_(fmt), ap);
+   va_start(ap, fmt);
+   DoError(kWarning, location, fmt, ap);
    va_end(ap);
    if (TROOT::Initialized())
       gROOT->Message(1001, this);
@@ -1092,11 +1093,11 @@ void TObject::Warning(const char *location, const char *va_(fmt), ...) const
 /// Issue error message. Use "location" to specify the method where the
 /// error occurred. Accepts standard printf formatting arguments.
 
-void TObject::Error(const char *location, const char *va_(fmt), ...) const
+void TObject::Error(const char *location, const char *fmt, ...) const
 {
    va_list ap;
-   va_start(ap, va_(fmt));
-   DoError(kError, location, va_(fmt), ap);
+   va_start(ap, fmt);
+   DoError(kError, location, fmt, ap);
    va_end(ap);
    if (TROOT::Initialized())
       gROOT->Message(1002, this);
@@ -1106,11 +1107,11 @@ void TObject::Error(const char *location, const char *va_(fmt), ...) const
 /// Issue system error message. Use "location" to specify the method where
 /// the system error occurred. Accepts standard printf formatting arguments.
 
-void TObject::SysError(const char *location, const char *va_(fmt), ...) const
+void TObject::SysError(const char *location, const char *fmt, ...) const
 {
    va_list ap;
-   va_start(ap, va_(fmt));
-   DoError(kSysError, location, va_(fmt), ap);
+   va_start(ap, fmt);
+   DoError(kSysError, location, fmt, ap);
    va_end(ap);
    if (TROOT::Initialized())
       gROOT->Message(1003, this);
@@ -1120,11 +1121,11 @@ void TObject::SysError(const char *location, const char *va_(fmt), ...) const
 /// Issue fatal error message. Use "location" to specify the method where the
 /// fatal error occurred. Accepts standard printf formatting arguments.
 
-void TObject::Fatal(const char *location, const char *va_(fmt), ...) const
+void TObject::Fatal(const char *location, const char *fmt, ...) const
 {
    va_list ap;
-   va_start(ap, va_(fmt));
-   DoError(kFatal, location, va_(fmt), ap);
+   va_start(ap, fmt);
+   DoError(kFatal, location, fmt, ap);
    va_end(ap);
    if (TROOT::Initialized())
       gROOT->Message(1004, this);

@@ -41,7 +41,7 @@
 #pragma GCC diagnostic ignored "-Woverloaded-virtual"
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
-#include "lexertk.hpp"
+#include "exprtk.hpp"
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -86,7 +86,7 @@ std::pair<ColumnNames_t, ColumnNames_t> FindUsedColsAndAliases(const std::string
                                                                const ROOT::Internal::RDF::RColumnRegister &colRegister,
                                                                const ColumnNames_t &dataSourceColNames)
 {
-   lexertk::generator tokens;
+   exprtk::lexer::generator tokens;
    const auto tokensOk = tokens.process(expr);
    if (!tokensOk) {
       const auto msg = "Failed to tokenize expression:\n" + expr + "\n\nMake sure it is valid C++.";
@@ -98,12 +98,18 @@ std::pair<ColumnNames_t, ColumnNames_t> FindUsedColsAndAliases(const std::string
 
    // iterate over tokens in expression and fill usedCols and usedAliases
    const auto nTokens = tokens.size();
-   const auto kSymbol = lexertk::token::e_symbol;
+   const auto kSymbol = exprtk::lexer::token::e_symbol;
    for (auto i = 0u; i < nTokens; ++i) {
       const auto &tok = tokens[i];
-      // lexertk classifies '&' as e_symbol for some reason
+      // exprtk::lexer classifies '&' as e_symbol for some reason
       if (tok.type != kSymbol || tok.value == "&" || tok.value == "|") {
          // token is not a potential variable name, skip it
+         continue;
+      }
+      // Skip symbols that are member accesses (obj.method) — they are not column references.
+      // exprtk::lexer does not produce dot-prefixed tokens, so the token immediately before a method
+      // name is always the literal "." token when it is a member access.
+      if (i > 0 && tokens[i - 1].value == ".") {
          continue;
       }
 
@@ -159,7 +165,7 @@ TString ResolveAliases(const TString &expr, const ColumnNames_t &usedAliases,
 
    for (const auto &alias : usedAliases) {
       const auto &col = colRegister.ResolveAlias(alias);
-      TPRegexp replacer("\\b" + EscapeDots(alias) + "\\b");
+      TPRegexp replacer("(?<!\\.)\\b" + EscapeDots(alias) + "\\b");
       replacer.Substitute(out, col.data(), "g");
    }
 
@@ -171,10 +177,21 @@ ParsedExpression ParseRDFExpression(std::string_view expr, const ROOT::Internal:
 {
    // transform `#var` into `R_rdf_sizeof_var`
    TString preProcessedExpr(expr);
-   // match #varname at beginning of the sentence or after not-a-word, but exclude preprocessor directives like #ifdef
+   // regex explanation:
+   // #
+   //     - matches the literal character #
+   // (?!(ifdef|ifndef|if|else|elif|endif|pragma|define|undef|include|line))
+   //     - negative lookahead (i.e. don't match these  occurrences) to exclude preprocessor directives e.g. #ifdef
+   // ([a-zA-Z_][a-zA-Z0-9_]*)
+   //     - match characters that make up the variable name after the #
+   // (?=(?:[^"]*"[^"]*")*[^"]*$)
+   //     - positive lookahead (i.e. match these occurrences) checking that there is always an even number of quotes
+   //       *after* the matched character sequence, using the non-capturing group (?:[^"]*"[^"]*"). We leverage the
+   //       fact that for any character sequence to be within quotes there must be an odd number of quotes after the
+   //       sequence and before the end of the line.
    TPRegexp colSizeReplacer(
-      "(^|\\W)#(?!(ifdef|ifndef|if|else|elif|endif|pragma|define|undef|include|line))([a-zA-Z_][a-zA-Z0-9_]*)");
-   colSizeReplacer.Substitute(preProcessedExpr, "$1R_rdf_sizeof_$3", "g");
+      R"REGEX(#(?!(ifdef|ifndef|if|else|elif|endif|pragma|define|undef|include|line))([a-zA-Z_][a-zA-Z0-9_]*)(?=(?:[^"]*"[^"]*")*[^"]*$))REGEX");
+   colSizeReplacer.Substitute(preProcessedExpr, "R_rdf_sizeof_$2", "g");
 
    ColumnNames_t usedCols;
    ColumnNames_t usedAliases;
@@ -200,7 +217,7 @@ ParsedExpression ParseRDFExpression(std::string_view expr, const ROOT::Internal:
              [](const std::string &a, const std::string &b) { return a.size() > b.size(); });
    for (const auto &col : usedCols) {
       const auto varIdx = std::distance(usedCols.begin(), std::find(usedCols.begin(), usedCols.end(), col));
-      TPRegexp replacer("\\b" + EscapeDots(col) + "\\b");
+      TPRegexp replacer("(?<!\\.)\\b" + EscapeDots(col) + "\\b");
       replacer.Substitute(exprWithVars, varNames[varIdx], "g");
    }
 
@@ -436,7 +453,7 @@ void CheckValidCppVarName(std::string_view var, const std::string &where)
          isValid = false;
 
    if (!isValid) {
-      const auto objName = where == "Define" ? "column" : "variation";
+      const auto objName = where == "Define" ? "column" : (where == "Alias" ? "alias" : "variation");
       const auto error = "RDataFrame::" + where + ": cannot define " + objName + " \"" + std::string(var) +
                          "\". Not a valid C++ variable name.";
       throw std::runtime_error(error);

@@ -1,6 +1,5 @@
 // @(#)root/metautils:$Id$
 /// \file TClassEdit.cxx
-/// \ingroup Base
 /// \author Victor Perev
 /// \author Philippe Canal
 /// \date 04/10/2003
@@ -13,13 +12,15 @@
  * For the list of contributors see $ROOTSYS/README/CREDITS.             *
  *************************************************************************/
 
+#include "TClassEdit.h"
+#include "TSpinLockGuard.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cassert>
 #include <cstring>
-#include "TClassEdit.h"
 #include <cctype>
-#include "Rstrstream.h"
+#include <sstream>
 #include <set>
 #include <stack>
 // for shared_ptr
@@ -27,8 +28,6 @@
 #include <string_view>
 #include <algorithm>
 #include <string>
-
-#include "TSpinLockGuard.h"
 
 using std::string, std::string_view, std::vector, std::set;
 
@@ -1108,7 +1107,8 @@ int TClassEdit::GetSplit(const char *type, vector<string>& output, int &nestedLo
       size_t prefix_offset = 0;
 
       if (full.compare(prefix_offset, 6, "const ") == 0) {
-         prefix_offset += isConst = true;
+         isConst = true;
+         prefix_offset += 6;
       }
       if (full.compare(prefix_offset, 5, "std::") == 0) {
          prefix_offset += 5;
@@ -1304,9 +1304,16 @@ string TClassEdit::CleanType(const char *typeDesc, int mode, const char **tail)
    const char* c;
 
    for(c=typeDesc;*c;c++) {
-      if (c[0]==' ') {
+      if (std::isspace(c[0])) {
          if (kbl)       continue;
          if (!isalnum(c[ 1]) && c[ 1] !='_')    continue;
+         if (c[0] != ' ') {
+            // Significant whitespace other than ' ' (e.g. \n in a multi-line
+            // class name from a selection XML) is replaced by a plain space.
+            result += ' ';
+            kbl = 1;
+            continue;
+         }
       }
       if (kbl && (mode>=2 || parensStack.empty())) { //remove "const' etc...
          int done = 0;

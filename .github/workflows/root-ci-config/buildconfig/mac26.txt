@@ -1,5 +1,6 @@
 CMAKE_CXX_STANDARD=23
 builtin_cfitsio=ON
+builtin_civetweb=ON
 builtin_fftw3=ON
 builtin_freetype=ON
 builtin_ftgl=ON
@@ -21,6 +22,4 @@ check_connection=ON
 cocoa=ON
 davix=OFF
 minuit2_omp=OFF
-r=OFF
-tmva-sofie=OFF
 x11=OFF

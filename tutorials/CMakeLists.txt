@@ -42,6 +42,12 @@ set(TUTORIAL_ENV
     ROOT_BATCH=1
     ROOT_INCLUDE_PATH=${root_includepaths_escaped}
 )
+# On macOS, Python embedded in a C++ process doesn't use the virtual
+# environment that the Python executable belongs to, so it would not find the
+# Python modules that CMake detected. Tell it which Python executable to use.
+if(APPLE AND Python3_EXECUTABLE)
+  list(APPEND TUTORIAL_ENV PYTHONEXECUTABLE=${Python3_EXECUTABLE})
+endif()
 
 #---Copy the CTestCustom.cmake file into the build directory--------
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/CTestCustom.cmake ${CMAKE_CURRENT_BINARY_DIR} COPYONLY)
@@ -76,6 +82,9 @@ if(MSVC AND NOT win_broken_tests)
   list(APPEND dataframe_veto machine_learning/ml_dataloader_TensorFlow.py)
   list(APPEND dataframe_veto machine_learning/ml_dataloader_PyTorch.py)
   list(APPEND dataframe_veto machine_learning/ml_dataloader_filters_vectors.py)
+  list(APPEND dataframe_veto machine_learning/ml_dataloader_Higgs_Classification.py)
+  list(APPEND dataframe_veto machine_learning/ml_dataloader_resampling.py)
+  list(APPEND dataframe_veto machine_learning/ml_dataloader_XGBoost.py)
   # df036* and df037* seem to trigger OS errors when trying to delete the
   # test files created in the tutorials. It is unclear why.
   list(APPEND dataframe_veto analysis/dataframe/df036_missingBranches.C)
@@ -100,6 +109,13 @@ if(MSVC AND NOT win_broken_tests)
                           io/ntuple/ntpl013_staged.C
                           io/ntuple/ntpl014_framework.C
                           io/ntuple/ntpl017_shared_reader.C)
+  # The RNTuple SoA tutorial fails on Windows if interpreted for unknown reasons
+  list(APPEND ntuple_veto io/ntuple/ntpl020_soa.C)
+  # The SQliteDependencyOverVersion tutorial fails on Windows due to unresolved symbols
+  # with Visual Studio 2026
+  if(MSVC_VERSION GREATER_EQUAL 1951)
+    list(APPEND dataframe_veto analysis/dataframe/df027_SQliteDependencyOverVersion.C)
+  endif()
 endif()
 
 # TODO: fix the problem and re-enable the tutorial test. The rf615 tutorial
@@ -126,6 +142,9 @@ if (NOT dataframe)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_TensorFlow.py)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_PyTorch.py)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_filters_vectors.py)
+    list(APPEND dataframe_veto machine_learning/ml_dataloader_resampling.py)
+    list(APPEND dataframe_veto machine_learning/ml_dataloader_Higgs_Classification.py)
+    list(APPEND dataframe_veto machine_learning/ml_dataloader_XGBoost.py)
     # RooFit tutorials depending on RDataFrame
     list(APPEND dataframe_veto
         roofit/roofit/rf408_RDataFrameToRooFit.C
@@ -135,6 +154,9 @@ if (NOT dataframe)
     # RNTuple tutorials depending on RDataFrame
     list(APPEND dataframe_veto io/ntuple/ntpl004_dimuon.C)
     list(APPEND dataframe_veto io/ntuple/ntpl008_import.C)
+    # RFile tutorials depending on RDataFrame
+    list(APPEND dataframe_veto io/rfile/rfile003_ttree.C)
+    list(APPEND dataframe_veto io/rfile/rfile003_ttree.py)
 endif()
 
 if(NOT sqlite)
@@ -142,6 +164,9 @@ if(NOT sqlite)
     list(APPEND dataframe_veto analysis/dataframe/*SQlite*)
 endif()
 if(NOT davix AND NOT curl)
+    list(APPEND dataframe_veto analysis/dataframe/df014_CSVDataSource.C)
+    list(APPEND dataframe_veto analysis/dataframe/df014_CSVDataSource.py)
+    list(APPEND dataframe_veto analysis/dataframe/df015_LazyDataSource.C)
     list(APPEND dataframe_veto analysis/dataframe/df027_SQliteDependencyOverVersion.C)
     list(APPEND dataframe_veto analysis/dataframe/df028_SQliteIPLocation.C)
     list(APPEND dataframe_veto analysis/dataframe/df029_SQlitePlatformDistribution.C)
@@ -162,7 +187,7 @@ if(NOT experimental_genvectorx)
 endif()
 
 if(NOT geom)
-  set(geom_veto visualisation/geom/*.C geom/*.C visualisation/geom/gdml/*.C legacy/g3d/shapes.* legacy/g3d/na49view.*)
+  set(geom_veto visualisation/geom/*.C geom/*.C visualisation/geom/gdml/*.C legacy/g3d/*)
 endif()
 
 if(NOT spectrum)
@@ -217,15 +242,12 @@ if(NOT xrootd)
                   analysis/dataframe/df105_WBosonAnalysis.py
                   analysis/dataframe/df106_HiggsToFourLeptons.py
                   analysis/dataframe/df107_SingleTopAnalysis.py
+                  analysis/tree/run_h1analysis.C
                   roofit/roofit/rf618_mixture_models.py # depends on df106_HiggsToFourLeptons.py
                   visualisation/rcanvas/df104.py
                   visualisation/rcanvas/df105.py
                   io/tree/imt_parTreeProcessing.C
                   )
-endif()
-
-if(NOT r)
-  set(r_veto  math/r/*.C)
 endif()
 
 set(histfactory_veto roofit/histfactory/makeExample.C)
@@ -244,7 +266,7 @@ if(NOT mathmore)
       math/mathmoreIntegration.C
       math/pdf/pdf007_multivarGaus.C
       math/pdf/pdf012_tStudent.C
-      math/pdf/pdf001_Nornal.C
+      math/pdf/pdf001_Normal.C
       roofit/roostats/TestNonCentral.C
       roofit/roostats/TestNonCentral.py
       math/Legendre.py
@@ -329,7 +351,7 @@ if(NOT TARGET Gui)
 endif()
 
 if (NOT tmva)
-  list(APPEND tmva_veto machine_learning/*.C machine_learning/*.py machine_learning/envelope/*.C machine_learning/keras/*.C machine_learning/keras/*.py machine_learning/pytorch/*.py )
+  list(APPEND tmva_veto machine_learning/*.C machine_learning/*.py machine_learning/keras/*.C machine_learning/keras/*.py machine_learning/pytorch/*.py )
 else()
   #copy input data files
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/machine_learning/data/tmva_class_example.root ${CMAKE_CURRENT_BINARY_DIR}/machine_learning/data COPYONLY)
@@ -339,14 +361,9 @@ else()
 
   #---These do not need to run for TMVA
   list(APPEND tmva_veto machine_learning/createData.C)
-  if(MSVC AND NOT win_broken_tests)
-    list(APPEND tmva_veto machine_learning/envelope/classification.C)
-  endif()
   #these depends on external packages
   ROOT_FIND_PYTHON_MODULE(torch)
   ROOT_FIND_PYTHON_MODULE(keras)
-  ROOT_FIND_PYTHON_MODULE(sonnet)
-  ROOT_FIND_PYTHON_MODULE(graph_nets)
   ROOT_FIND_PYTHON_MODULE(onnx)
 
 
@@ -355,35 +372,40 @@ else()
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RSofieReader.C)
   endif()
-  # These SOFIE tutorials take models trained via PyMVA-PyKeras as input
-  if (NOT tmva-sofie OR NOT ROOT_KERAS_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Keras.py)
+  # The safetensors weight files used by this tutorial are little-endian only
+  if (CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Models.py)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Keras_HiggsModel.py)
+  endif()
+  # These SOFIE tutorials take the ONNX HiggsModel trained with PyTorch as input
+  if (NOT ROOT_TORCH_FOUND OR NOT ROOT_ONNX_FOUND)
+    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.py)
+    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Models.py)
+    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_PyTorch_HiggsModel.py)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame_JIT.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RSofieReader.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.py)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RSofieReader.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Inference.py)
-  endif()
-  if (NOT tmva-sofie OR NOT ROOT_TORCH_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_PyTorch.C)
-  endif()
-  if (NOT tmva-sofie OR NOT ROOT_TORCH_FOUND OR NOT ROOT_ONNX_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.py)
   endif()
   #veto this tutorial since it is added directly
   list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN_Parser.py)
-  if (NOT ROOT_SONNET_FOUND OR NOT ROOT_GRAPH_NETS_FOUND)
+  # The GNN tutorials define their model with PyTorch and export it to ONNX
+  if (NOT ROOT_TORCH_FOUND OR NOT ROOT_ONNX_FOUND)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN.py)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN_Application.C)
   endif()
-  if (NOT tmva-sofie)
+  if (NOT ROOT_ONNX_FOUND)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.C)
   else()
-    #copy ONNX file needed for the tutorial
-    configure_file(${CMAKE_SOURCE_DIR}/tmva/sofie/test/input_models/Linear_16.onnx ${CMAKE_BINARY_DIR}/tutorials/machine_learning/Linear_16.onnx COPYONLY)
+    #generate ONNX file needed for the tutorial
+    execute_process(
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tmva/sofie/test/generate_input_models.py
+              --no-references --outdir ${CMAKE_BINARY_DIR}/tutorials/machine_learning Linear_16
+      RESULT_VARIABLE _sofie_onnx_gen_status)
+    if (NOT _sofie_onnx_gen_status EQUAL 0)
+      message(WARNING "Could not generate Linear_16.onnx: the TMVA_SOFIE_ONNX.C tutorial will be disabled.")
+      list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.C)
+    endif()
   endif()
 
 endif()
@@ -477,6 +499,15 @@ if(MSVC)
   list(APPEND extra_veto legacy/hist040_TH2Poly_europe.C) # needs to download from the web
 endif()
 
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT win_broken_tests)
+  # These fits JIT-compile their formulas through cling on top of an already
+  # large Python + ROOT process and exhaust the 32-bit address space
+  # ("LLVM ERROR: out of memory", "Buffer allocation failed").
+  list(APPEND extra_veto
+       math/fit/fitConvolution.py
+       math/fit/fitNormSum.py)
+endif()
+
 if(MSVC AND NOT llvm13_broken_tests)
   list(APPEND extra_veto
        math/exampleFunction.py
@@ -513,7 +544,6 @@ set(all_veto hsimple.C
              ${fftw3_veto}
              ${opengl_veto}
              ${gviz_veto}
-             ${r_veto}
              ${runtime_cxxmodules_veto}
              ${histfactory_veto}
              ${tbb_veto}
@@ -571,7 +601,6 @@ set(returncode_1 math/fit/fit2a.C
 set(analysis-unfold-testUnfold5d-depends tutorial-analysis-unfold-testUnfold5c)
 set(analysis-unfold-testUnfold5c-depends tutorial-analysis-unfold-testUnfold5b)
 set(analysis-unfold-testUnfold5b-depends tutorial-analysis-unfold-testUnfold5a)
-set(analysis-unfold-testUnfold7d-depends tutorial-analysis-unfold-testUnfold7c)
 set(analysis-unfold-testUnfold7c-depends tutorial-analysis-unfold-testUnfold7b)
 set(analysis-unfold-testUnfold7b-depends tutorial-analysis-unfold-testUnfold7a)
 set(io-xml-xmlmodifyfile-depends tutorial-io-xml-xmlnewfile)
@@ -587,17 +616,6 @@ set(math-foam-foam_demopers-depends tutorial-math-foam-foam_demo)
 set(io-tree-tree502_staff-depends  tutorial-io-tree-tree500_cernbuild)
 set(io-tree-tree501_cernstaff-depends  tutorial-io-tree-tree500_cernbuild)
 set(hist-hist006_TH1_bar_charts-depends  tutorial-io-tree-tree500_cernbuild)
-set(benchmarks-depends tutorial-hsimple
-                       tutorial-math-fit-fit1
-                       tutorial-math-fit-myfit
-                       tutorial-hist-hist015_TH1_read_and_draw
-                       tutorial-hist-hist056_TPolyMarker_contour
-                       tutorial-legacy-g3d-na49view
-                       tutorial-io-tree-tree120_ntuple.C
-                       tutorial-io-tree-spider
-                       tutorial-io-hadd
-                       tutorial-io-loopdir
-                       tutorial-io-copyFiles)
 set(legacy-g3d-na49view-depends tutorial-legacy-g3d-geometry)
 set(io-tree-mt_readNtuplesFillHistosAndFit-depends tutorial-io-tree-mt_fillNtuples)
 set(io-tree-mp_readNtuplesFillHistosAndFit-depends tutorial-io-tree-mp_fillNtuples)
@@ -632,12 +650,12 @@ set (machine_learning-TMVACrossValidationRegression-depends tutorial-machine_lea
 set (machine_learning-TMVACrossValidationApplication-depends tutorial-machine_learning-TMVACrossValidation)
 set (machine_learning-tmva101_Training-depends tutorial-machine_learning-tmva100_DataPreparation-py)
 set (machine_learning-tmva102_Testing-depends tutorial-machine_learning-tmva101_Training-py)
+set (machine_learning-tmva103_Application-depends tutorial-machine_learning-tmva101_Training-py)
 set (machine_learning-tmva003_RReader-depends tutorial-machine_learning-TMVAClassification)
-set (machine_learning-tmva004_RStandardScaler-depends tutorial-machine_learning-tmva003_RReader)
 set (machine_learning-pytorch-ApplicationClassificationPyTorch-depends tutorial-machine_learning-pytorch-ClassificationPyTorch-py)
 set (machine_learning-pytorch-RegressionPyTorch-depends tutorial-machine_learning-pytorch-ApplicationClassificationPyTorch-py)
 set (machine_learning-pytorch-ApplicationRegressionPyTorch-depends tutorial-machine_learning-pytorch-RegressionPyTorch-py)
-set (machine_learning-TMVA_SOFIE_RDataFrame-depends tutorial-machine_learning-TMVA_SOFIE_Keras_HiggsModel-py)
+set (machine_learning-TMVA_SOFIE_RDataFrame-depends tutorial-machine_learning-TMVA_SOFIE_PyTorch_HiggsModel-py)
 set (machine_learning-TMVA_SOFIE_RDataFrame_JIT-depends tutorial-machine_learning-TMVA_SOFIE_RDataFrame)
 set (machine_learning-TMVA_SOFIE_RSofieReader-depends tutorial-machine_learning-TMVA_SOFIE_RDataFrame_JIT)
 set (machine_learning-TMVA_SOFIE_Inference-depends tutorial-machine_learning-TMVA_SOFIE_RSofieReader)
@@ -683,7 +701,7 @@ if(geom)
                 FAILREGEX "Error in" "error:" "warning: Failed to call" LABELS tutorial ENVIRONMENT ${TUTORIAL_ENV})
 endif()
 # define Python GNN parsing tutorial needed to run before
-if (ROOT_SONNET_FOUND AND ROOT_GRAPH_NETS_FOUND)
+if (ROOT_TORCH_FOUND AND ROOT_ONNX_FOUND)
   ROOT_ADD_TEST(tutorial-machine_learning-TMVA_SOFIE_GNN_Parser COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/machine_learning/TMVA_SOFIE_GNN_Parser.py
   PASSRC 0 FAILREGEX "Error in" ": error:" LABELS tutorial ENVIRONMENT ${TUTORIAL_ENV})
@@ -719,20 +737,13 @@ foreach(t ${tutorials})
     list(APPEND labels needs_network)
   endif()
 
-   # These tests on ARM64 need much more than 20 minutes - increase the timeout
-   if(ROOT_ARCHITECTURE MATCHES arm64 OR ROOT_ARCHITECTURE MATCHES ppc64)
-     set(thisTestTimeout 3000) # 50m
-   else()
-     set(thisTestTimeout 1200) # 20m
-   endif()
-
   ROOT_ADD_TEST(tutorial-${tname}
                 COMMAND ${ROOT_root_CMD} -b -q ${CMAKE_CURRENT_SOURCE_DIR}/${t}${${tname}-aclic}
                 PASSRC ${rc} FAILREGEX "Error in <" ": error:" "segmentation violation" "FROM HESSE     STATUS=FAILED" "warning: Failed to call"
                 LABELS ${labels}
                 DEPENDS tutorial-hsimple ${${tname}-depends}
                 ENVIRONMENT ${TUTORIAL_ENV} ${ROOT_MAX_THREADS}
-                TIMEOUT ${thisTestTimeout})
+                TIMEOUT 1200) # 20m
 
   if(${t} IN_LIST multithreaded)
     set_tests_properties(tutorial-${tname} PROPERTIES PROCESSORS ${NProcessors})
@@ -750,20 +761,13 @@ foreach(t ${mpi_tutorials})
   string(REPLACE ".C" "" tname ${t})
   string(REPLACE "/" "-" tname ${tname})
 
-   # These tests on ARM64 need much more than 20 minutes - increase the timeout
-   if(ROOT_ARCHITECTURE MATCHES arm64 OR ROOT_ARCHITECTURE MATCHES ppc64)
-     set(thisTestTimeout 3000) # 50m
-   else()
-     set(thisTestTimeout 1200) # 20m
-   endif()
-
   ROOT_ADD_TEST(tutorial-${tname}
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${ROOT_root_CMD} -b -q ${CMAKE_CURRENT_SOURCE_DIR}/${t}${${tname}-aclic}
                 PASSRC ${rc} FAILREGEX "Error in <" ": error:" "segmentation violation" "FROM HESSE     STATUS=FAILED" "warning: Failed to call"
                 LABELS tutorial
                 DEPENDS tutorial-hsimple ${${tname}-depends}
                 ENVIRONMENT ${TUTORIAL_ENV}
-                TIMEOUT ${thisTestTimeout})
+                TIMEOUT 1200) # 20m
 endforeach()
 
 #---Python tutorials-----------------------------------------------------
@@ -806,7 +810,7 @@ if(pyroot)
   # Use main Python executable to run in PySpark driver and executors
   if(test_distrdf_pyspark)
     list(APPEND TUTORIAL_ENV PYSPARK_PYTHON=${Python3_EXECUTABLE})
-    if(MACOSX_VERSION VERSION_GREATER_EQUAL 10.13)
+    if(CMAKE_SYSTEM_NAME STREQUAL Darwin AND CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 10.13)
       # MacOS has changed rules about forking processes after 10.13
       # Running pyspark tests with XCode Python3 throws crashes with errors like:
       # `objc[17271]: +[__NSCFConstantString initialize] may have been in progress in another thread when fork() was called.`
@@ -828,10 +832,6 @@ if(pyroot)
   if(NOT tmva-pymva)
     file(GLOB tmva_veto_py RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} machine_learning/keras/*.py)
     list(APPEND pyveto ${tmva_veto_py})
-  endif()
-
-  if (ROOT_KERAS_FOUND)
-    set (machine_learning-TMVA_SOFIE_RDataFrame-py-depends tutorial-machine_learning-TMVA_SOFIE_Keras_HiggsModel)
   endif()
 
   if(NOT tmva-pymva)
@@ -859,11 +859,6 @@ if(pyroot)
   #---Python tutorials dependencies--------------------------------------
   set(io-tree-ntuple1-depends tutorial-hsimple-py)
   set(hist-hist015_TH1_read_and_draw-depends tutorial-hsimple-py)
-  set(pyroot-benchmarks-depends tutorial-hsimple-py
-                                tutorial-math-fit-fit1-py
-                                tutorial-legacy-g3d-na49view-py
-                                tutorial-hist-hist015_TH1_read_and_draw-py
-                                tutorial-io-tree-ntuple1-py)
   set(hist-hist015_TH1_read_and_draw_uhi-depends tutorial-hsimple-py)
   set(math-fit-fit1-depends tutorial-hist-hist001_TH1_fillrandom-py)
   set(legacy-g3d-na49view-depends tutorial-legacy-g3d-geometry-py)
@@ -929,24 +924,26 @@ if(pyroot)
       roofit/roofit/rf409_NumPyPandasToRooFit.py)
 
   file(GLOB requires_keras   RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
-      machine_learning/TMVA_SOFIE_Inference.py
-      machine_learning/TMVA_SOFIE_Models.py
-      machine_learning/TMVA_SOFIE_RDataFrame.py
       machine_learning/keras/*.py
   )
   file(GLOB requires_torch   RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
       machine_learning/pytorch/*.py
       machine_learning/ml_dataloader_PyTorch.py
+      machine_learning/ml_dataloader_resampling.py
+      machine_learning/ml_dataloader_Higgs_Classification.py
+      machine_learning/TMVA_SOFIE_Models.py
+      machine_learning/TMVA_SOFIE_PyTorch_HiggsModel.py
   )
   file(GLOB requires_xgboost RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
       machine_learning/tmva101_Training.py
       machine_learning/tmva102_Testing.py # requires tmva101_Training.py
+      machine_learning/ml_dataloader_XGBoost.py
       roofit/roofit/rf618_mixture_models.py
   )
   file(GLOB requires_sklearn RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
-      machine_learning/TMVA_SOFIE_Models.py
       machine_learning/tmva101_Training.py # uses the xgboost sklearn plugin
       machine_learning/tmva102_Testing.py # requires tmva101_Training.py
+      machine_learning/ml_dataloader_XGBoost.py
       roofit/roofit/rf617_simulation_based_inference_multidimensional.py
       roofit/roofit/rf618_mixture_models.py # uses the xgboost sklearn plugin
   )

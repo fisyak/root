@@ -27,7 +27,6 @@ set(BASE_HEADERS
   Byteswap.h
   KeySymbols.h
   MessageTypes.h
-  Riostream.h
   Rtypes.h
   TApplication.h
   TAtt3D.h
@@ -99,7 +98,6 @@ set(BASE_HEADERS
   TUrl.h
   TUUID.h
   TVersionCheck.h
-  TVirtualAuth.h
   TVirtualFFT.h
   TVirtualGL.h
   TVirtualMonitoring.h
@@ -224,6 +222,7 @@ endif()
 target_include_directories(Core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/inc>
 )
+target_include_directories(Core PRIVATE ${CMAKE_SOURCE_DIR}/core/utils/inc)
 
 if(ROOT_NEED_STDCXXFS)
     target_link_libraries(Core PRIVATE stdc++fs)

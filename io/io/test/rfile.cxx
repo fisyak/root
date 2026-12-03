@@ -18,10 +18,10 @@
 
 #include "RFileTestIncludes.hxx"
 
-using ROOT::Experimental::RFile;
+using ROOT::RFile;
 using ROOT::TestSupport::FileRaii;
 
-static std::string JoinKeyNames(const ROOT::Experimental::RFileKeyIterable &iterable)
+static std::string JoinKeyNames(const ROOT::RFileKeyIterable &iterable)
 {
    auto beg = iterable.begin();
    if (beg == iterable.end())
@@ -32,7 +32,7 @@ static std::string JoinKeyNames(const ROOT::Experimental::RFileKeyIterable &iter
 
 TEST(RFile, DecomposePath)
 {
-   using ROOT::Experimental::Detail::DecomposePath;
+   using ROOT::Detail::DecomposePath;
 
    auto Pair = [](std::string_view a, std::string_view b) { return std::make_pair(a, b); };
 
@@ -69,11 +69,38 @@ TEST(RFile, Open)
    EXPECT_FALSE(file->Get<TH1F>("hist"));
    EXPECT_TRUE(file->Get<TH1>("hist"));
 
-   // We do NOT want to globally register RFiles ever.
-   EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 0);
+   std::string foo = "foo";
+   EXPECT_THROW(file->Put("foo", foo), ROOT::RException);
+
+   EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 1);
+}
+
+TEST(RFile, OpenWithoutGlobalRegistration)
+{
+   FileRaii fileGuard("test_rfile_read.root");
+
+   // Create a root file to open
+   {
+      auto tfile = std::unique_ptr<TFile>(TFile::Open(fileGuard.GetPath().c_str(), "RECREATE"));
+      TH1D hist("hist", "", 100, -10, 10);
+      hist.FillRandom("gaus", 1000);
+      tfile->WriteObject(&hist, "hist");
+   }
+
+   auto openOpts = RFile::ROpenOptions();
+   openOpts.fEnableBrowsability = false;
+   auto file = RFile::Open(fileGuard.GetPath(), openOpts);
+   auto hist = file->Get<TH1D>("hist");
+   EXPECT_TRUE(hist);
+
+   EXPECT_FALSE(file->Get<TH1D>("inexistent"));
+   EXPECT_FALSE(file->Get<TH1F>("hist"));
+   EXPECT_TRUE(file->Get<TH1>("hist"));
 
    std::string foo = "foo";
    EXPECT_THROW(file->Put("foo", foo), ROOT::RException);
+
+   EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 0);
 }
 
 TEST(RFile, OpenInexistent)
@@ -118,6 +145,22 @@ TEST(RFile, OpenForWriting)
    hist->FillRandom("gaus", 1000);
 
    auto file = RFile::Recreate(fileGuard.GetPath());
+   file->Put("hist", *hist);
+   EXPECT_TRUE(file->Get<TH1D>("hist"));
+
+   EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 1);
+}
+
+TEST(RFile, OpenForWritingWithoutGlobalRegistration)
+{
+   FileRaii fileGuard("test_rfile_write.root");
+
+   auto hist = std::make_unique<TH1D>("hist", "", 100, -10, 10);
+   hist->FillRandom("gaus", 1000);
+
+   auto rOpts = RFile::RRecreateOptions();
+   rOpts.fEnableBrowsability = false;
+   auto file = RFile::Recreate(fileGuard.GetPath(), rOpts);
    file->Put("hist", *hist);
    EXPECT_TRUE(file->Get<TH1D>("hist"));
 
@@ -218,7 +261,29 @@ TEST(RFile, OpenForUpdating)
       file->Put("hist2", *hist2);
    }
    EXPECT_TRUE(file->Get<TH1D>("hist2"));
+   EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 1);
+}
 
+TEST(RFile, OpenForUpdatingWithoutGlobalRegistration)
+{
+   FileRaii fileGuard("test_rfile_update.root");
+
+   {
+      TH1D hist("hist", "", 100, -10, 10);
+      hist.FillRandom("gaus", 1000);
+      auto file = RFile::Recreate(fileGuard.GetPath());
+      file->Put("hist", hist);
+   }
+
+   auto uOpts = RFile::RUpdateOptions();
+   uOpts.fEnableBrowsability = false;
+   auto file = RFile::Update(fileGuard.GetPath(), uOpts);
+   EXPECT_TRUE(file->Get<TH1D>("hist"));
+   {
+      auto hist2 = std::make_unique<TH1D>("hist2", "a different hist", 10, -1, 1);
+      file->Put("hist2", *hist2);
+   }
+   EXPECT_TRUE(file->Get<TH1D>("hist2"));
    EXPECT_EQ(ROOT::GetROOT()->GetListOfFiles()->GetSize(), 0);
 }
 
@@ -231,13 +296,15 @@ TEST(RFile, PutOverwrite)
    {
       TH1D hist("hist", "", 100, -10, 10);
       hist.FillRandom("gaus", 1000);
-      file->Put("hist", hist);
+      file->Put("hist", hist, "My Histo");
    }
 
    {
       auto hist = file->Get<TH1D>("hist");
       ASSERT_TRUE(hist);
       EXPECT_EQ(static_cast<int>(hist->GetEntries()), 1000);
+      auto key = file->GetKeyInfo("hist").value();
+      EXPECT_EQ(key.GetTitle(), "My Histo");
    }
 
    // Try putting another object at the same path, should fail
@@ -259,7 +326,7 @@ TEST(RFile, PutOverwrite)
 
    // Now try overwriting without preserving the existing object
    std::string s;
-   file->Overwrite("hist", s, false);
+   file->Overwrite("hist", s, ROOT::RFile::kOverwrite_NoNewCycle);
    {
       // the previous cycle should be gone...
       auto hist = file->Get<TH1D>("hist;2");
@@ -267,6 +334,8 @@ TEST(RFile, PutOverwrite)
       // ...but any cycle before the latest should still be there!
       hist = file->Get<TH1D>("hist;1");
       EXPECT_NE(hist, nullptr);
+      auto key = file->GetKeyInfo("hist;1").value();
+      EXPECT_EQ(key.GetTitle(), "My Histo");
    }
 }
 
@@ -482,10 +551,10 @@ TEST(RFile, IterateKeysOnlyDirs)
    {
       auto file = RFile::Open(fileGuard.GetPath());
       EXPECT_EQ(JoinKeyNames(file->ListKeys("", RFile::kListDirs | RFile::kListRecursive)), "a, a/b, e, e/c");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("a", RFile::kListDirs | RFile::kListRecursive)), "a, a/b");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b", RFile::kListDirs | RFile::kListRecursive)), "a/b");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("a", RFile::kListDirs | RFile::kListRecursive)), "a/b");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b", RFile::kListDirs | RFile::kListRecursive)), "");
       EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b/c", RFile::kListDirs | RFile::kListRecursive)), "");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("e", RFile::kListDirs | RFile::kListRecursive)), "e, e/c");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("e", RFile::kListDirs | RFile::kListRecursive)), "e/c");
    }
 }
 
@@ -506,10 +575,10 @@ TEST(RFile, IterateKeysOnlyDirsNonRecursive)
    {
       auto file = RFile::Open(fileGuard.GetPath());
       EXPECT_EQ(JoinKeyNames(file->ListKeys("", RFile::kListDirs)), "a, e");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("a", RFile::kListDirs)), "a, a/b");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b", RFile::kListDirs)), "a/b");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("a", RFile::kListDirs)), "a/b");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b", RFile::kListDirs)), "");
       EXPECT_EQ(JoinKeyNames(file->ListKeys("a/b/c", RFile::kListDirs)), "");
-      EXPECT_EQ(JoinKeyNames(file->ListKeys("e", RFile::kListDirs)), "e, e/c");
+      EXPECT_EQ(JoinKeyNames(file->ListKeys("e", RFile::kListDirs)), "e/c");
    }
 }
 
@@ -579,11 +648,11 @@ TEST(RFile, GetAfterOverwriteNoBackup)
    std::string s = "foo";
    file->Put("s", s);
    s = "bar";
-   file->Overwrite("s", s, false);
+   file->Overwrite("s", s, ROOT::RFile::kOverwrite_NoNewCycle);
    auto ss = file->Get<std::string>("s");
    EXPECT_EQ(*ss, s);
 
-   std::vector<ROOT::Experimental::RKeyInfo> keys;
+   std::vector<ROOT::RKeyInfo> keys;
    for (const auto &key : file->ListKeys())
       keys.push_back(key);
 
@@ -713,7 +782,7 @@ TEST(RFile, RNTuple)
       auto model = ROOT::RNTupleModel::Create();
       *model->MakeField<float>("x") = 42;
 
-      auto writer = ROOT::Experimental::RNTupleWriter_Append(std::move(model), "data", *file);
+      auto writer = ROOT::RNTupleWriter::Append(std::move(model), "data", *file);
       writer->Fill();
    }
 
@@ -743,7 +812,7 @@ TEST(RFile, TTreeRead)
    }
 
    {
-      auto file = ROOT::Experimental::RFile::Open(fileGuard.GetPath());
+      auto file = ROOT::RFile::Open(fileGuard.GetPath());
       auto tree = file->Get<TTree>("tree");
       ASSERT_NE(tree, nullptr);
       EXPECT_EQ(tree->GetEntries(), 10);
@@ -773,7 +842,7 @@ TEST(RFile, TTreeReadAfterClose)
    }
 
    {
-      auto file = ROOT::Experimental::RFile::Open(fileGuard.GetPath());
+      auto file = ROOT::RFile::Open(fileGuard.GetPath());
       auto tree = file->Get<TTree>("tree");
       file.reset(); // close the file
       ASSERT_NE(tree, nullptr);
@@ -802,7 +871,7 @@ TEST(RFile, TTreeNoDoubleFree)
    EXPECT_EQ(TTreeDestructorCounter::GetTimesDestructed(), 1);
 
    {
-      auto file = ROOT::Experimental::RFile::Open(fileGuard.GetPath());
+      auto file = ROOT::RFile::Open(fileGuard.GetPath());
       auto tree = file->Get<TTreeDestructorCounter>("tree");
       file.reset(); // close the file (does not delete the three)
       // tree is deleted here

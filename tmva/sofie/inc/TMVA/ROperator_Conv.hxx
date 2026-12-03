@@ -88,11 +88,6 @@ public:
       fOutputTensorNames = { fNY };
    }
 
-   std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override {
-      ETensorType out = input[0];
-      return {out};
-   }
-
    // function returning output shape given input
    std::vector<Dim> DoShapeInference(const std::vector<Dim> & input, const std::vector<size_t> & weight) {
       // shape of convolution input has to be (according to ONNX): N x C x H x W
@@ -236,7 +231,6 @@ public:
    }
 
    void Initialize(RModel& model) override {
-      fUseSession = model.UseSession();
       if (!model.CheckIfTensorAlreadyExist(fNX)) {
          throw
             std::runtime_error("TMVA SOFIE Conv op Input Tensor " + fNX + " is not found in model");
@@ -266,13 +260,12 @@ public:
          }
          fShapeB = model.GetTensorShape(fNB);
          if (fShapeB.size() != 1)
-            throw
-               std::runtime_error("TMVA SOFIE Conv op : invalid shape for Bias tensor (is not 1D)");
+            throw std::runtime_error("TMVA SOFIE Conv op " + fNY + " : invalid shape for Bias tensor " + fNB + " : " +
+                                     ConvertShapeToString(fShapeB) + " is not 1D");
          std::vector<Dim> targetShape(fShapeY.begin() + 1, fShapeY.end());
          auto shapeDimB = model.GetDimTensorShape(fNB);
          bool broadcast_needed = !UTILITY::AreSameShape(shapeDimB, targetShape);
          if (broadcast_needed) {
-            auto original_data = model.GetInitializedTensorData(fNB);
             // make bias shape equal to Y shape by adding 1
             if (fShapeB.size() < 1)
                throw std::runtime_error("TMVA SOFIE Conv op: Bias Tensor has empty shape");
@@ -283,19 +276,8 @@ public:
                                            ConvertShapeToString(fShapeB));
             if (fType != "float")
                throw std::runtime_error("TMVA SOFIE Conv op: Broadcasting for non-float type tensors is not supported");
-            // here is the actual broadcasting
+            // here is the actual broadcasting (done in the Session constructor via GenerateInitCode)
             fBroadcastBias = true;
-            if (!fUseSession) {
-               // do here broadcasting
-               std::vector<size_t> shape(fDim + 1, 1);
-               shape[0] = fShapeB[0];
-               auto intTargetShape = ConvertShapeToInt(targetShape);
-               std::shared_ptr<void> new_data_ptr(
-                  UTILITY::UnidirectionalBroadcast(static_cast<float *>(original_data.get()), shape, intTargetShape),
-                  std::default_delete<float[]>());
-               model.UpdateInitializedTensor(fNB, model.GetTensorType(fNB), intTargetShape, new_data_ptr);
-               fShapeB = model.GetTensorShape(fNB);
-            }
          }
       }
       // output channel size can be parametric and is an expression
@@ -317,10 +299,13 @@ public:
 
       std::vector<size_t> shape1 = {fShapeW[0], fShapeW[1], kernelSize};
       std::vector<Dim> shape2 = {Dim{fShapeW[1]}, Dim{kernelSize}, channelDim };
-      model.AddIntermediateTensor(fNX +"_f", ConvertStringToType(fType), shape1 );
-      model.AddIntermediateTensor(fNX +"_xcol", ConvertStringToType(fType), shape2 );
-      convK = fNX +"_f";
-      imcol = fNX +"_xcol";
+
+      // private workspaces of this node, named after its output, which is unique: the reshaped
+      // kernel depends on this node's weights and the im2col buffer on its attributes
+      model.AddIntermediateTensor(fNY + "_f", ConvertStringToType(fType), shape1);
+      model.AddIntermediateTensor(fNY + "_xcol", ConvertStringToType(fType), shape2);
+      convK = fNY + "_f";
+      imcol = fNY + "_xcol";
       fOutputTensorNames.emplace_back(convK);
       fOutputTensorNames.emplace_back(imcol);
       fInputTensorNames.emplace_back(convK);
@@ -330,6 +315,15 @@ public:
          std::cout << "Conv - " << fDim << "  " << fNX << " : " << ConvertDimShapeToString(fShapeX)
                   << " --> " << fNY << " : " << ConvertDimShapeToString(fShapeY) << std::endl;
       }
+
+      // register the inference helper functions used by the generated code
+      if (fDim < 3)
+         model.AddNeededHelperFunction("Im2col");
+      else
+         model.AddNeededHelperFunction("Im2col_3d");
+      model.AddNeededHelperFunction("Gemm_Call");
+      if (fBroadcastBias)
+         model.AddNeededHelperFunction("UnidirectionalBroadcast");
    }
 
    std::string GenerateInitCode() override {
@@ -349,7 +343,7 @@ public:
             out << SP << "if (" << length << " > " << ConvertShapeToLength(shape) << ") {\n";
          else
             out << SP << "{\n";
-         out << SP << SP << "float * data = TMVA::Experimental::SOFIE::UTILITY::UnidirectionalBroadcast(tensor_"
+         out << SP << SP << "float * data = UTILITY::UnidirectionalBroadcast(tensor_"
              << fNB << ", " << ConvertShapeToString(shape) << ", " << ConvertDimShapeToString(fShapeY) << ");\n";
          out << SP << SP << "fTensor_" << fNB << ".resize(" << length << ");\n";
          out << SP << SP << "std::copy(data, data + " << length << ", fTensor_" << fNB << ".begin());\n";
@@ -414,8 +408,7 @@ public:
          out << SP << SP << SP << "for (std::size_t kh = 0; kh < " << kHeight << "; kh++) {\n";
       out << SP << SP << SP << SP << "for (std::size_t kw = 0; kw < " << kWidth << "; kw++) {\n";
 
-      out << SP << SP << SP << SP << SP << "tensor_" <<fNX <<  "_f[oc * "
-          << ocstrideDil << " + ic * " << icstrideDil;
+      out << SP << SP << SP << SP << SP << "tensor_" << convK << "[oc * " << ocstrideDil << " + ic * " << icstrideDil;
       if (fDim > 2) out << " + kd * " << dstrideDil;
       if (fDim > 1) out << " + kh * " << hstrideDil;
       out << " + kw * " << wstrideDil  << "  ] = tensor_" << fNW << "[oc * " << ocstride << " + ic * " << icstride;
@@ -428,6 +421,10 @@ public:
       if (fDim > 2) out << SP << SP << SP << "}\n";
       out << SP << SP << "}\n";
       out << SP << "}\n";
+
+      // Dilation is already folded into the expanded kernel shape and the dilated tensor_<X>_f
+      // layout above, so the dense im2col below must use dilation 1 to avoid double-counting it.
+      fAttrDilations = std::vector<size_t>(3, 1);
 
       //out << SP << "char " << OpName << "_transA = 'T';\n";
       out << SP << "char " << OpName << "_transA = 'N';\n";
@@ -454,29 +451,13 @@ public:
       // trick for speed is using caffe im2col and output a matrix which contains filtered values as rows.
       // By doing this one has consecutive memory reads and writes
       // Resulting matrix op_xcol is (input channels * filter_h * filter_w , output_h * output_w)
-      if (fDim ==1) {
-         if (fAttrPads[0] != fAttrPads[1] ) {
-            std::cout << "TMVA SOFIE Operator Conv:  asymmetric padding not supported. Assume an average padding "
-                      << std::endl;
-            fAttrPads[0] = (fAttrPads[0] + fAttrPads[1]) / 2;
-         }
-         fAttrPads[1] = 0;
+      // fAttrPads holds the begin pads in [0, fDim) and the end pads in [fDim, 2 * fDim),
+      // which is the layout Im2col expects. They may differ: ONNX allows it through the
+      // "pads" attribute, and SAME_UPPER / SAME_LOWER produce it whenever the total
+      // padding along an axis is odd (an even kernel size).
+      if (fDim == 1) {
+         // the 1d case is emitted as a 2d one of height 1, for which stride_h is 1
          fAttrStrides[1] = 1;
-      }
-      if (fDim == 2) {
-         if (fAttrPads[0] != fAttrPads[2] || fAttrPads[1] != fAttrPads[3]) {
-            std::cout << "TMVA SOFIE Operator Conv:  asymmetric padding not supported. Assume an average padding " << std::endl;
-            fAttrPads[0] = (fAttrPads[0] + fAttrPads[2]) / 2;
-            fAttrPads[1] = (fAttrPads[1] + fAttrPads[3]) / 2;
-         }
-      }
-      if (fDim == 3) {
-         if (fAttrPads[0] != fAttrPads[3] || fAttrPads[1] != fAttrPads[4] || fAttrPads[2] != fAttrPads[5]) {
-            std::cout << "TMVA SOFIE Operator Conv:  asymmetric padding not supported. Assume an average padding " << std::endl;
-            fAttrPads[0] = (fAttrPads[0] + fAttrPads[3]) / 2;
-            fAttrPads[1] = (fAttrPads[1] + fAttrPads[4]) / 2;
-            fAttrPads[2] = (fAttrPads[2] + fAttrPads[5]) / 2;
-         }
       }
       out << SP << SP << "size_t out_offset = n * " << outputBatchStride  << ";\n";
 
@@ -485,52 +466,51 @@ public:
          // when using im2col - resulting matrix is transposed, the dimension is (input_c * filter_h * filter_y,  output_h *
          // output_w)
          if (fDim < 3) {
-            out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col<float>(tensor_" << fNX
+            out << SP << SP << "UTILITY::Im2col<float>(tensor_" << fNX
                 << " + x_offset,"
-                //  channels, height, width, kernel_h, kernel_w, pad_h, pad_w, stride_h, stride_w, dilation_h,
-                //  dilation_w,
+                //  channels, height, width, kernel_h, kernel_w, pad_h_begin, pad_h_end, pad_w_begin,
+                //  pad_w_end, stride_h, stride_w, dilation_h, dilation_w,
                 //
                 << fShapeW[1] << "," << iHeight << "," << iWidth << ",";
             if (fDim == 1)
-               out << "1, " << fAttrKernelShape[0] << ",0," << fAttrPads[0] << ",1," << fAttrStrides[0] << ",1,"
-                   << fAttrDilations[0];
+               out << "1, " << fAttrKernelShape[0] << ",0,0," << fAttrPads[0] << "," << fAttrPads[1] << ",1,"
+                   << fAttrStrides[0] << ",1," << fAttrDilations[0];
             else // dim ==2
-               out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[1]
+               out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << ","
+                   << fAttrPads[2] << "," << fAttrPads[1] << "," << fAttrPads[3]
                    << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrDilations[0] << ","
                    << fAttrDilations[1];
-            out << "," << "tensor_" <<fNX << "_xcol);\n\n ";
+            out << "," << "tensor_" << imcol << ");\n\n ";
          } else {
             // 3d im2col
-            out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col_3d<float>(tensor_" << fNX
+            out << SP << SP << "UTILITY::Im2col_3d<float>(tensor_" << fNX
                 << " + x_offset,"
-                //  channels, d, h, w, k_d, k_h, k_w, pad_d, pad_h, pad_w, stride_d, stride_h, stride_w,
-                //  dilation_d, dilation_h, dilation_w,
+                //  channels, d, h, w, k_d, k_h, k_w, pad_d_begin, pad_d_end, pad_h_begin, pad_h_end,
+                //  pad_w_begin, pad_w_end, stride_d, stride_h, stride_w, dilation_d, dilation_h, dilation_w,
                 //
-                << fShapeW[1] << "," << iDepth << "," << iHeight << "," << iWidth << ","
-                << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << ","
-                << fAttrPads[0] << "," << fAttrPads[1] << "," << fAttrPads[2] << ","
-                << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << ","
-                << fAttrDilations[0] << "," << fAttrDilations[1] << "," << fAttrDilations[2] << ","
-                << "tensor_" << fNX << "_xcol);\n\n ";
+                << fShapeW[1] << "," << iDepth << "," << iHeight << "," << iWidth << "," << fAttrKernelShape[0] << ","
+                << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[3]
+                << "," << fAttrPads[1] << "," << fAttrPads[4] << "," << fAttrPads[2] << "," << fAttrPads[5] << ","
+                << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << "," << fAttrDilations[0]
+                << "," << fAttrDilations[1] << "," << fAttrDilations[2] << ","
+                << "tensor_" << imcol << ");\n\n ";
          }
          // BLAS
-         out << SP << "TMVA::Experimental::SOFIE::Gemm_Call("
-             << "tensor_" << fNY << " + out_offset, false, false, "
-             << OpName << "_m, " << OpName << "_n, " << OpName << "_k, "
-             << OpName << "_alpha, " << "tensor_" << fNX << "_xcol, tensor_" << fNX << "_f, "
-             << OpName << "_beta, ";
+         out << SP << "Gemm_Call("
+             << "tensor_" << fNY << " + out_offset, false, false, " << OpName << "_m, " << OpName << "_n, " << OpName
+             << "_k, " << OpName << "_alpha, " << "tensor_" << imcol << ", tensor_" << convK << ", " << OpName
+             << "_beta, ";
          if (fNB != "")
             out << "tensor_" << fNB;
          else
             out << "nullptr";
          out << ");\n";
 
-
          // out << SP << SP << "BLAS::sgemm_(&" << OpName << "_transA, &" << OpName << "_transB, &" << OpName << "_m, &"
-         //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, " << "tensor_" << fNX << "_xcol, &" << OpName
-         //     << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-         // out << SP << SP << SP << "tensor_" << fNX << "_f, &" << OpName << "_k, &" << OpName << "_beta, tensor_" << fNY
-         //     << " + out_offset, &" << OpName << "_m);\n";
+         //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, " << "tensor_" << imcol << ", &" <<
+         //     OpName << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
+         // out << SP << SP << SP << "tensor_" << convK << ", &" << OpName << "_k, &" << OpName << "_beta, tensor_" <<
+         //     fNY << " + out_offset, &" << OpName << "_m);\n";
       } else {
          // case of group convolution
          // Unroll (IM2COL) the input tensor- make loop on groups and repeat operations (IM2COL + GEMM for each
@@ -543,32 +523,33 @@ public:
          out << SP << SP << "size_t out_offset = n * " << outputBatchStride << " + g_offset;\n";
 
          if (fDim < 3) {
-            out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col<float>(tensor_" << fNX
+            out << SP << SP << "UTILITY::Im2col<float>(tensor_" << fNX
                 << " + x_offset,"
-                //  channels, height, width, kernel_h, kernel_w, pad_h, pad_w, stride_h, stride_w, dilation_h,
-                //  dilation_w,
+                //  channels, height, width, kernel_h, kernel_w, pad_h_begin, pad_h_end, pad_w_begin,
+                //  pad_w_end, stride_h, stride_w, dilation_h, dilation_w,
                 //
                 << fShapeW[1] << "," << iHeight << "," << iWidth << ",";
             if (fDim == 1)
-               out << "1, " << fAttrKernelShape[0] << ",0," << fAttrPads[0] << ",1," << fAttrStrides[0] << ",1,"
-                   << fAttrDilations[0];
+               out << "1, " << fAttrKernelShape[0] << ",0,0," << fAttrPads[0] << "," << fAttrPads[1] << ",1,"
+                   << fAttrStrides[0] << ",1," << fAttrDilations[0];
             else // dim ==2
-               out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << "," << fAttrPads[1]
+               out << fAttrKernelShape[0] << "," << fAttrKernelShape[1] << "," << fAttrPads[0] << ","
+                   << fAttrPads[2] << "," << fAttrPads[1] << "," << fAttrPads[3]
                    << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrDilations[0] << ","
                    << fAttrDilations[1];
-            out << ", tensor_" << fNX << "_xcol);\n\n ";
+            out << ", tensor_" << imcol << ");\n\n ";
          } else {
             // 3d im2col
-            out << SP << SP << "TMVA::Experimental::SOFIE::UTILITY::Im2col_3d<float>(tensor_" << fNX
+            out << SP << SP << "UTILITY::Im2col_3d<float>(tensor_" << fNX
                 << " + x_offset,"
-                //  channels, d, h, w, k_d, k_h, k_w, pad_d, pad_h, pad_w, stride_d, stride_h, stride_w,
-                //  dilation_d, dilation_h, dilation_w,
+                //  channels, d, h, w, k_d, k_h, k_w, pad_d_begin, pad_d_end, pad_h_begin, pad_h_end,
+                //  pad_w_begin, pad_w_end, stride_d, stride_h, stride_w, dilation_d, dilation_h, dilation_w,
                 //
                 << fShapeW[1] << "," << iDepth << "," << iHeight << "," << iWidth << "," << fAttrKernelShape[0] << ","
-                << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[1]
-                << "," << fAttrPads[2] << "," << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2]
-                << "," << fAttrDilations[0] << "," << fAttrDilations[1] << "," << fAttrDilations[2] << ",tensor_" << fNX
-                << "_xcol);\n\n ";
+                << fAttrKernelShape[1] << "," << fAttrKernelShape[2] << "," << fAttrPads[0] << "," << fAttrPads[3]
+                << "," << fAttrPads[1] << "," << fAttrPads[4] << "," << fAttrPads[2] << "," << fAttrPads[5] << ","
+                << fAttrStrides[0] << "," << fAttrStrides[1] << "," << fAttrStrides[2] << "," << fAttrDilations[0]
+                << "," << fAttrDilations[1] << "," << fAttrDilations[2] << ",tensor_" << imcol << ");\n\n ";
          }
 
          // BLAS
@@ -579,10 +560,9 @@ public:
              << fShapeW[0] * fShapeW[1] * fAttrKernelShape[0] * fAttrKernelShape[1] * fAttrKernelShape[2] / fAttrGroup
              << ";\n";
 
-         out << SP << "TMVA::Experimental::SOFIE::Gemm_Call("
-             << "tensor_" << fNY << " + out_offset, false, false, "
-             << OpName << "_m, " << OpName << "_n, " << OpName << "_k, "
-             << OpName << "_alpha, " << "tensor_" << fNX << "_xcol, tensor_" << fNX << "_f + offset_f, "
+         out << SP << "Gemm_Call("
+             << "tensor_" << fNY << " + out_offset, false, false, " << OpName << "_m, " << OpName << "_n, " << OpName
+             << "_k, " << OpName << "_alpha, " << "tensor_" << imcol << ", tensor_" << convK << " + offset_f, "
              << OpName << "_beta, ";
          if (fNB != "")
             out << "tensor_" << fNB << " + g_offset";
@@ -591,9 +571,10 @@ public:
          out << ");\n";
 
          // out << SP << SP << "BLAS::sgemm_(&" << OpName << "_transA, &" << OpName << "_transB, &" << OpName << "_m, &"
-         //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << fNX << "_xcol, &" << OpName
+         //     << OpName << "_n, &" << OpName << "_k, &" << OpName << "_alpha, tensor_" << imcol << ", &" << OpName
          //     << "_m,\n"; // use m if op_xcol is not transpose , otherwise k
-         // out << SP << SP << SP << "tensor_" << fNX << "_f + offset_f, &" << OpName << "_k, &" << OpName << "_beta, tensor_" << fNY
+         // out << SP << SP << SP << "tensor_" << convK << " + offset_f, &" << OpName << "_k, &" << OpName << "_beta,
+         // tensor_" << fNY
          //     << " + out_offset"
          //     << ", &" << OpName << "_m);\n";
 

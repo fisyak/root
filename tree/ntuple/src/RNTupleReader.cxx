@@ -1,5 +1,4 @@
 /// \file RNTupleReader.cxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2024-02-20
 
@@ -27,8 +26,8 @@
 
 void ROOT::RNTupleReader::RActiveEntryToken::ActivateEntry(NTupleSize_t entryNumber)
 {
-   const auto descGuard = fPtrControlBlock->fPageSource->GetSharedDescriptorGuard();
-   const auto clusterId = Internal::CallFindClusterIdOn(descGuard.GetRef(), entryNumber);
+   DescriptorId_t clusterId = ROOT::kInvalidDescriptorId;
+   auto descGuard = fPtrControlBlock->fPageSource->FindClusterId(entryNumber, clusterId);
    if (clusterId == kInvalidDescriptorId)
       throw RException(R__FAIL(std::string("entry number ") + std::to_string(entryNumber) + " out of range"));
 
@@ -39,11 +38,10 @@ void ROOT::RNTupleReader::RActiveEntryToken::ActivateEntry(NTupleSize_t entryNum
 
 void ROOT::RNTupleReader::RActiveEntryToken::DeactivateEntry(NTupleSize_t entryNumber)
 {
-   const auto descGuard = fPtrControlBlock->fPageSource->GetSharedDescriptorGuard();
-   const auto clusterId = Internal::CallFindClusterIdOn(descGuard.GetRef(), entryNumber);
-
-   if (clusterId == kInvalidDescriptorId)
-      throw RException(R__FAIL(std::string("entry number ") + std::to_string(entryNumber) + " out of range"));
+   DescriptorId_t clusterId = ROOT::kInvalidDescriptorId;
+   auto descGuard = fPtrControlBlock->fPageSource->FindClusterId(entryNumber, clusterId);
+   // We acquired the given entry number so we must be able to find it back
+   R__ASSERT(clusterId != kInvalidDescriptorId);
 
    auto itr = fPtrControlBlock->fActiveClusters.find(clusterId);
    assert(itr != fPtrControlBlock->fActiveClusters.end());
@@ -86,7 +84,7 @@ ROOT::RNTupleReader::RActiveEntryToken::RActiveEntryToken(const RActiveEntryToke
    SetEntryNumber(other.fEntryNumber);
 }
 
-ROOT::RNTupleReader::RActiveEntryToken::RActiveEntryToken(RActiveEntryToken &&other)
+ROOT::RNTupleReader::RActiveEntryToken::RActiveEntryToken(RActiveEntryToken &&other) noexcept
 {
    std::swap(fEntryNumber, other.fEntryNumber);
    std::swap(fPtrControlBlock, other.fPtrControlBlock);
@@ -107,7 +105,8 @@ ROOT::RNTupleReader::RActiveEntryToken::operator=(const RActiveEntryToken &other
    return *this;
 }
 
-ROOT::RNTupleReader::RActiveEntryToken &ROOT::RNTupleReader::RActiveEntryToken::operator=(RActiveEntryToken &&other)
+ROOT::RNTupleReader::RActiveEntryToken &
+ROOT::RNTupleReader::RActiveEntryToken::operator=(RActiveEntryToken &&other) noexcept
 {
    std::swap(fEntryNumber, other.fEntryNumber);
    std::swap(fPtrControlBlock, other.fPtrControlBlock);
@@ -154,7 +153,7 @@ void ROOT::RNTupleReader::InitPageSource(bool enableMetrics)
 ROOT::RNTupleReader::RNTupleReader(std::unique_ptr<ROOT::RNTupleModel> model,
                                    std::unique_ptr<ROOT::Internal::RPageSource> source,
                                    const ROOT::RNTupleReadOptions &options)
-   : fSource(std::move(source)), fModel(std::move(model)), fMetrics("RNTupleReader")
+   : fSource(std::move(source)), fModel(std::move(model)), fMetrics("RNTupleReader", fSource->GetNTupleName())
 {
    // TODO(jblomer): properly support projected fields
    auto &projectedFields = ROOT::Internal::GetProjectedFieldsOfModel(*fModel);
@@ -168,7 +167,7 @@ ROOT::RNTupleReader::RNTupleReader(std::unique_ptr<ROOT::RNTupleModel> model,
 
 ROOT::RNTupleReader::RNTupleReader(std::unique_ptr<ROOT::Internal::RPageSource> source,
                                    const ROOT::RNTupleReadOptions &options)
-   : fSource(std::move(source)), fModel(nullptr), fMetrics("RNTupleReader")
+   : fSource(std::move(source)), fModel(nullptr), fMetrics("RNTupleReader", fSource->GetNTupleName())
 {
    InitPageSource(options.GetEnableMetrics());
 }
@@ -249,16 +248,6 @@ void ROOT::RNTupleReader::PrintInfo(const ENTupleInfo what, std::ostream &output
 {
    using namespace ROOT::Internal;
 
-   // TODO(lesimon): In a later version, these variables may be defined by the user or the ideal width may be read out
-   // from the terminal.
-   char frameSymbol = '*';
-   int width = 80;
-   /*
-   if (width < 30) {
-      output << "The width is too small! Should be at least 30." << std::endl;
-      return;
-   }
-   */
    switch (what) {
    case ENTupleInfo::kSummary: {
       std::string name;
@@ -274,17 +263,9 @@ void ROOT::RNTupleReader::PrintInfo(const ENTupleInfo what, std::ostream &output
          fullModel = descriptorGuard->CreateModel(opts);
       }
 
-      for (int i = 0; i < (width / 2 + width % 2 - 4); ++i)
-         output << frameSymbol;
-      output << " NTUPLE ";
-      for (int i = 0; i < (width / 2 - 4); ++i)
-         output << frameSymbol;
-      output << "\n";
       // FitString defined in RFieldVisitor.cxx
-      output << frameSymbol << " N-Tuple : " << RNTupleFormatter::FitString(name, width - 13) << frameSymbol
-             << "\n"; // prints line with name of ntuple
-      output << frameSymbol << " Entries : " << RNTupleFormatter::FitString(std::to_string(GetNEntries()), width - 13)
-             << frameSymbol << "\n"; // prints line with number of entries
+      output << "RNTuple : " << name << "\n";
+      output << "Entries : " << GetNEntries() << "\n\n";
 
       // Traverses through all fields to gather information needed for printing.
       RPrepareVisitor prepVisitor;
@@ -294,21 +275,17 @@ void ROOT::RNTupleReader::PrintInfo(const ENTupleInfo what, std::ostream &output
       // Note that we do not need to connect the model, we are only looking at its tree of fields
       fullModel->GetConstFieldZero().AcceptVisitor(prepVisitor);
 
-      printVisitor.SetFrameSymbol(frameSymbol);
-      printVisitor.SetWidth(width);
       printVisitor.SetDeepestLevel(prepVisitor.GetDeepestLevel());
       printVisitor.SetNumFields(prepVisitor.GetNumFields());
 
-      for (int i = 0; i < width; ++i)
-         output << frameSymbol;
-      output << "\n";
       fullModel->GetConstFieldZero().AcceptVisitor(printVisitor);
-      for (int i = 0; i < width; ++i)
-         output << frameSymbol;
-      output << std::endl;
+      output << std::flush;
       break;
    }
-   case ENTupleInfo::kStorageDetails: fSource->GetSharedDescriptorGuard()->PrintInfo(output); break;
+   case ENTupleInfo::kStorageDetails:
+      fSource->LoadAllPageLists();
+      fSource->GetSharedDescriptorGuard()->PrintInfo(output);
+      break;
    case ENTupleInfo::kMetrics: fMetrics.Print(output); break;
    default:
       // Unhandled case, internal error
@@ -336,18 +313,18 @@ void ROOT::RNTupleReader::Show(ROOT::NTupleSize_t index, std::ostream &output)
    reader->LoadEntry(index);
    output << "{";
    for (auto iValue = entry.begin(); iValue != entry.end();) {
-      output << std::endl;
+      output << '\n';
       ROOT::Internal::RPrintValueVisitor visitor(*iValue, output, 1 /* level */);
       iValue->GetField().AcceptVisitor(visitor);
 
       if (++iValue == entry.end()) {
-         output << std::endl;
+         output << '\n';
          break;
       } else {
          output << ",";
       }
    }
-   output << "}" << std::endl;
+   output << "}\n";
 }
 
 const ROOT::RNTupleDescriptor &ROOT::RNTupleReader::GetDescriptor()

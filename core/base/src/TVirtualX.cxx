@@ -541,6 +541,15 @@ void TVirtualX::DrawTextW(WinContext_t /* wctxt */, Int_t x, Int_t y, Float_t an
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Draw TTFglyphs on specified window
+/// Will be invoked only if HasTTFonts method returns true
+
+void TVirtualX::DrawTTFglyphsW(WinContext_t /* wctxt */, Int_t /* x */, Int_t /* y */, TTFhandle &/* handle */, ETextMode /* mode */)
+{
+}
+
+
+////////////////////////////////////////////////////////////////////////////////
 /// Save specified window as GIF image
 
 Int_t TVirtualX::WriteGIFW(WinContext_t /* wctxt */, const char *name)
@@ -1783,6 +1792,17 @@ void TVirtualX::ChangeWindowAttributes(Window_t /*id*/,
 void TVirtualX::ChangeProperty(Window_t /*id*/, Atom_t /*property*/,
                                Atom_t /*type*/, UChar_t * /*data*/,
                                Int_t /*len*/)
+{
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Alters the property for the specified window and causes the X server
+/// to generate a PropertyNotify event on that window.
+///
+/// \param [in] id   the window whose property you want to change
+/// \param [in] hint specifies the type to be changed
+
+void TVirtualX::SetWindowHint(Window_t /*id*/, EWindowHint /*hint*/)
 {
 }
 

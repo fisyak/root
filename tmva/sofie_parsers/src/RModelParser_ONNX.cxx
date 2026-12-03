@@ -1,9 +1,15 @@
 #include "Byteswap.h"
 #include "TMVA/RModelParser_ONNX.hxx"
-#include "onnx_proto3.pb.h"
+// The operator base class is a private header: RModelParser_ONNX.hxx only
+// forward-declares it, but this translation unit manages ROperator instances
+// through std::unique_ptr and needs the complete type.
+#include "TMVA/ROperator.hxx"
+#include "onnx.hxx"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <cstring>
 #include <memory>
 #include <cassert>
 #include <iostream>
@@ -17,44 +23,18 @@ namespace SOFIE {
 
 // Declaration of operators
 // Unary operators
-extern ParserFuncSignature ParseSqrt;
-extern ParserFuncSignature ParseReciprocal;
-extern ParserFuncSignature ParseNeg;
-extern ParserFuncSignature ParseExp;
-extern ParserFuncSignature ParseLog;
-extern ParserFuncSignature ParseSin;
-extern ParserFuncSignature ParseCos;
-extern ParserFuncSignature ParseAbs;
-extern ParserFuncSignature ParseSoftplus;
-extern ParserFuncSignature ParseAtan;
-extern ParserFuncSignature ParseFloor;
+void RegisterBasicUnaryParsers(RModelParser_ONNX &parser);
 // Binary operators
-extern ParserFuncSignature ParseAdd;
-extern ParserFuncSignature ParseSub;
-extern ParserFuncSignature ParseMul;
-extern ParserFuncSignature ParseDiv;
-extern ParserFuncSignature ParsePow;
-extern ParserFuncSignature ParseMod;
+void RegisterBasicBinaryParsers(RModelParser_ONNX &parser);
 // Nary operators
-extern ParserFuncSignature ParseMax;
-extern ParserFuncSignature ParseMin;
-extern ParserFuncSignature ParseMean;
-extern ParserFuncSignature ParseSum;
+void RegisterBasicNaryParsers(RModelParser_ONNX &parser);
 //Comparision Operators
-extern ParserFuncSignature ParseEq;
-extern ParserFuncSignature ParseLess;
-extern ParserFuncSignature ParseLessEq;
-extern ParserFuncSignature ParseGreater;
-extern ParserFuncSignature ParseGreaterEq;
+void RegisterComparisionParsers(RModelParser_ONNX &parser);
 //Is Operators
-extern ParserFuncSignature ParseIsInf;
-extern ParserFuncSignature ParseIsNaN;
+void RegisterBasicIsParsers(RModelParser_ONNX &parser);
 extern ParserFuncSignature ParseNot;
 // Reduce operators
-extern ParserFuncSignature ParseReduceMean;
-extern ParserFuncSignature ParseReduceSum;
-extern ParserFuncSignature ParseReduceSumSquare;
-extern ParserFuncSignature ParseReduceProd;
+void RegisterReduceParsers(RModelParser_ONNX &parser);
 // Others
 extern ParserFuncSignature ParseBatchNormalization;
 extern ParserFuncSignature ParseConstant;
@@ -67,6 +47,7 @@ extern ParserFuncSignature ParseLeakyRelu;
 extern ParserFuncSignature ParseGelu;
 extern ParserFuncSignature ParseSelu;
 extern ParserFuncSignature ParseSigmoid;
+extern ParserFuncSignature ParseSwish;
 extern ParserFuncSignature ParseGemm;
 extern ParserFuncSignature ParseRNN;
 extern ParserFuncSignature ParseLSTM;
@@ -82,10 +63,13 @@ extern ParserFuncSignature ParseExpand;
 extern ParserFuncSignature ParseShape;
 extern ParserFuncSignature ParseMatMul;
 extern ParserFuncSignature ParseLayerNormalization;
+extern ParserFuncSignature ParseInstanceNormalization;
 extern ParserFuncSignature ParseGather;
 extern ParserFuncSignature ParseGatherND;
 extern ParserFuncSignature ParseErf;
 extern ParserFuncSignature ParseElu;
+extern ParserFuncSignature ParseHardSigmoid;
+extern ParserFuncSignature ParseHardSwish;
 extern ParserFuncSignature ParseEyeLike;
 extern ParserFuncSignature ParseRange;
 extern ParserFuncSignature ParseTopK;
@@ -100,6 +84,7 @@ extern ParserFuncSignature ParseScatterElements;
 extern ParserFuncSignature ParseScatterND;
 extern ParserFuncSignature ParseNonZero;
 extern ParserFuncSignature ParseClip;
+extern ParserFuncSignature ParseArgMax;
 // Declaration of fused operators
 extern ParserFuseFuncSignature ParseFuseConvAdd;
 extern ParserFuseFuncSignature ParseFuseGemmRelu;
@@ -123,8 +108,8 @@ struct ExtractDataFromTP<float> {
    static void Copy(onnx::TensorProto * tensor, void * data, int length) {
       if (tensor->float_data_size() != length)
          throw std::runtime_error("TMVA::SOFIE - Failed to read float initialized tensor - actual size is " + std::to_string(tensor->float_data_size()));
-      tensor->mutable_float_data()->ExtractSubrange(0, tensor->float_data_size(),
-                                                            static_cast<float *>(data));
+      const auto &src = tensor->float_data();
+      std::copy(src.begin(), src.end(), static_cast<float *>(data));
    }
 };
 template<>
@@ -132,8 +117,8 @@ struct ExtractDataFromTP<double> {
    static void Copy(onnx::TensorProto * tensor, void * data, int length) {
       if (tensor->double_data_size() != length)
          throw std::runtime_error("TMVA::SOFIE - Failed to read double initialized tensor - actual size is " + std::to_string(tensor->double_data_size()));
-      tensor->mutable_double_data()->ExtractSubrange(0, tensor->double_data_size(),
-                                                            static_cast<double *>(data));
+      const auto &src = tensor->double_data();
+      std::copy(src.begin(), src.end(), static_cast<double *>(data));
    }
 };
 template<>
@@ -141,8 +126,8 @@ struct ExtractDataFromTP<int32_t> {
    static void Copy(onnx::TensorProto * tensor, void * data, int length) {
       if (tensor->int32_data_size() != length)
          throw std::runtime_error("TMVA::SOFIE - Failed to read int32 initialized tensor - actual size is " + std::to_string(tensor->int32_data_size()));
-      tensor->mutable_int32_data()->ExtractSubrange(0, tensor->int32_data_size(),
-                                                            static_cast<int32_t *>(data));
+      const auto &src = tensor->int32_data();
+      std::copy(src.begin(), src.end(), static_cast<int32_t *>(data));
    }
 };
 template<>
@@ -150,10 +135,49 @@ struct ExtractDataFromTP<int64_t> {
    static void Copy(onnx::TensorProto * tensor, void * data, int length) {
       if (tensor->int64_data_size() != length)
          throw std::runtime_error("TMVA::SOFIE - Failed to read int64 initialized tensor - actual size is " + std::to_string(tensor->int64_data_size()));
-      tensor->mutable_int64_data()->ExtractSubrange(0, tensor->int64_data_size(),
-                                                            static_cast<int64_t *>(data));
+      const auto &src = tensor->int64_data();
+      std::copy(src.begin(), src.end(), static_cast<int64_t *>(data));
    }
 };
+
+#ifndef R__BYTESWAP
+namespace {
+
+// Copy nbytes from source to dest, byte-swapping each N-byte element. The
+// temporary avoids misaligned loads from the protobuf string buffer and makes
+// in-place swapping (dest == source) valid.
+template <std::size_t N>
+void CopyBswap(void *dest, const void *source, std::size_t nbytes)
+{
+   using value_type = typename RByteSwap<N>::value_type;
+   auto dst = static_cast<unsigned char *>(dest);
+   auto src = static_cast<const unsigned char *>(source);
+   for (std::size_t k = 0; k < nbytes; k += N) {
+      value_type v;
+      std::memcpy(&v, src + k, N);
+      v = RByteSwap<N>::bswap(v);
+      std::memcpy(dst + k, &v, N);
+   }
+}
+
+// Copy a buffer of little-endian tensor elements to host (big-endian) byte order
+void CopyLEToHost(void *dest, const void *source, std::size_t nbytes, ETensorType tensor_type)
+{
+   switch (GetTypeSize(tensor_type)) {
+   case 1:
+      if (dest != source)
+         std::memcpy(dest, source, nbytes);
+      break;
+   case 2: CopyBswap<2>(dest, source, nbytes); break;
+   case 4: CopyBswap<4>(dest, source, nbytes); break;
+   case 8: CopyBswap<8>(dest, source, nbytes); break;
+   default:
+      throw std::runtime_error("Data type " + ConvertTypeToString(tensor_type) + " in tensor is not supported!\n");
+   }
+}
+
+} // anonymous namespace
+#endif
 
 std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorProto *tensorproto, size_t tensor_size, ETensorType tensor_type)
 {
@@ -172,13 +196,10 @@ std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorPr
          std::memcpy(data.get(), tensorproto->raw_data().c_str(), tensor_size);
 #else
          // big-endian architectures - need to swap bytes
-         for (std::size_t k = 0; k < tensor_size; ++k)
-            (reinterpret_cast<typename RByteSwap<sizeof(uint8_t)>::value_type *>(data.get()))[k] =
-               RByteSwap<sizeof(T)>::bswap((reinterpret_cast<const typename RByteSwap<sizeof(uint8_t)>::value_type *>(
-                  tensorproto->raw_data().c_str()))[k]);
+         CopyLEToHost(data.get(), tensorproto->raw_data().c_str(), tensor_size, tensor_type);
 #endif
       } else {
-         // case tensor data are stored as specific types and now in raw_data
+         // case tensor data are stored as specific types and not in raw_data
          switch (tensor_type) {
             case ETensorType::FLOAT: {
                ExtractDataFromTP<float>::Copy(tensorproto, data.get(), tensor_size/ 4);
@@ -200,7 +221,7 @@ std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorPr
                throw std::runtime_error("TMVA::SOFIE - ExtractData from TP in BOOL not supported");
                break;
             }
-             case ETensorType::UINT8: {
+            case ETensorType::UINT8: {
                throw std::runtime_error("TMVA::SOFIE - ExtractData from TP in UINT8 not supported");
                break;
             }
@@ -211,8 +232,6 @@ std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorPr
 
    }  else {
       // case of external data
-      if (fVerbose)
-         std::cout << "Initialized data are stored externally in file " << fDataFileName;
 
       // read now tensor from file
       std::string location;
@@ -223,21 +242,41 @@ std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorPr
          else if (kv.key() == "offset") offset = std::stoull(kv.value());
          else if (kv.key() == "length") buffer_size = std::stoull(kv.value());
       }
+
+      // an explicitly set data file (SetExternalDataFile) takes precedence;
+      // otherwise use the location stored in the model, which is a path
+      // relative to the model directory, and as a last resort the
+      // conventional <model file>.data
+      std::string dataFileName = fDataFileName;
+      if (dataFileName.empty())
+         dataFileName = location.empty() ? fDefaultDataFileName : fModelDirectory + location;
+      if (dataFileName.empty())
+         throw std::runtime_error("TMVA::SOFIE ONNX : tensor " + tensorproto->name() +
+                                  " has external data but no data file location is available");
+
       if (fVerbose)
-         std::cout << " at location " << location << " offset " << offset << " and with length " << buffer_size << std::endl;
+         std::cout << "Initialized data are stored externally in file " << dataFileName
+                   << " at location " << location << " offset " << offset << " and with length " << buffer_size << std::endl;
 
       if (buffer_size != tensor_size)
          throw std::runtime_error("TMVA::SOFIE ONNX : invalid stored data size vs tensor size");
 
-      // open the data file if needed
+      // open the data file if needed (a previous tensor may have opened a different one)
+      if (fDataFile.is_open() && fOpenedDataFileName != dataFileName)
+         fDataFile.close();
       if (!fDataFile.is_open()) {
-         fDataFile.open(fDataFileName, std::ios::binary);
+         fDataFile.open(dataFileName, std::ios::binary);
          if (!fDataFile.is_open())
-            throw std::runtime_error("TMVA::SOFIE ONNX:  error reading external weight ONNX data file " + fDataFileName);
+            throw std::runtime_error("TMVA::SOFIE ONNX:  error reading external weight ONNX data file " + dataFileName);
+         fOpenedDataFileName = dataFileName;
       }
 
       fDataFile.seekg(offset);
       fDataFile.read(reinterpret_cast<char *>(data.get()), buffer_size);
+#ifndef R__BYTESWAP
+      // external data is stored little-endian like raw_data - swap in place
+      CopyLEToHost(data.get(), data.get(), buffer_size, tensor_type);
+#endif
    }
 
    return data;
@@ -248,44 +287,18 @@ std::shared_ptr<void> RModelParser_ONNX::GetInitializedTensorData(onnx::TensorPr
 RModelParser_ONNX::RModelParser_ONNX() noexcept : fOperatorsMapImpl(std::make_unique<OperatorsMapImpl>()) {
    // Register operators
    // Unary operators
-   RegisterOperator("Sqrt", ParseSqrt);
-   RegisterOperator("Reciprocal", ParseReciprocal);
-   RegisterOperator("Neg", ParseNeg);
-   RegisterOperator("Exp", ParseExp);
-   RegisterOperator("Log", ParseLog);
-   RegisterOperator("Sin", ParseSin);
-   RegisterOperator("Cos", ParseCos);
-   RegisterOperator("Abs", ParseAbs);
-   RegisterOperator("Softplus", ParseSoftplus);
-   RegisterOperator("Atan", ParseAtan);
-   RegisterOperator("Floor", ParseFloor);
+   RegisterBasicUnaryParsers(*this);
    // Binary operators
-   RegisterOperator("Add", ParseAdd);
-   RegisterOperator("Sub", ParseSub);
-   RegisterOperator("Mul", ParseMul);
-   RegisterOperator("Div", ParseDiv);
-   RegisterOperator("Pow", ParsePow);
-   RegisterOperator("Mod", ParseMod);
+   RegisterBasicBinaryParsers(*this);
    // Nary operators
-   RegisterOperator("Max", ParseMax);
-   RegisterOperator("Min", ParseMin);
-   RegisterOperator("Mean", ParseMean);
-   RegisterOperator("Sum", ParseSum);
+   RegisterBasicNaryParsers(*this);
    //Comparision Operators
-   RegisterOperator("Equal", ParseEq);
-   RegisterOperator("Less", ParseLess);
-   RegisterOperator("LessOrEqual", ParseLessEq);
-   RegisterOperator("Greater", ParseGreater);
-   RegisterOperator("GreaterOrEqual", ParseGreaterEq);
+   RegisterComparisionParsers(*this);
    // Is If operators
-   RegisterOperator("IsInf", ParseIsInf);
-   RegisterOperator("IsNaN", ParseIsNaN);
+   RegisterBasicIsParsers(*this);
    RegisterOperator("Not", ParseNot);
    // Reduce operators
-   RegisterOperator("ReduceMean", ParseReduceMean);
-   RegisterOperator("ReduceSum", ParseReduceSum);
-   RegisterOperator("ReduceSumSquare", ParseReduceSumSquare);
-   RegisterOperator("ReduceProd", ParseReduceProd);
+   RegisterReduceParsers(*this);
    // Others
    RegisterOperator("BatchNormalization", ParseBatchNormalization);
    RegisterOperator("Constant", ParseConstant);
@@ -312,6 +325,7 @@ RModelParser_ONNX::RModelParser_ONNX() noexcept : fOperatorsMapImpl(std::make_un
    RegisterOperator("Selu", ParseSelu);
    RegisterOperator("Shape", ParseShape);
    RegisterOperator("Sigmoid", ParseSigmoid);
+   RegisterOperator("Swish", ParseSwish);
    RegisterOperator("Slice", ParseSlice);
    RegisterOperator("Softmax", ParseSoftmax);
    RegisterOperator("LogSoftmax", ParseSoftmax);
@@ -324,12 +338,15 @@ RModelParser_ONNX::RModelParser_ONNX() noexcept : fOperatorsMapImpl(std::make_un
    RegisterOperator("GatherND", ParseGatherND);
    RegisterOperator("Erf", ParseErf);
    RegisterOperator("Elu", ParseElu);
+   RegisterOperator("HardSigmoid", ParseHardSigmoid);
+   RegisterOperator("HardSwish", ParseHardSwish);
    RegisterOperator("EyeLike", ParseEyeLike);
    RegisterOperator("Range", ParseRange);
    RegisterOperator("TopK", ParseTopK);
    RegisterOperator("Tile", ParseTile);
    RegisterOperator("Split", ParseSplit);
    RegisterOperator("If", ParseIf);
+   RegisterOperator("InstanceNormalization", ParseInstanceNormalization);
    RegisterOperator("Pad", ParsePad);
    RegisterOperator("Where", ParseWhere);
    RegisterOperator("Einsum", ParseEinsum);
@@ -341,6 +358,7 @@ RModelParser_ONNX::RModelParser_ONNX() noexcept : fOperatorsMapImpl(std::make_un
    RegisterOperator("ScatterND", ParseScatterND);
    RegisterOperator("NonZero", ParseNonZero);
    RegisterOperator("Clip", ParseClip);
+   RegisterOperator("ArgMax", ParseArgMax);
 }
 
 // Destructor of the parser
@@ -382,6 +400,27 @@ ETensorType RModelParser_ONNX::GetTensorType(const std::string &name)
 {
    return fTensorTypeMap[UTILITY::Clean_name(name)];
 }
+
+namespace {
+
+/// Is the Add following a Conv / ConvTranspose really that convolution's bias?
+///
+/// Only if the convolution has no bias yet and the added tensor is a rank-1 initializer, one
+/// value per output channel. Anything else - a residual connection, an operand computed at
+/// run time - is a genuine addition.
+bool IsConvBiasAdd(const onnx::GraphProto &graph, const onnx::NodeProto &convnode, const onnx::NodeProto &addnode)
+{
+   if (convnode.input_size() > 2 || addnode.input_size() != 2)
+      return false;
+   const std::string &added = (addnode.input(0) == convnode.output(0)) ? addnode.input(1) : addnode.input(0);
+   for (int i = 0; i < graph.initializer_size(); i++) {
+      if (graph.initializer(i).name() == added)
+         return graph.initializer(i).dims_size() == 1;
+   }
+   return false;
+}
+
+} // namespace
 
 // Parse an operator
 std::unique_ptr<ROperator>
@@ -425,8 +464,9 @@ RModelParser_ONNX::ParseOperator(const size_t i, const onnx::GraphProto &graphpr
             return nullptr;
          }
       } else if (nodeproto.op_type() == "Conv" || nodeproto.op_type() == "ConvTranspose") {
-      // Fuse Conv or ConvTranspose without bias and Add
-         if (idx2 < graphproto.node_size() && graphproto.node(idx2).op_type() == "Add") {
+         // Fuse Conv or ConvTranspose without bias and Add, when the Add really is the bias
+         if (idx2 < graphproto.node_size() && graphproto.node(idx2).op_type() == "Add" &&
+             IsConvBiasAdd(graphproto, nodeproto, graphproto.node(idx2))) {
             if (nodeproto.op_type() == "Conv") {
                fFusedOperators[idx2] = { EFusedOp::kConvAdd, idx};
                return nullptr;
@@ -489,10 +529,12 @@ RModel RModelParser_ONNX::Parse(std::string const &filename, bool verbose)
       filename_nodir = (filename.substr(isep + 1, filename.length() - isep));
    }
 
-   if (fDataFileName.empty() ) fDataFileName = filename + ".data";
+   fModelDirectory = (isep != std::string::npos) ? filename.substr(0, isep + 1) : "";
+   fDefaultDataFileName = filename + ".data";
 
    RModel rmodel(filename_nodir, parsetime);
    ParseONNXGraph(rmodel, graph, filename_nodir);
+   ResetExternalDataState();
    return rmodel;
 }
 
@@ -514,7 +556,21 @@ RModel RModelParser_ONNX::Parse(std::istream &input, std::string const &name, bo
 
    RModel rmodel(name, parsetime);
    ParseONNXGraph(rmodel, graph, name);
+   ResetExternalDataState();
    return rmodel;
+}
+
+// Reset the state used to read external weight data, so that the next Parse
+// call does not pick up the data file of a previously parsed model. The
+// file name set with SetExternalDataFile is valid for a single Parse call.
+void RModelParser_ONNX::ResetExternalDataState()
+{
+   fDataFileName.clear();
+   fModelDirectory.clear();
+   fDefaultDataFileName.clear();
+   fOpenedDataFileName.clear();
+   if (fDataFile.is_open())
+      fDataFile.close();
 }
 
 std::unique_ptr<onnx::ModelProto> RModelParser_ONNX::LoadModel(const std::string &filename) {
@@ -527,8 +583,8 @@ std::unique_ptr<onnx::ModelProto> RModelParser_ONNX::LoadModel(const std::string
    return LoadModel(input);
 }
 
-std::unique_ptr<onnx::ModelProto> RModelParser_ONNX::LoadModel(std::istream &input) {
-   GOOGLE_PROTOBUF_VERIFY_VERSION;
+std::unique_ptr<onnx::ModelProto> RModelParser_ONNX::LoadModel(std::istream &input)
+{
    auto model = std::make_unique<onnx::ModelProto>();
 
    if (!model->ParseFromIstream(&input)) {
@@ -540,9 +596,7 @@ std::unique_ptr<onnx::ModelProto> RModelParser_ONNX::LoadModel(std::istream &inp
    if (fVerbose) {
       std::cout << "ONNX Version " << model->ir_version() << std::endl;
    }
-   google::protobuf::ShutdownProtobufLibrary();
    return model;
-
 }
 
 void RModelParser_ONNX::CheckGraph(const onnx::GraphProto & graph, int & level, std::map<std::string, int> & missingOperators) {
@@ -611,6 +665,16 @@ void RModelParser_ONNX::ParseONNXGraph(RModel & rmodel, const onnx::GraphProto &
 
    if (verbose)
       std::cout << "\nParsing Graph - " << graphName << std::endl;
+
+   // fFusedOperators is keyed by node index, so it is only valid for the graph
+   // being parsed: neither a second model parsed with the same parser nor a
+   // subgraph (e.g. of the If operator) may inherit it.
+   struct FusedOperatorsGuard {
+      std::map<int, std::pair<EFusedOp, int>> &fMap;
+      std::map<int, std::pair<EFusedOp, int>> fSaved;
+      FusedOperatorsGuard(std::map<int, std::pair<EFusedOp, int>> &map) : fMap(map) { fSaved.swap(fMap); }
+      ~FusedOperatorsGuard() { fMap.swap(fSaved); }
+   } fusedOperatorsGuard{fFusedOperators};
 
    std::unordered_set<std::string> initializer_names;
    for (int i = 0; i < graph.initializer_size(); i++) {

@@ -24,6 +24,7 @@ import tarfile
 import time
 
 import build_utils
+import null_build_check
 from build_utils import (
     calc_options_hash,
     die,
@@ -39,8 +40,7 @@ S3URL = 'https://s3.cern.ch/swift/v1/' + S3CONTAINER  # Used for downloads
 
 WINDOWS = (os.name == 'nt')
 WORKDIR = (os.environ['HOME'] + '/ROOT-CI') if not WINDOWS else 'C:/ROOT-CI'
-COMPRESSIONLEVEL = 6 if not WINDOWS else 1
-
+COMPRESSIONLEVEL = 1 if WINDOWS else 2
 
 def main():
     # openstack.enable_logging(debug=True)
@@ -50,16 +50,16 @@ def main():
 
     args = parse_args()
 
-    build_utils.log = build_utils.Tracer(args.platform_config, args.dockeropts)
+    build_utils.log = build_utils.Tracer(args.platform, args.platform_config, args.dockeropts)
 
     pull_request = args.head_ref and args.head_ref != args.base_ref
 
     if pull_request:
         # We check whether the PR is done from a branch that has the same name of
         # the target branch in the ROOT repository using base_ref and head_ref:
-        # - The base_ref is e.g. "master" or "v6-38-00-patches" 
+        # - The base_ref is e.g. "master" or "v6-38-00-patches"
         # - The head_ref for PRs is formatted as <PR branch>:<Fork branch> e.g. "refs/pull/20742/head:cppyy_fixup"
-        if not ":" in args.head_ref:
+        if ":" not in args.head_ref:
             build_utils.print_error(f"This has been identified as a PR build. However, the head-ref is {args.head_ref}.")
         branch_in_fork = args.head_ref.split(":")[-1]
         if branch_in_fork == args.base_ref:
@@ -85,7 +85,7 @@ def main():
 
     if "minimal" in platform_options and platform_options["minimal"] == "ON":
         options_dict = platform_options
-        print(f"Minimal build detected in the platform options. Ignoring global configuration.")
+        print("Minimal build detected in the platform options. Ignoring global configuration.")
     else:
         options_dict.update(platform_options)
         print(f"Build option overrides for {args.platform_config}:")
@@ -94,7 +94,15 @@ def main():
     if args.overrides is not None:
         print("Build option overrides from command line:")
         last_options = dict(options_dict)
-        options_dict.update((arg.split("=", maxsplit=1) for arg in args.overrides))
+        # `args.overrides` contains a list of ['key1=value1', 'key2=value2', ...]
+        # Neither keys nor values are allowed to contain whitespaces (as they get passed as separate arguments in
+        # that case).
+        # For cases where the value itself needs to have a space, we encode it as '@' in the yaml.
+        split_args = [arg.split("=", maxsplit=1) for arg in args.overrides]
+        for i in range(len(split_args)):
+            [k, v] = split_args[i]
+            split_args[i] = [k, v.replace('@', ' ')]
+        options_dict.update(split_args)
         build_utils.print_options_diff(options_dict, last_options)
 
     ctest_custom_flags = ""
@@ -155,23 +163,32 @@ def main():
       head_ref_dst = head_ref_dst or "__tmp"
 
       rebase("src", "origin", base_head_sha, head_ref_dst, args.head_sha)
+    elif args.sha:
+      # Builds triggered by a push to a branch must build exactly the pushed
+      # commit: git_pull() picks up wherever the branch points to when this
+      # job starts, which may already be a later commit.
+      checkout_commit("src", args.repository, args.sha)
 
     testing: bool = options_dict['testing'] == "ON"
 
     if not WINDOWS:
         show_node_state()
 
-    if args.coverage and args.incremental:
-        # Delete all the .gcda files produces by an artefact.
+    if args.coverage and args.incremental and not build_utils.dry_run:
+        # Delete all the .gcda files produced by an artifact.
         build_utils.remove_file_match_ext(WORKDIR, "gcda")
 
     build(options, args.buildtype)
+
+    # Done before anything else touches the build tree, and reported only at the
+    # very end so that a spurious rebuild does not cost us the test results.
+    null_build_ok = build_utils.dry_run or check_for_spurious_rebuilds(args.buildtype)
 
     # Build artifacts should only be uploaded for full builds, and only for
     # "official" branches (master, v?-??-??-patches), i.e. not for pull_request
     # We also want to upload any successful build, even if it fails testing
     # later on.
-    if not pull_request and not args.incremental and args.upload_artifacts:
+    if not pull_request and not args.incremental and args.upload_artifacts and not build_utils.dry_run:
         archive_and_upload(yyyy_mm_dd, obj_prefix)
 
     if args.binaries:
@@ -193,6 +210,12 @@ def main():
 
     if testing and ctest_returncode != 0:
         handle_test_failure(ctest_returncode)
+
+    if not null_build_ok:
+        die(
+            msg="Building an already built ROOT rebuilt files it should not have; "
+            'see the "Check for spurious rebuilds" step above'
+        )
 
     print_trace()
 
@@ -232,6 +255,7 @@ def parse_args():
                         help="url to repository")
     parser.add_argument("--overrides",       default=None,      help="Override build options using a syntax like 'A=1 B=2'", nargs="*")
     parser.add_argument("--upload_artifacts", default="true",   help="Whether to upload binary artifacts")
+    parser.add_argument("--dry_run",         default="false",   help="Only print what would have been done, don't actually do it")
 
     args = parser.parse_args()
 
@@ -240,6 +264,9 @@ def parse_args():
     args.coverage = args.coverage.lower() in ('yes', 'true', '1', 'on')
     args.binaries = args.binaries.lower() in ('yes', 'true', '1', 'on')
     args.upload_artifacts = args.upload_artifacts.lower() in ('yes', 'true', '1', 'on')
+
+    if args.dry_run.lower() in ('yes', 'true', '1', 'on'):
+        build_utils.set_dry_run(True)
 
     if not args.base_ref:
         die(os.EX_USAGE, "base_ref not specified")
@@ -283,7 +310,7 @@ def cleanup_previous_build():
 def git_pull(directory: str, repository: str, branch: str):
     returncode = 1
 
-    max_attempts = 6
+    max_attempts = 6 if not build_utils.dry_run else 1
     sleep_time_unit = 3
     for attempt in range(1, max_attempts+1):
         targetdir = os.path.join(WORKDIR, directory)
@@ -308,6 +335,29 @@ def git_pull(directory: str, repository: str, branch: str):
 
     if returncode != 0:
         die(returncode, f"Failed to pull {branch}")
+
+
+@github_log_group("Checkout pushed commit")
+def checkout_commit(directory: str, repository: str, sha: str):
+    """Reset the checkout to exactly the commit that triggered the build.
+
+    The commit normally arrives with the fetch of its branch in git_pull();
+    if it is missing (e.g. the branch was force-pushed in the meantime), it
+    is fetched explicitly.
+    """
+    targetdir = os.path.join(WORKDIR, directory)
+    returncode = subprocess_with_log(f"""
+        cd '{targetdir}'
+        git reset --hard {sha}
+    """)
+    if returncode != 0:
+        returncode = subprocess_with_log(f"""
+            cd '{targetdir}'
+            git fetch {repository} {sha}
+            git reset --hard {sha}
+        """)
+    if returncode != 0:
+        die(returncode, f"Failed to check out commit {sha}")
 
 
 @github_log_group("Download previous build artifacts")
@@ -346,6 +396,9 @@ def show_node_state() -> None:
         sw_vers || true
         uptime || true
         df || true
+        echo "PATH=$PATH"
+        echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}"
+        echo "DYLD_LIBRARY_PATH=${DYLD_LIBRARY_PATH}"
     """)
 
     if result != 0:
@@ -364,6 +417,12 @@ def run_ctest(extra_ctest_flags: str) -> int:
         {setupROOTEnv}
         ctest --output-on-failure --parallel {os.cpu_count()} --output-junit TestResults.xml {extra_ctest_flags}
     """)
+    if WINDOWS and ctest_result != 0:
+        ctest_result = subprocess_with_log(f"""
+            cd '{builddir}'
+            {setupROOTEnv}
+            ctest --output-on-failure --rerun-failed --output-junit TestResults.xml {extra_ctest_flags}
+        """)
 
     return ctest_result
 
@@ -430,18 +489,48 @@ def dump_requested_config(options):
     print(f"\nBUILD OPTIONS: {options}")
 
 
-@github_log_group("Build")
-def cmake_build(buildtype):
+def cmake_build_command(buildtype) -> str:
     generator_flags = "-- '-verbosity:minimal' '-consoleloggerparameters:summary'" if WINDOWS else ""
     parallel_jobs = "4" if WINDOWS else str(os.cpu_count())
 
     builddir = os.path.join(WORKDIR, "build")
-    result = subprocess_with_log(f"""
+
+    return f"""
         cmake --build '{builddir}' --config '{buildtype}' --parallel '{parallel_jobs}' {generator_flags}
-    """)
+    """
+
+
+@github_log_group("Build")
+def cmake_build(buildtype):
+    result = subprocess_with_log(cmake_build_command(buildtype))
 
     if result != 0:
         die(result, "Failed to build")
+
+
+@github_log_group("Check for spurious rebuilds")
+def check_for_spurious_rebuilds(buildtype) -> bool:
+    """Build a second time and check that there was nothing left to do.
+
+    Returns whether the build tree was already up to date, i.e. whether the
+    second build wrote nothing but the files listed in null_build_check.py.
+    """
+    builddir = os.path.join(WORKDIR, "build")
+
+    def rebuild() -> int:
+        # Use `subprocess_with_capture` to exclude the redo/second build from the list of reproducing steps.
+        return subprocess_with_capture(cmake_build_command(buildtype)).returncode
+
+    try:
+        touched = null_build_check.check_null_build(builddir, rebuild)
+    except RuntimeError as err:
+        # Not a spurious rebuild, but something we still want to know about.
+        build_utils.print_warning(f"Could not check for spurious rebuilds: {err}")
+        return True
+
+    null_build_check.report(builddir, touched)
+
+    return not touched
 
 
 def build(options, buildtype):
@@ -535,22 +624,23 @@ def get_base_head_sha(directory: str, repository: str, merge_sha: str, head_sha:
   the commit corresponding to the head of the branch we are merging into.
   """
   targetdir = os.path.join(WORKDIR, directory)
-  command = f"""
+  result = subprocess_with_log(f"""
       cd '{targetdir}'
       git fetch {repository} {merge_sha}
-      """
-  result = subprocess_with_log(command)
+      """)
   if result != 0:
       die("Failed to fetch {merge_sha} from {repository}")
-  command = f"""
-      cd '{targetdir}'
-      git rev-list --parents -1 {merge_sha}
-      """
-  result = get_stdout_subprocess(command, "Failed to find the base branch head for this pull request")
 
-  for s in result.split(' '):
-    if (s != merge_sha and s != head_sha):
-      return s
+  if not build_utils.dry_run:
+      command = f"""
+          cd '{targetdir}'
+          git rev-list --parents -1 {merge_sha}
+          """
+      result = get_stdout_subprocess(command, "Failed to find the base branch head for this pull request")
+
+      for s in result.split(' '):
+        if (s != merge_sha and s != head_sha):
+          return s
 
   return ""
 

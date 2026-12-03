@@ -42,6 +42,7 @@ R__EXTERN Atom_t gROOT_MESSAGE;
 class TPoint;
 class TString;
 class TGWin32Command;
+class TTFhandle;
 
 class TVirtualX : public TNamed, public TAttLine, public TAttFill, public TAttText, public TAttMarker {
 
@@ -50,6 +51,7 @@ public:
    enum EBoxMode     { kHollow, kFilled };
    enum ETextMode    { kClear, kOpaque };
    enum ETextSetMode { kCheck, kLoad };
+   enum EWindowHint  { kHintCombo, kHintPopup, kHintTooltip };
 
 protected:
    EDrawMode fDrawMode;           //Drawing mode
@@ -132,6 +134,7 @@ public:
    virtual void      DrawPolyMarkerW(WinContext_t wctxt, Int_t n, TPoint *xy);
    virtual void      DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t mgn, const char *text, ETextMode mode);
    virtual void      DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t mgn, const wchar_t *text, ETextMode mode);
+   virtual void      DrawTTFglyphsW(WinContext_t wctxt, Int_t x, Int_t y, TTFhandle &handle, ETextMode mode);
    virtual Int_t     WriteGIFW(WinContext_t wctxt, const char *name);
 
    virtual Bool_t    GetTextExtentA(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const char *mess);
@@ -265,6 +268,7 @@ public:
    virtual void         ChangeWindowAttributes(Window_t id, SetWindowAttributes_t *attr);
    virtual void         ChangeProperty(Window_t id, Atom_t property, Atom_t type,
                                        UChar_t *data, Int_t len);
+   virtual void         SetWindowHint(Window_t id, EWindowHint hint);
    virtual void         DrawLine(Drawable_t id, GContext_t gc, Int_t x1, Int_t y1, Int_t x2, Int_t y2);
    virtual void         ClearArea(Window_t id, Int_t x, Int_t y, UInt_t w, UInt_t h);
    virtual Bool_t       CheckEvent(Window_t id, EGEventType type, Event_t &ev);

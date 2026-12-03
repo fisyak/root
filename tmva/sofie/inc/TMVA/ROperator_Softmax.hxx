@@ -36,13 +36,6 @@ public:
          fOutputTensorNames = { fNY };
    }
 
-   std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override { return input; }
-
-   std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> input) override {
-      auto ret = input; // suggest copy to compiler
-      return ret;
-   }
-
    void Initialize(RModel& model) override {
       if (model.CheckIfTensorAlreadyExist(fNX) ==
           false) { // input must be a graph input, or already initialized intermediate tensor
@@ -62,12 +55,14 @@ public:
       }
    }
 
-   std::string Generate(std::string OpName) override {
-      OpName = "op_" + OpName;
+   std::string Generate(std::string opName) override {
+      opName = "op_" + opName;
       if (fShape.empty()) {
          throw std::runtime_error("TMVA SOFIE Operator Softmax called to Generate without being initialized first");
       }
       std::stringstream out;
+       out << "///------- Softmax " << opName << " ---> "  // << fNY << " "
+           << ConvertDimShapeToString(fShape) << "\n" << std::endl;
       size_t size = fShape.size();
       auto length_str = ConvertDimShapeToLength(fShape);
       size_t axis = fAttrAxis < 0 ? size + fAttrAxis : fAttrAxis;
@@ -85,7 +80,7 @@ public:
             num_rows = "(" + length_str + ") / (" + axis_size + ")";
          }
 
-         out << "\n" << SP << "//------ SOFTMAX - " << size << "  " << length_str << "  " << axis << "\n";
+         out << SP << "//-----  softmax axis is last one - " << axis << "\n";
          out << SP << "for (int i = 0; i < " << num_rows << "; ++i) {\n";
          out << SP << SP << "size_t offset = i * " << axis_size << ";\n";
          out << SP << SP << fType << " const * x_ptr = &tensor_" << fNX << "[offset];\n";
@@ -102,15 +97,23 @@ public:
          out << SP << SP << SP << "sum += y_ptr[j];\n";
          out << SP << SP << "}\n";
 
-         out << SP << SP << fType << " inv_sum = 1.0f / sum;\n";
-         out << SP << SP << "for (int j = 0; j < " << axis_size << "; ++j) {\n";
-         out << SP << SP << SP << "y_ptr[j] *= inv_sum;\n";
-         if (fLogSoftmax)
-            out << SP << SP << SP << "y_ptr[j] = " << logFunction << "(y_ptr[j]);\n";
-         out << SP << SP << "}\n";
+         if (fLogSoftmax) {
+            // log(softmax(x)) = (x - max) - log(sum): taking the log of exp(x - max) / sum instead
+            // would give -inf wherever exp(x - max) underflows to 0
+            out << SP << SP << fType << " log_sum = " << logFunction << "(sum);\n";
+            out << SP << SP << "for (int j = 0; j < " << axis_size << "; ++j) {\n";
+            out << SP << SP << SP << "y_ptr[j] = x_ptr[j] - vmax - log_sum;\n";
+            out << SP << SP << "}\n";
+         } else {
+            out << SP << SP << fType << " inv_sum = 1.0f / sum;\n";
+            out << SP << SP << "for (int j = 0; j < " << axis_size << "; ++j) {\n";
+            out << SP << SP << SP << "y_ptr[j] *= inv_sum;\n";
+            out << SP << SP << "}\n";
+         }
          out << SP << "}\n";
 
       } else {
+         // generic case for any axis
          auto stride = UTILITY::ComputeStrideFromShape(fShape);
          size_t k = 0;
          std::vector<std::string> l(size);
@@ -118,7 +121,7 @@ public:
             if (i != axis) {
                for (size_t j = 0; j < k; j++) out << SP;
                l[i] = std::string("i") + std::to_string(i);
-               out << "for (int " << l[i] << " = 0; " << l[i] << " < " << fShape[i] << "; " << l[i] << "++) {\n";
+               out << SP << "for (int " << l[i] << " = 0; " << l[i] << " < " << fShape[i] << "; " << l[i] << "++) {\n";
                k++;
             }
          }
@@ -162,18 +165,24 @@ public:
          out << "sum += tensor_" << fNY << "[id];\n";
          for (size_t j = 0; j < size-1; j++) out << SP;
          out << "}\n";
+         if (fLogSoftmax) {
+            // log(softmax(x)) = (x - max) - log(sum), see the last-axis case above
+            for (size_t j = 0; j < size - 1; j++)
+               out << SP;
+            out << fType << " log_sum = " << logFunction << "(sum);\n";
+         }
          // normalize
          for (size_t j = 0; j < size-1; j++) out << SP;
          out << "for (int i = 0; i < " << fShape[axis] << "; i++) {\n";
          for (size_t j = 0; j < size; j++) out << SP;
          out << "size_t id = index + i";
-         if (stride[axis].GetVal() != "1") out << "*(" << stride[axis] << ");\n";
+         if (stride[axis].GetVal() != "1") out << "*(" << stride[axis] << ")";
+         out << ";\n";
          for (size_t j = 0; j < size; j++) out << SP;
-         out << "tensor_" << fNY << "[id] /= sum;\n";
-         if (fLogSoftmax) {
-            for (size_t j = 0; j < size; j++) out << SP;
-            out << "tensor_" << fNY << "[id] = " << logFunction << "(tensor_" << fNY << "[id]);\n";
-         }
+         if (fLogSoftmax)
+            out << "tensor_" << fNY << "[id] = tensor_" << fNX << "[id] - vmax - log_sum;\n";
+         else
+            out << "tensor_" << fNY << "[id] /= sum;\n";
          for (size_t j = 0; j < size-1; j++) out << SP;
          out << "}\n";
          //end loops

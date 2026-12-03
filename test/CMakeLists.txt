@@ -23,16 +23,16 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Event
                               DEPENDENCIES Hist MathCore)
 if(MSVC AND NOT CMAKE_GENERATOR MATCHES Ninja)
   add_custom_command(TARGET Event POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libEvent.dll
-                                     ${CMAKE_CURRENT_BINARY_DIR}/libEvent.dll)
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libEvent.dll
+                                                  ${CMAKE_CURRENT_BINARY_DIR}/libEvent.dll)
   if(NOT runtime_cxxmodules)
     add_custom_command(TARGET Event POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/libEvent_rdict.pcm
-                                       ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libEvent_rdict.pcm)
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_BINARY_DIR}/libEvent_rdict.pcm
+                                                    ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libEvent_rdict.pcm)
   else()
     add_custom_command(TARGET Event POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/Event.pcm
-                                     ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/Event.pcm)
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_BINARY_DIR}/Event.pcm
+                                                  ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/Event.pcm)
   endif()
 endif()
 ROOT_EXECUTABLE(eventexe MainEvent.cxx LIBRARIES Event RIO Tree TreePlayer Hist Net)
@@ -92,10 +92,22 @@ ROOT_ADD_TEST(test-vlazy COMMAND vlazy)
 #--helloso------------------------------------------------------------------------------------
 ROOT_GENERATE_DICTIONARY(G__Hello ${CMAKE_CURRENT_SOURCE_DIR}/Hello.h MODULE Hello DEPENDENCIES Gpad Graf Hist MathCore Matrix)
 ROOT_LINKER_LIBRARY(Hello Hello.cxx G__Hello.cxx LIBRARIES Graf Gpad)
+ROOT_SET_OUTPUT_DIRECTORIES(Hello)
+set_target_properties(Hello PROPERTIES PREFIX "")
 
 #--Aclockso------------------------------------------------------------------------------------
 ROOT_GENERATE_DICTIONARY(G__Aclock ${CMAKE_CURRENT_SOURCE_DIR}/Aclock.h MODULE Aclock DEPENDENCIES Graf Gpad MathCore)
 ROOT_LINKER_LIBRARY(Aclock Aclock.cxx G__Aclock.cxx LIBRARIES Graf Gpad)
+ROOT_SET_OUTPUT_DIRECTORIES(Aclock)
+set_target_properties(Aclock PROPERTIES PREFIX "")
+
+#--tetris------------------------------------------------------------------------------------
+if(TARGET Gui)
+  ROOT_GENERATE_DICTIONARY(G__Tetris ${CMAKE_CURRENT_SOURCE_DIR}/Tetris.h MODULE Tetris DEPENDENCIES Graf Gpad Gui MathCore)
+  ROOT_LINKER_LIBRARY(Tetris Tetris.cxx G__Tetris.cxx LIBRARIES Core Graf Gui MathCore)
+  ROOT_SET_OUTPUT_DIRECTORIES(Tetris)
+  set_target_properties(Tetris PROPERTIES PREFIX "")
+endif()
 
 #--bench------------------------------------------------------------------------------------
 ROOT_GENERATE_DICTIONARY(G__TBench ${CMAKE_CURRENT_SOURCE_DIR}/TBench.h MODULE TBench LINKDEF benchLinkDef.h DEPENDENCIES MathCore Tree)
@@ -172,18 +184,45 @@ if(opengl AND TARGET TreeViewer)
                   FAILREGEX "FAILED|Error in"
                   LABELS longtest)
   endif()
+  if(webgui AND TARGET ROOTCefDisplay)
+    ROOT_ADD_TEST(test-stressgraphics-cef
+                  RUN_SERIAL
+                  COMMAND stressGraphics -b -k -p=sgk --web=cef
+                  FAILREGEX "FAILED|Error in"
+                  LABELS longtest)
+  endif()
 endif()
 
 #--stressHistogram------------------------------------------------------------------------------------
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/stressHistogram.5.18.00.root ${CMAKE_CURRENT_BINARY_DIR} COPYONLY)
 ROOT_EXECUTABLE(stressHistogram stressHistogram.cxx LIBRARIES Hist RIO)
 ROOT_ADD_TEST(test-stresshistogram COMMAND stressHistogram FAILREGEX "FAILED|Error in" LABELS longtest)
+# The stresshistogram-interpreted test fails on Windows due to unresolved symbols with Visual Studio 2026
+if(MSVC AND MSVC_VERSION GREATER_EQUAL 1951)
+  set(_willfail WILLFAIL)
+endif()
 ROOT_ADD_TEST(test-stresshistogram-interpreted COMMAND ${root_exe} -b -q ${CMAKE_CURRENT_SOURCE_DIR}/stressHistogram.cxx
+              ${_willfail}
               FAILREGEX "FAILED|Error in")
 
 #--stressGUI---------------------------------------------------------------------------------------
 if(asimage)
-  ROOT_EXECUTABLE(stressGUI stressGUI.cxx LIBRARIES Gui Recorder GuiHtml ASImageGui)
+  ROOT_EXECUTABLE(stressGUI stressGUI.cxx LIBRARIES Gui Recorder GuiHtml ASImageUtils ASImageGui)
+
+  find_program(XVFB_RUN_EXECUTABLE NAMES xvfb-run)
+
+  if(XVFB_RUN_EXECUTABLE)
+    ROOT_ADD_TEST(test-stressgui-ref
+                  COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-ac -screen 0 1024x768x24" ./stressGUI -ref
+                  FIXTURES_SETUP fixtures-test-stressgui
+                  FAILREGEX "FAILED|Error in"
+                  LABELS longtest)
+    ROOT_ADD_TEST(test-stressgui-xvfb
+                  COMMAND ${XVFB_RUN_EXECUTABLE} -a -s "-ac -screen 0 1024x768x24" ./stressGUI
+                  FIXTURES_REQUIRED fixtures-test-stressgui
+                  FAILREGEX "FAILED|Error in"
+                  LABELS longtest)
+  endif()
 endif()
 
 #--stressSpectrum----------------------------------------------------------------------------------
@@ -217,8 +256,8 @@ ROOT_STANDARD_LIBRARY_PACKAGE(TrackMathCoreDict
                               DEPENDENCIES Core MathCore RIO GenVector Smatrix)
 if(MSVC AND NOT CMAKE_GENERATOR MATCHES Ninja)
   add_custom_command(TARGET TrackMathCoreDict POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libTrackMathCoreDict.dll
-                                     ${CMAKE_CURRENT_BINARY_DIR}/libTrackMathCoreDict.dll)
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/libTrackMathCoreDict.dll
+                                                  ${CMAKE_CURRENT_BINARY_DIR}/libTrackMathCoreDict.dll)
 endif()
 ROOT_EXECUTABLE(stressMathCore stressMathCore.cxx LIBRARIES MathCore Hist RIO Tree GenVector Smatrix)
 ROOT_ADD_TEST(test-stressmathcore COMMAND stressMathCore FAILREGEX "FAILED|Error in" LABELS longtest)

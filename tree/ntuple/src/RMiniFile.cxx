@@ -1,5 +1,4 @@
 /// \file RMiniFile.cxx
-/// \ingroup NTuple
 /// \author Jakob Blomer <jblomer@cern.ch>
 /// \date 2019-12-22
 
@@ -55,11 +54,6 @@
 #define R__LITTLE_ENDIAN 0
 #endif
 #endif /* R__LITTLE_ENDIAN */
-
-using ROOT::Internal::MakeUninitArray;
-using ROOT::Internal::RNTupleCompressor;
-using ROOT::Internal::RNTupleDecompressor;
-using ROOT::Internal::RNTupleSerializer;
 
 namespace {
 
@@ -162,7 +156,7 @@ public:
 };
 
 #pragma pack(push, 1)
-/// A name (type, identifies, ...) in the TFile binary format
+/// A name (type, identifier, ...) in the TFile binary format
 struct RTFString {
    unsigned char fLName{0};
    char fData[255];
@@ -225,7 +219,7 @@ struct RTFKey {
    {
       R__ASSERT(szObjInMem <= std::numeric_limits<std::uint32_t>::max());
       R__ASSERT(szObjOnDisk <= std::numeric_limits<std::uint32_t>::max());
-      // For writing, we alywas produce "big" keys with 64-bit SeekKey and SeekPdir.
+      // For writing, we always produce "big" keys with 64-bit SeekKey and SeekPdir.
       fVersion = fVersion + kBigKeyVersion;
       fObjLen = szObjInMem;
       fKeyLen = static_cast<RUInt16BE>(GetHeaderSize() + clName.GetSize() + objName.GetSize() + titleName.GetSize());
@@ -595,7 +589,7 @@ struct RBareFileHeader {
 };
 #pragma pack(pop)
 
-/// The artifical class name shown for opaque RNTuple keys (see TBasket)
+/// The artificial class name shown for opaque RNTuple keys (see TBasket)
 constexpr char const *kBlobClassName = "RBlob";
 /// The class name of the RNTuple anchor
 constexpr char const *kNTupleClassName = "ROOT::RNTuple";
@@ -617,7 +611,7 @@ struct RTFileControlBlock {
 /// like a TBasket.
 /// NOTE: out of anonymous namespace because otherwise ClassDefInline fails to compile
 /// on some platforms.
-class RKeyBlob : public TKey {
+class RKeyBlob : public TKey { // NOLINT(misc-use-internal-linkage)
 public:
    RKeyBlob() = default;
 
@@ -725,16 +719,15 @@ std::uint64_t ROOT::Internal::RMiniFileReader::SearchInDirectory(std::uint64_t &
 
 void ROOT::Internal::RMiniFileReader::LoadStreamerInfo()
 {
-   RTFHeader fileHeader;
-   ReadBuffer(&fileHeader, sizeof(fileHeader), 0);
-
-   const std::uint64_t seekKeyInfo = fileHeader.GetSeekInfo();
+   if (fIsBare)
+      return;
 
    RTFKey key;
-   ReadBuffer(&key, sizeof(key), seekKeyInfo);
+   ReadBuffer(&key, sizeof(key), fSeekKeyInfo);
 
-   const std::uint64_t nbytesInfo = fileHeader.GetNbytesInfo() - key.fKeyLen;
-   const std::uint64_t seekInfo = seekKeyInfo + key.fKeyLen;
+   R__ASSERT(fNbytesKeyAndInfo >= key.fKeyLen);
+   const std::uint64_t nbytesInfo = fNbytesKeyAndInfo - key.fKeyLen;
+   const std::uint64_t seekInfo = fSeekKeyInfo + key.fKeyLen;
    const std::uint32_t uncompLenInfo = key.fObjLen;
    auto streamerInfo = MakeUninitArray<char>(uncompLenInfo);
    if (nbytesInfo == uncompLenInfo) {
@@ -771,6 +764,9 @@ ROOT::RResult<ROOT::RNTuple> ROOT::Internal::RMiniFileReader::GetNTupleProper(st
 {
    RTFHeader fileHeader;
    ReadBuffer(&fileHeader, sizeof(fileHeader), 0);
+
+   fSeekKeyInfo = fileHeader.GetSeekInfo();
+   fNbytesKeyAndInfo = fileHeader.GetNbytesInfo();
 
    RTFKey key;
    RTFString name;
@@ -819,6 +815,7 @@ ROOT::RResult<ROOT::RNTuple> ROOT::Internal::RMiniFileReader::GetNTupleProper(st
 
    const auto objNbytes = key.GetSize() - key.fKeyLen;
    auto res = GetNTupleProperAtOffset(offset, objNbytes, key.fObjLen);
+
    return res;
 }
 
@@ -986,16 +983,24 @@ void ROOT::Internal::RNTupleFileWriter::RImplSimple::AllocateBuffers(std::size_t
    static_assert(kHeaderBlockSize % kBlockAlign == 0, "invalid header block size");
    if (bufferSize % kBlockAlign != 0)
       throw RException(R__FAIL("Buffer size not a multiple of alignment: " + std::to_string(bufferSize)));
-   fBlockSize = bufferSize;
+
+   assert(!fShared);
+
+   fShared = std::make_shared<RSharedData>(nullptr);
+
+   fShared->fBlockSize = bufferSize;
+   fShared->fControlBlock = std::make_unique<ROOT::Internal::RTFileControlBlock>();
 
    std::align_val_t blockAlign{kBlockAlign};
-   fHeaderBlock = static_cast<unsigned char *>(::operator new[](kHeaderBlockSize, blockAlign));
-   memset(fHeaderBlock, 0, kHeaderBlockSize);
-   fBlock = static_cast<unsigned char *>(::operator new[](fBlockSize, blockAlign));
-   memset(fBlock, 0, fBlockSize);
+   fShared->fHeaderBlock = static_cast<unsigned char *>(::operator new[](kHeaderBlockSize, blockAlign));
+   memset(fShared->fHeaderBlock, 0, kHeaderBlockSize);
+   fShared->fBlock = static_cast<unsigned char *>(::operator new[](fShared->fBlockSize, blockAlign));
+   memset(fShared->fBlock, 0, fShared->fBlockSize);
 }
 
-ROOT::Internal::RNTupleFileWriter::RImplSimple::~RImplSimple()
+ROOT::Internal::RNTupleFileWriter::RImplSimple::RSharedData::RSharedData(FILE *file) : fFile(file) {}
+
+ROOT::Internal::RNTupleFileWriter::RImplSimple::RSharedData::~RSharedData()
 {
    if (fFile)
       fclose(fFile);
@@ -1020,93 +1025,97 @@ int FSeek64(FILE *stream, std::int64_t offset, int origin)
 
 void ROOT::Internal::RNTupleFileWriter::RImplSimple::Flush()
 {
+   auto &shared = *fShared;
+
    // Write the last partially filled block, which may still need appropriate alignment for Direct I/O.
    // If it is the first block, get the updated header block.
-   if (fBlockOffset == 0) {
+   if (shared.fBlockOffset == 0) {
       std::size_t headerBlockSize = kHeaderBlockSize;
-      if (headerBlockSize > fFilePos) {
-         headerBlockSize = fFilePos;
+      if (headerBlockSize > shared.fFilePos) {
+         headerBlockSize = shared.fFilePos;
       }
-      memcpy(fBlock, fHeaderBlock, headerBlockSize);
+      memcpy(shared.fBlock, shared.fHeaderBlock, headerBlockSize);
    }
 
-   std::size_t retval = FSeek64(fFile, fBlockOffset, SEEK_SET);
+   std::size_t retval = FSeek64(shared.fFile, shared.fBlockOffset, SEEK_SET);
    if (retval)
       throw RException(R__FAIL(std::string("Seek failed: ") + strerror(errno)));
 
-   std::size_t lastBlockSize = fFilePos - fBlockOffset;
-   R__ASSERT(lastBlockSize <= fBlockSize);
-   if (fDirectIO) {
+   std::size_t lastBlockSize = shared.fFilePos - shared.fBlockOffset;
+   R__ASSERT(lastBlockSize <= shared.fBlockSize);
+   if (shared.fDirectIO) {
       // Round up to a multiple of kBlockAlign.
       lastBlockSize += kBlockAlign - 1;
       lastBlockSize = (lastBlockSize / kBlockAlign) * kBlockAlign;
-      R__ASSERT(lastBlockSize <= fBlockSize);
+      R__ASSERT(lastBlockSize <= shared.fBlockSize);
    }
-   retval = fwrite(fBlock, 1, lastBlockSize, fFile);
+   retval = fwrite(shared.fBlock, 1, lastBlockSize, shared.fFile);
    if (retval != lastBlockSize)
       throw RException(R__FAIL(std::string("write failed: ") + strerror(errno)));
 
    // Write the (updated) header block, unless it was part of the write above.
-   if (fBlockOffset > 0) {
-      retval = FSeek64(fFile, 0, SEEK_SET);
+   if (shared.fBlockOffset > 0) {
+      retval = FSeek64(shared.fFile, 0, SEEK_SET);
       if (retval)
          throw RException(R__FAIL(std::string("Seek failed: ") + strerror(errno)));
 
-      retval = fwrite(fHeaderBlock, 1, kHeaderBlockSize, fFile);
+      retval = fwrite(shared.fHeaderBlock, 1, kHeaderBlockSize, shared.fFile);
       if (retval != RImplSimple::kHeaderBlockSize)
          throw RException(R__FAIL(std::string("write failed: ") + strerror(errno)));
    }
 
-   retval = fflush(fFile);
+   retval = fflush(shared.fFile);
    if (retval)
       throw RException(R__FAIL(std::string("Flush failed: ") + strerror(errno)));
 }
 
 void ROOT::Internal::RNTupleFileWriter::RImplSimple::Write(const void *buffer, size_t nbytes, std::int64_t offset)
 {
-   R__ASSERT(fFile);
+   auto &shared = *fShared;
+
+   R__ASSERT(shared.fFile);
    size_t retval;
-   if ((offset >= 0) && (static_cast<std::uint64_t>(offset) != fFilePos)) {
-      fFilePos = offset;
+   if ((offset >= 0) && (static_cast<std::uint64_t>(offset) != shared.fFilePos)) {
+      shared.fFilePos = offset;
    }
 
    // Keep header block to overwrite on commit.
-   if (fFilePos < kHeaderBlockSize) {
+   if (shared.fFilePos < kHeaderBlockSize) {
       std::size_t headerBytes = nbytes;
-      if (fFilePos + headerBytes > kHeaderBlockSize) {
-         headerBytes = kHeaderBlockSize - fFilePos;
+      if (shared.fFilePos + headerBytes > kHeaderBlockSize) {
+         headerBytes = kHeaderBlockSize - shared.fFilePos;
       }
-      memcpy(fHeaderBlock + fFilePos, buffer, headerBytes);
+      memcpy(shared.fHeaderBlock + shared.fFilePos, buffer, headerBytes);
    }
 
-   R__ASSERT(fFilePos >= fBlockOffset);
+   R__ASSERT(shared.fFilePos >= shared.fBlockOffset);
 
    while (nbytes > 0) {
-      std::uint64_t posInBlock = fFilePos % fBlockSize;
-      std::uint64_t blockOffset = fFilePos - posInBlock;
-      if (blockOffset != fBlockOffset) {
+      std::uint64_t posInBlock = shared.fFilePos % shared.fBlockSize;
+      std::uint64_t blockOffset = shared.fFilePos - posInBlock;
+      if (blockOffset != shared.fBlockOffset) {
          // Write the block.
-         retval = FSeek64(fFile, fBlockOffset, SEEK_SET);
+         retval = FSeek64(shared.fFile, shared.fBlockOffset, SEEK_SET);
          if (retval)
             throw RException(R__FAIL(std::string("Seek failed: ") + strerror(errno)));
 
-         retval = fwrite(fBlock, 1, fBlockSize, fFile);
-         if (retval != fBlockSize)
+         retval = fwrite(shared.fBlock, 1, shared.fBlockSize, shared.fFile);
+         if (retval != shared.fBlockSize)
             throw RException(R__FAIL(std::string("write failed: ") + strerror(errno)));
 
          // Null the buffer contents for good measure.
-         memset(fBlock, 0, fBlockSize);
+         memset(shared.fBlock, 0, shared.fBlockSize);
       }
 
-      fBlockOffset = blockOffset;
+      shared.fBlockOffset = blockOffset;
       std::size_t blockSize = nbytes;
-      if (blockSize > fBlockSize - posInBlock) {
-         blockSize = fBlockSize - posInBlock;
+      if (blockSize > shared.fBlockSize - posInBlock) {
+         blockSize = shared.fBlockSize - posInBlock;
       }
-      memcpy(fBlock + posInBlock, buffer, blockSize);
+      memcpy(shared.fBlock + posInBlock, buffer, blockSize);
       buffer = static_cast<const unsigned char *>(buffer) + blockSize;
       nbytes -= blockSize;
-      fFilePos += blockSize;
+      shared.fFilePos += blockSize;
    }
 }
 
@@ -1116,20 +1125,22 @@ ROOT::Internal::RNTupleFileWriter::RImplSimple::WriteKey(const void *buffer, std
                                                          const std::string &className, const std::string &objectName,
                                                          const std::string &title)
 {
+   auto &shared = *fShared;
+
    if (offset > 0)
-      fKeyOffset = offset;
+      shared.fKeyOffset = offset;
    RTFString strClass{className};
    RTFString strObject{objectName};
    RTFString strTitle{title};
 
-   RTFKey key(fKeyOffset, directoryOffset, strClass, strObject, strTitle, len, nbytes);
-   Write(&key, key.GetHeaderSize(), fKeyOffset);
+   RTFKey key(shared.fKeyOffset, directoryOffset, strClass, strObject, strTitle, len, nbytes);
+   Write(&key, key.GetHeaderSize(), shared.fKeyOffset);
    Write(&strClass, strClass.GetSize());
    Write(&strObject, strObject.GetSize());
    Write(&strTitle, strTitle.GetSize());
-   auto offsetData = fFilePos;
+   auto offsetData = shared.fFilePos;
    // The next key starts after the data.
-   fKeyOffset = offsetData + nbytes;
+   shared.fKeyOffset = offsetData + nbytes;
    if (buffer)
       Write(buffer, nbytes);
 
@@ -1139,17 +1150,19 @@ ROOT::Internal::RNTupleFileWriter::RImplSimple::WriteKey(const void *buffer, std
 std::uint64_t ROOT::Internal::RNTupleFileWriter::RImplSimple::ReserveBlobKey(std::size_t nbytes, std::size_t len,
                                                                              unsigned char keyBuffer[kBlobKeyLen])
 {
+   auto &shared = *fShared;
+
    if (keyBuffer) {
-      PrepareBlobKey(fKeyOffset, nbytes, len, keyBuffer);
+      PrepareBlobKey(shared.fKeyOffset, nbytes, len, keyBuffer);
    } else {
       unsigned char localKeyBuffer[kBlobKeyLen];
-      PrepareBlobKey(fKeyOffset, nbytes, len, localKeyBuffer);
-      Write(localKeyBuffer, kBlobKeyLen, fKeyOffset);
+      PrepareBlobKey(shared.fKeyOffset, nbytes, len, localKeyBuffer);
+      Write(localKeyBuffer, kBlobKeyLen, shared.fKeyOffset);
    }
 
-   auto offsetData = fKeyOffset + kBlobKeyLen;
+   auto offsetData = shared.fKeyOffset + kBlobKeyLen;
    // The next key starts after the data.
-   fKeyOffset = offsetData + nbytes;
+   shared.fKeyOffset = offsetData + nbytes;
 
    return offsetData;
 }
@@ -1205,7 +1218,7 @@ std::uint64_t ROOT::Internal::RNTupleFileWriter::RImplTFile::ReserveBlobKey(size
 
 void ROOT::Internal::RNTupleFileWriter::RImplRFile::Write(const void *buffer, size_t nbytes, std::int64_t offset)
 {
-   auto *file = ROOT::Experimental::Internal::GetRFileTFile(*fFile);
+   auto *file = ROOT::Internal::GetRFileTFile(*fFile);
    file->Seek(offset);
    bool rv = file->WriteBuffer((char *)(buffer), nbytes);
    if (rv)
@@ -1215,18 +1228,17 @@ void ROOT::Internal::RNTupleFileWriter::RImplRFile::Write(const void *buffer, si
 std::uint64_t ROOT::Internal::RNTupleFileWriter::RImplRFile::ReserveBlobKey(size_t nbytes, size_t len,
                                                                             unsigned char keyBuffer[kBlobKeyLen])
 {
-   auto *file = ROOT::Experimental::Internal::GetRFileTFile(*fFile);
+   auto *file = ROOT::Internal::GetRFileTFile(*fFile);
    auto offsetData = RNTupleFileWriter::ReserveBlobKey(*this, *file, nbytes, len, keyBuffer);
    return offsetData;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 
-ROOT::Internal::RNTupleFileWriter::RNTupleFileWriter(std::string_view name, std::uint64_t maxKeySize, bool hidden)
-   : fIsHidden(hidden), fNTupleName(name)
+ROOT::Internal::RNTupleFileWriter::RNTupleFileWriter(std::string_view name, std::uint64_t maxKeySize, bool isHidden)
+   : fIsHidden(isHidden), fNTupleName(name)
 {
-   auto &fileSimple = fFile.emplace<RImplSimple>();
-   fileSimple.fControlBlock = std::make_unique<ROOT::Internal::RTFileControlBlock>();
+   fFile.emplace<RImplSimple>();
    fNTupleAnchor.fMaxKeySize = maxKeySize;
    auto infoRNTuple = RNTuple::Class()->GetStreamerInfo();
    fStreamerInfoMap[infoRNTuple->GetNumber()] = infoRNTuple;
@@ -1270,12 +1282,12 @@ ROOT::Internal::RNTupleFileWriter::Recreate(std::string_view ntupleName, std::st
    // RNTupleFileWriter::RImplSimple does its own buffering, turn off additional buffering from C stdio.
    std::setvbuf(fileStream, nullptr, _IONBF, 0);
 
-   auto writer =
-      std::unique_ptr<RNTupleFileWriter>(new RNTupleFileWriter(ntupleName, options.GetMaxKeySize(), /*hidden=*/false));
+   auto writer = std::unique_ptr<RNTupleFileWriter>(
+      new RNTupleFileWriter(ntupleName, options.GetMaxKeySize(), /*isHidden=*/false));
    RImplSimple &fileSimple = std::get<RImplSimple>(writer->fFile);
-   fileSimple.fFile = fileStream;
-   fileSimple.fDirectIO = options.GetUseDirectIO();
    fileSimple.AllocateBuffers(options.GetWriteBufferSize());
+   fileSimple.fShared->fFile = fileStream;
+   fileSimple.fShared->fDirectIO = options.GetUseDirectIO();
    writer->fFileName = fileName;
 
    int defaultCompression = options.GetCompression();
@@ -1307,10 +1319,10 @@ ROOT::Internal::RNTupleFileWriter::Append(std::string_view ntupleName, TDirector
 }
 
 std::unique_ptr<ROOT::Internal::RNTupleFileWriter>
-ROOT::Internal::RNTupleFileWriter::Append(std::string_view ntupleName, ROOT::Experimental::RFile &file,
-                                          std::string_view ntupleDir, std::uint64_t maxKeySize)
+ROOT::Internal::RNTupleFileWriter::Append(std::string_view ntupleName, ROOT::RFile &file, std::string_view ntupleDir,
+                                          std::uint64_t maxKeySize)
 {
-   auto writer = std::unique_ptr<RNTupleFileWriter>(new RNTupleFileWriter(ntupleName, maxKeySize, /*hidden=*/false));
+   auto writer = std::unique_ptr<RNTupleFileWriter>(new RNTupleFileWriter(ntupleName, maxKeySize, /*isHidden=*/false));
    auto &rfile = writer->fFile.emplace<RImplRFile>();
    rfile.fFile = &file;
    R__ASSERT(ntupleDir.empty() || ntupleDir[ntupleDir.size() - 1] == '/');
@@ -1321,11 +1333,20 @@ ROOT::Internal::RNTupleFileWriter::Append(std::string_view ntupleName, ROOT::Exp
 std::unique_ptr<ROOT::Internal::RNTupleFileWriter>
 ROOT::Internal::RNTupleFileWriter::CloneAsHidden(std::string_view ntupleName) const
 {
-   if (auto *file = std::get_if<RImplTFile>(&fFile)) {
-      return Append(ntupleName, *file->fDirectory, fNTupleAnchor.fMaxKeySize, /* hidden= */ true);
+   if (auto *tfile = std::get_if<RImplTFile>(&fFile)) {
+      return Append(ntupleName, *tfile->fDirectory, fNTupleAnchor.fMaxKeySize, /* isHidden= */ true);
+   } else if (auto *file = std::get_if<RImplSimple>(&fFile)) {
+      if (fIsBare)
+         throw ROOT::RException(R__FAIL("cloning a bare file is currently unsupported"));
+
+      auto writer = std::unique_ptr<RNTupleFileWriter>(
+         new RNTupleFileWriter(ntupleName, fNTupleAnchor.GetMaxKeySize(), /* isHidden= */ true));
+      auto &clonedFile = std::get<RImplSimple>(writer->fFile);
+      clonedFile.fShared = file->fShared;
+      return writer;
    }
-   // TODO: support also non-TFile-based writers
-   throw ROOT::RException(R__FAIL("cannot clone a non-TFile-based RNTupleFileWriter."));
+   // TODO: support also RFile-based writers
+   throw ROOT::RException(R__FAIL("cannot clone an RFile-based RNTupleFileWriter."));
 }
 
 void ROOT::Internal::RNTupleFileWriter::Seek(std::uint64_t offset)
@@ -1334,8 +1355,8 @@ void ROOT::Internal::RNTupleFileWriter::Seek(std::uint64_t offset)
    if (!fileSimple)
       throw RException(R__FAIL("invalid attempt to seek non-simple writer"));
 
-   fileSimple->fFilePos = offset;
-   fileSimple->fKeyOffset = offset;
+   fileSimple->fShared->fFilePos = offset;
+   fileSimple->fShared->fKeyOffset = offset;
    // The next Write() will Flush() if necessary.
 }
 
@@ -1379,7 +1400,7 @@ ROOT::Internal::RNTupleLink ROOT::Internal::RNTupleFileWriter::Commit(int compre
    } else if (auto fileRFile = std::get_if<RImplRFile>(&fFile)) {
       // Same as the case above but handled via RFile
       fileRFile->fFile->Put(fileRFile->fDir + fNTupleName, fNTupleAnchor);
-      WriteStreamerInfoToFile(ROOT::Experimental::Internal::GetRFileTFile(*fileRFile->fFile));
+      WriteStreamerInfoToFile(ROOT::Internal::GetRFileTFile(*fileRFile->fFile));
       auto key = fileRFile->fFile->GetKeyInfo(fNTupleName);
       R__ASSERT(key);
       anchorInfo.fLocator.SetPosition(key->GetSeekKey() + key->GetNBytesKey());
@@ -1388,36 +1409,36 @@ ROOT::Internal::RNTupleLink ROOT::Internal::RNTupleFileWriter::Commit(int compre
    } else {
       // Writing by C file stream: prepare the container format header and stream the RNTuple anchor object
       auto &fileSimple = std::get<RImplSimple>(fFile);
-
-      RTFNTuple ntupleOnDisk(fNTupleAnchor);
-      anchorInfo.fLocator.SetPosition(fileSimple.fControlBlock->fSeekNTuple);
+      auto &shared = *fileSimple.fShared;
 
       if (fIsBare) {
+         RTFNTuple ntupleOnDisk(fNTupleAnchor);
+
          // Compute the checksum
          std::uint64_t checksum = XXH3_64bits(ntupleOnDisk.GetPtrCkData(), ntupleOnDisk.GetSizeCkData());
-         memcpy(fileSimple.fHeaderBlock + fileSimple.fControlBlock->fSeekNTuple, &ntupleOnDisk, ntupleOnDisk.GetSize());
-         memcpy(fileSimple.fHeaderBlock + fileSimple.fControlBlock->fSeekNTuple + ntupleOnDisk.GetSize(), &checksum,
+         memcpy(shared.fHeaderBlock + shared.fControlBlock->fSeekNTuple, &ntupleOnDisk, ntupleOnDisk.GetSize());
+         memcpy(shared.fHeaderBlock + shared.fControlBlock->fSeekNTuple + ntupleOnDisk.GetSize(), &checksum,
                 sizeof(checksum));
          fileSimple.Flush();
 
+         anchorInfo.fLocator.SetPosition(shared.fControlBlock->fSeekNTuple);
          anchorInfo.fLocator.SetNBytesOnStorage(ntupleOnDisk.GetSize());
       } else {
-         auto anchorSize = WriteTFileNTupleKey(compression);
-         WriteTFileKeysList(anchorSize); // NOTE: this is written uncompressed
-         WriteTFileStreamerInfo(compression);
-         WriteTFileFreeList(); // NOTE: this is written uncompressed
+         anchorInfo = WriteTFileNTupleKey(compression);
+         if (!fIsHidden) {
+            WriteTFileKeysList(anchorInfo.fLocator.GetNBytesOnStorage()); // NOTE: this is written uncompressed
+            WriteTFileStreamerInfo(compression);
+            WriteTFileFreeList(); // NOTE: this is written uncompressed
 
-         // Update header and TFile record
-         memcpy(fileSimple.fHeaderBlock, &fileSimple.fControlBlock->fHeader,
-                fileSimple.fControlBlock->fHeader.GetSize());
-         R__ASSERT(fileSimple.fControlBlock->fSeekFileRecord + fileSimple.fControlBlock->fFileRecord.GetSize() <
-                   RImplSimple::kHeaderBlockSize);
-         memcpy(fileSimple.fHeaderBlock + fileSimple.fControlBlock->fSeekFileRecord,
-                &fileSimple.fControlBlock->fFileRecord, fileSimple.fControlBlock->fFileRecord.GetSize());
+            // Update header and TFile record
+            memcpy(shared.fHeaderBlock, &shared.fControlBlock->fHeader, shared.fControlBlock->fHeader.GetSize());
+            R__ASSERT(shared.fControlBlock->fSeekFileRecord + shared.fControlBlock->fFileRecord.GetSize() <
+                      RImplSimple::kHeaderBlockSize);
+            memcpy(shared.fHeaderBlock + shared.fControlBlock->fSeekFileRecord, &shared.fControlBlock->fFileRecord,
+                   shared.fControlBlock->fFileRecord.GetSize());
+         }
 
          fileSimple.Flush();
-
-         anchorInfo.fLocator.SetNBytesOnStorage(anchorSize);
       }
    }
 
@@ -1498,8 +1519,8 @@ ROOT::Internal::RNTupleFileWriter::ReserveBlob(size_t nbytes, size_t len, unsign
    std::uint64_t offset;
    if (auto *fileSimple = std::get_if<RImplSimple>(&fFile)) {
       if (fIsBare) {
-         offset = fileSimple->fKeyOffset;
-         fileSimple->fKeyOffset += nbytes;
+         offset = fileSimple->fShared->fKeyOffset;
+         fileSimple->fShared->fKeyOffset += nbytes;
       } else {
          offset = fileSimple->ReserveBlobKey(nbytes, len, keyBuffer);
       }
@@ -1553,11 +1574,11 @@ void ROOT::Internal::RNTupleFileWriter::WriteBareFileSkeleton(int defaultCompres
 
    // Write zero-initialized ntuple to reserve the space; will be overwritten on commit
    RTFNTuple ntupleOnDisk;
-   fileSimple.fControlBlock->fSeekNTuple = fileSimple.fFilePos;
+   fileSimple.fShared->fControlBlock->fSeekNTuple = fileSimple.fShared->fFilePos;
    fileSimple.Write(&ntupleOnDisk, ntupleOnDisk.GetSize());
    std::uint64_t checksum = 0;
    fileSimple.Write(&checksum, sizeof(checksum));
-   fileSimple.fKeyOffset = fileSimple.fFilePos;
+   fileSimple.fShared->fKeyOffset = fileSimple.fShared->fFilePos;
 }
 
 void ROOT::Internal::RNTupleFileWriter::WriteTFileStreamerInfo(int compression)
@@ -1582,9 +1603,9 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileStreamerInfo(int compression)
    RTFString strStreamerInfo{"StreamerInfo"};
    RTFString strStreamerTitle{"Doubly linked list"};
    auto &fileSimple = std::get<RImplSimple>(fFile);
-   fileSimple.fControlBlock->fHeader.SetSeekInfo(fileSimple.fKeyOffset);
-   auto keyLen = RTFKey(fileSimple.fControlBlock->fHeader.GetSeekInfo(), RTFHeader::kBEGIN, strTList, strStreamerInfo,
-                        strStreamerTitle, 0)
+   fileSimple.fShared->fControlBlock->fHeader.SetSeekInfo(fileSimple.fShared->fKeyOffset);
+   auto keyLen = RTFKey(fileSimple.fShared->fControlBlock->fHeader.GetSeekInfo(), RTFHeader::kBEGIN, strTList,
+                        strStreamerInfo, strStreamerTitle, 0)
                     .fKeyLen;
 
    TBufferFile buffer(TBuffer::kWrite, keyLen + 1);
@@ -1598,10 +1619,10 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileStreamerInfo(int compression)
    auto szZipStreamerInfos = RNTupleCompressor::Zip(bufPayload, lenPayload, compression, zipStreamerInfos.get());
 
    fileSimple.WriteKey(zipStreamerInfos.get(), szZipStreamerInfos, lenPayload,
-                       fileSimple.fControlBlock->fHeader.GetSeekInfo(), RTFHeader::kBEGIN, "TList", "StreamerInfo",
-                       "Doubly linked list");
-   fileSimple.fControlBlock->fHeader.SetNbytesInfo(fileSimple.fFilePos -
-                                                   fileSimple.fControlBlock->fHeader.GetSeekInfo());
+                       fileSimple.fShared->fControlBlock->fHeader.GetSeekInfo(), RTFHeader::kBEGIN, "TList",
+                       "StreamerInfo", "Doubly linked list");
+   fileSimple.fShared->fControlBlock->fHeader.SetNbytesInfo(fileSimple.fShared->fFilePos -
+                                                            fileSimple.fShared->fControlBlock->fHeader.GetSeekInfo());
 }
 
 void ROOT::Internal::RNTupleFileWriter::WriteTFileKeysList(std::uint64_t anchorSize)
@@ -1612,14 +1633,16 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileKeysList(std::uint64_t anchorS
    RTFString strFileName{fFileName};
 
    auto &fileSimple = std::get<RImplSimple>(fFile);
-   RTFKey keyRNTuple(fileSimple.fControlBlock->fSeekNTuple, RTFHeader::kBEGIN, strRNTupleClass, strRNTupleName,
+   RTFKey keyRNTuple(fileSimple.fShared->fControlBlock->fSeekNTuple, RTFHeader::kBEGIN, strRNTupleClass, strRNTupleName,
                      strEmpty, RTFNTuple::GetSizePlusChecksum(), anchorSize);
 
-   fileSimple.fControlBlock->fFileRecord.SetSeekKeys(fileSimple.fKeyOffset);
+   auto &fileShared = *fileSimple.fShared;
+   fileSimple.fShared->fControlBlock->fFileRecord.SetSeekKeys(fileShared.fKeyOffset);
    RTFKeyList keyList{1};
-   RTFKey keyKeyList(fileSimple.fControlBlock->fFileRecord.GetSeekKeys(), RTFHeader::kBEGIN, strEmpty, strFileName,
-                     strEmpty, keyList.GetSize() + keyRNTuple.fKeyLen);
-   fileSimple.Write(&keyKeyList, keyKeyList.GetHeaderSize(), fileSimple.fControlBlock->fFileRecord.GetSeekKeys());
+   RTFKey keyKeyList(fileSimple.fShared->fControlBlock->fFileRecord.GetSeekKeys(), RTFHeader::kBEGIN, strEmpty,
+                     strFileName, strEmpty, keyList.GetSize() + keyRNTuple.fKeyLen);
+   fileSimple.Write(&keyKeyList, keyKeyList.GetHeaderSize(),
+                    fileSimple.fShared->fControlBlock->fFileRecord.GetSeekKeys());
    fileSimple.Write(&strEmpty, strEmpty.GetSize());
    fileSimple.Write(&strFileName, strFileName.GetSize());
    fileSimple.Write(&strEmpty, strEmpty.GetSize());
@@ -1629,30 +1652,31 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileKeysList(std::uint64_t anchorS
    fileSimple.Write(&strRNTupleClass, strRNTupleClass.GetSize());
    fileSimple.Write(&strRNTupleName, strRNTupleName.GetSize());
    fileSimple.Write(&strEmpty, strEmpty.GetSize());
-   fileSimple.fControlBlock->fFileRecord.fNBytesKeys =
-      fileSimple.fFilePos - fileSimple.fControlBlock->fFileRecord.GetSeekKeys();
-   fileSimple.fKeyOffset = fileSimple.fFilePos;
+   fileSimple.fShared->fControlBlock->fFileRecord.fNBytesKeys =
+      fileShared.fFilePos - fileSimple.fShared->fControlBlock->fFileRecord.GetSeekKeys();
+   fileShared.fKeyOffset = fileShared.fFilePos;
 }
 
 void ROOT::Internal::RNTupleFileWriter::WriteTFileFreeList()
 {
    auto &fileSimple = std::get<RImplSimple>(fFile);
-   fileSimple.fControlBlock->fHeader.SetSeekFree(fileSimple.fKeyOffset);
+   auto &fileShared = *fileSimple.fShared;
+   fileSimple.fShared->fControlBlock->fHeader.SetSeekFree(fileShared.fKeyOffset);
    RTFString strEmpty;
    RTFString strFileName{fFileName};
    RTFFreeEntry freeEntry;
-   RTFKey keyFreeList(fileSimple.fControlBlock->fHeader.GetSeekFree(), RTFHeader::kBEGIN, strEmpty, strFileName,
-                      strEmpty, freeEntry.GetSize());
-   std::uint64_t firstFree = fileSimple.fControlBlock->fHeader.GetSeekFree() + keyFreeList.GetSize();
+   RTFKey keyFreeList(fileSimple.fShared->fControlBlock->fHeader.GetSeekFree(), RTFHeader::kBEGIN, strEmpty,
+                      strFileName, strEmpty, freeEntry.GetSize());
+   std::uint64_t firstFree = fileSimple.fShared->fControlBlock->fHeader.GetSeekFree() + keyFreeList.GetSize();
    freeEntry.Set(firstFree, std::max(2000000000ULL, ((firstFree / 1000000000ULL) + 1) * 1000000000ULL));
    fileSimple.WriteKey(&freeEntry, freeEntry.GetSize(), freeEntry.GetSize(),
-                       fileSimple.fControlBlock->fHeader.GetSeekFree(), RTFHeader::kBEGIN, "", fFileName, "");
-   fileSimple.fControlBlock->fHeader.SetNbytesFree(fileSimple.fFilePos -
-                                                   fileSimple.fControlBlock->fHeader.GetSeekFree());
-   fileSimple.fControlBlock->fHeader.SetEnd(fileSimple.fFilePos);
+                       fileSimple.fShared->fControlBlock->fHeader.GetSeekFree(), RTFHeader::kBEGIN, "", fFileName, "");
+   fileSimple.fShared->fControlBlock->fHeader.SetNbytesFree(fileShared.fFilePos -
+                                                            fileSimple.fShared->fControlBlock->fHeader.GetSeekFree());
+   fileSimple.fShared->fControlBlock->fHeader.SetEnd(fileShared.fFilePos);
 }
 
-std::uint64_t ROOT::Internal::RNTupleFileWriter::WriteTFileNTupleKey(int compression)
+ROOT::Internal::RNTupleLink ROOT::Internal::RNTupleFileWriter::WriteTFileNTupleKey(int compression)
 {
    RTFString strRNTupleClass{"ROOT::RNTuple"};
    RTFString strRNTupleName{fNTupleName};
@@ -1661,7 +1685,7 @@ std::uint64_t ROOT::Internal::RNTupleFileWriter::WriteTFileNTupleKey(int compres
    RTFNTuple ntupleOnDisk(fNTupleAnchor);
    RUInt64BE checksum{XXH3_64bits(ntupleOnDisk.GetPtrCkData(), ntupleOnDisk.GetSizeCkData())};
    auto &fileSimple = std::get<RImplSimple>(fFile);
-   fileSimple.fControlBlock->fSeekNTuple = fileSimple.fKeyOffset;
+   fileSimple.fShared->fControlBlock->fSeekNTuple = fileSimple.fShared->fKeyOffset;
 
    char keyBuf[RTFNTuple::GetSizePlusChecksum()];
 
@@ -1673,9 +1697,16 @@ std::uint64_t ROOT::Internal::RNTupleFileWriter::WriteTFileNTupleKey(int compres
    char zipAnchor[RTFNTuple::GetSizePlusChecksum()];
    auto szZipAnchor = RNTupleCompressor::Zip(keyBuf, sizeAnchor, compression, zipAnchor);
 
-   fileSimple.WriteKey(zipAnchor, szZipAnchor, sizeof(keyBuf), fileSimple.fControlBlock->fSeekNTuple, RTFHeader::kBEGIN,
-                       "ROOT::RNTuple", fNTupleName, "");
-   return szZipAnchor;
+   ROOT::Internal::RNTupleLink anchorLink;
+   auto anchorOffset =
+      fileSimple.WriteKey(zipAnchor, szZipAnchor, sizeof(keyBuf), fileSimple.fShared->fControlBlock->fSeekNTuple,
+                          RTFHeader::kBEGIN, "ROOT::RNTuple", fNTupleName, "");
+
+   assert(szZipAnchor < std::numeric_limits<decltype(anchorLink.fLength)>::max());
+   anchorLink.fLength = sizeof(keyBuf);
+   anchorLink.fLocator.SetPosition(anchorOffset);
+   anchorLink.fLocator.SetNBytesOnStorage(szZipAnchor);
+   return anchorLink;
 }
 
 void ROOT::Internal::RNTupleFileWriter::WriteTFileSkeleton(int defaultCompression)
@@ -1685,7 +1716,7 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileSkeleton(int defaultCompressio
    RTFString strEmpty;
 
    auto &fileSimple = std::get<RImplSimple>(fFile);
-   fileSimple.fControlBlock->fHeader = RTFHeader(defaultCompression);
+   fileSimple.fShared->fControlBlock->fHeader = RTFHeader(defaultCompression);
 
    RTFUUID uuid;
 
@@ -1693,8 +1724,8 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileSkeleton(int defaultCompressio
    RTFKey keyRoot(RTFHeader::kBEGIN, 0, strTFile, strFileName, strEmpty,
                   sizeof(RTFDirectory) + strFileName.GetSize() + strEmpty.GetSize() + uuid.GetSize());
    std::uint32_t nbytesName = keyRoot.fKeyLen + strFileName.GetSize() + 1;
-   fileSimple.fControlBlock->fFileRecord.fNBytesName = nbytesName;
-   fileSimple.fControlBlock->fHeader.SetNbytesName(nbytesName);
+   fileSimple.fShared->fControlBlock->fFileRecord.fNBytesName = nbytesName;
+   fileSimple.fShared->fControlBlock->fHeader.SetNbytesName(nbytesName);
 
    fileSimple.Write(&keyRoot, keyRoot.GetHeaderSize(), RTFHeader::kBEGIN);
    // Write class name, object name, and title for the TFile key.
@@ -1705,13 +1736,14 @@ void ROOT::Internal::RNTupleFileWriter::WriteTFileSkeleton(int defaultCompressio
    fileSimple.Write(&strFileName, strFileName.GetSize());
    fileSimple.Write(&strEmpty, strEmpty.GetSize());
    // Will be overwritten on commit
-   fileSimple.fControlBlock->fSeekFileRecord = fileSimple.fFilePos;
-   fileSimple.Write(&fileSimple.fControlBlock->fFileRecord, fileSimple.fControlBlock->fFileRecord.GetSize());
+   fileSimple.fShared->fControlBlock->fSeekFileRecord = fileSimple.fShared->fFilePos;
+   fileSimple.Write(&fileSimple.fShared->fControlBlock->fFileRecord,
+                    fileSimple.fShared->fControlBlock->fFileRecord.GetSize());
    fileSimple.Write(&uuid, uuid.GetSize());
 
    // Padding bytes to allow the TFile record to grow for a big file
    RUInt32BE padding{0};
    for (int i = 0; i < 3; ++i)
       fileSimple.Write(&padding, sizeof(padding));
-   fileSimple.fKeyOffset = fileSimple.fFilePos;
+   fileSimple.fShared->fKeyOffset = fileSimple.fShared->fFilePos;
 }

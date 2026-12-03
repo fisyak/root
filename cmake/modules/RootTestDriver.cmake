@@ -89,15 +89,17 @@ if(ENV)
     # value as a single string.
     string(REPLACE ";" "\\;" pair "${pair}")
 
-    # Split KEY=VALUE into a 2-element CMake list: [KEY;VALUE]
-    string(REGEX REPLACE "^([^=]+)=(.*)$" "\\1;\\2" pair "${pair}")
+    # Split KEY=VALUE
+    string(REGEX REPLACE "^([^=]+)=(.*)$" "\\1" var "${pair}")
+    string(REGEX REPLACE "^([^=]+)=(.*)$" "\\2" val "${pair}")
 
-    list(GET pair 0 var)
-    list(GET pair 1 val)
-
-    # As before, quoting is important here so the semicolons are not
-    # interpreted as list separators.
-    set(ENV{${var}} "${val}")
+    if(val STREQUAL "")
+      unset(ENV{${var}})
+    else()
+      # As before, quoting is important here so the semicolons are not
+      # interpreted as list separators.
+      set(ENV{${var}} "${val}")
+    endif()
 
     if(DBG)
       message(STATUS "testdriver[ENV]:${var}==>${val}")
@@ -146,6 +148,15 @@ if(CMD)
 
   if(IN)
     set(_input INPUT_FILE ${IN})
+  elseif(UNIX)
+    # Don't let the test inherit the terminal that ctest might run in as
+    # stdin. Tests are wrapped in coreutils timeout, which moves them to a
+    # background process group, so any terminal access (like the tcsetattr()
+    # in the pdb.Pdb constructor since Python 3.15, which doctest triggers)
+    # would stop them with SIGTTOU until the test times out.
+    set(_input INPUT_FILE /dev/null)
+  else()
+    set(_input INPUT_FILE NUL)
   endif()
 
   if(OUT)

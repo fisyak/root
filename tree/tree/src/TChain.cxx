@@ -62,8 +62,8 @@ the trees in the chain.
 #include "TVirtualMutex.h"
 #include "TVirtualPerfStats.h"
 #include "strlcpy.h"
-#include "snprintf.h"
 
+#include <cstdio>
 #include <string_view>
 #include "ROOT/StringUtils.hxx"
 
@@ -1132,76 +1132,6 @@ TObjArray* TChain::GetListOfLeaves()
       return fTree->GetListOfLeaves();
    }
    return nullptr;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Return maximum of column with name columname.
-
-Double_t TChain::GetMaximum(const char* columname)
-{
-   Double_t cmax = -DBL_MAX;
-   TLeaf *leaf = nullptr;
-   TBranch *branch = nullptr;
-   Int_t treenumber = -1;
-   for (Long64_t i = 0; i < fEntries; ++i) {
-      Long64_t entryNumber = this->GetEntryNumber(i);
-      if (entryNumber < 0)
-         break;
-      Long64_t localEntryNumber = this->LoadTree(entryNumber);
-      if (localEntryNumber < 0)
-         break;
-      if (treenumber != this->GetTreeNumber()) {
-         leaf = this->GetLeaf(columname);
-         if (leaf)
-            branch = leaf->GetBranch();
-      }
-      treenumber = this->GetTreeNumber();
-      if (!branch)
-         continue;
-      branch->GetEntry(localEntryNumber);
-      for (Int_t j = 0; j < leaf->GetLen(); ++j) {
-         Double_t val = leaf->GetValue(j);
-         if (val > cmax) {
-            cmax = val;
-         }
-      }
-   }
-   return cmax;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Return minimum of column with name columname.
-
-Double_t TChain::GetMinimum(const char* columname)
-{
-   Double_t cmin = DBL_MAX;
-   TLeaf *leaf = nullptr;
-   TBranch *branch = nullptr;
-   Int_t treenumber = -1;
-   for (Long64_t i = 0; i < fEntries; ++i) {
-      Long64_t entryNumber = this->GetEntryNumber(i);
-      if (entryNumber < 0)
-         break;
-      Long64_t localEntryNumber = this->LoadTree(entryNumber);
-      if (localEntryNumber < 0)
-         break;
-      if (treenumber != this->GetTreeNumber()) {
-         leaf = this->GetLeaf(columname);
-         if (leaf)
-            branch = leaf->GetBranch();
-      }
-      treenumber = this->GetTreeNumber();
-      if (!branch)
-         continue;
-      branch->GetEntry(localEntryNumber);
-      for (Int_t j = 0; j < leaf->GetLen(); ++j) {
-         Double_t val = leaf->GetValue(j);
-         if (val < cmin) {
-            cmin = val;
-         }
-      }
-   }
-   return cmin;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

@@ -6,6 +6,8 @@ import { createMenu } from './menu.mjs';
 import { detectRightButton, injectStyle } from './utils.mjs';
 
 
+const kBrFloat = 'float', kBrFix = 'fix';
+
 /** @summary Current hierarchy painter
   * @desc Instance of {@link HierarchyPainter} object
   * @private */
@@ -57,14 +59,14 @@ class MDIDisplay extends BasePainter {
    }
 
    /** @summary method dedicated to iterate over existing panels
-     * @param {function} userfunc is called with arguments (frame)
+     * @param {Function} userfunc is called with arguments (frame)
      * @param {boolean} only_visible let select only visible frames */
    forEachFrame(userfunc, only_visible) {
       console.warn(`forEachFrame not implemented in MDIDisplay ${typeof userfunc} ${only_visible}`);
    }
 
    /** @summary method dedicated to iterate over existing panels
-     * @param {function} userfunc is called with arguments (painter, frame)
+     * @param {Function} userfunc is called with arguments (painter, frame)
      * @param {boolean} only_visible let select only visible frames */
    forEachPainter(userfunc, only_visible) {
       this.forEachFrame(frame => {
@@ -342,7 +344,7 @@ class GridDisplay extends MDIDisplay {
             group.node = elem.node();
 
          if (handle.vertical)
-            elem.style('float', 'bottom').style('height', group.size.toFixed(2) + '%').style('width', '100%');
+            elem.style('height', group.size.toFixed(2) + '%').style('width', '100%');
          else
             elem.style('float', 'left').style('width', group.size.toFixed(2) + '%').style('height', '100%');
 
@@ -1214,7 +1216,7 @@ class BatchDisplay extends MDIDisplay {
 
       const frame =
          this.jsdom_body.append('div')
-             .style('visible', 'hidden')
+             .style('visibility', 'hidden')
              .attr('width', this.width).attr('height', this.height)
              .style('width', this.width + 'px').style('height', this.height + 'px')
              .attr('id', 'jsroot_batch_' + this.frames.length)
@@ -1373,19 +1375,19 @@ class BrowserLayout {
             text_color = settings.DarkMode ? '#ddd' : 'inherit',
             input_style = settings.DarkMode ? `background-color: #222; color: ${text_color}` : '';
 
-      injectStyle(
-         '.jsroot_browser { pointer-events: none; position: absolute; left: 0px; top: 0px; bottom: 0px; right: 0px; margin: 0px; border: 0px; overflow: hidden; }' +
-         `.jsroot_draw_area { background-color: ${bkgr_color}; overflow: hidden; margin: 0px; border: 0px; }` +
-         `.jsroot_browser_area { color: ${text_color}; background-color: ${bkgr_color}; font-size: 12px; font-family: Verdana; pointer-events: all; box-sizing: initial; }` +
-         `.jsroot_browser_area input { ${input_style} }` +
-         `.jsroot_browser_area select { ${input_style} }` +
-         `.jsroot_browser_title { font-family: Verdana; font-size: 20px; color: ${title_color}; }` +
-         '.jsroot_browser_btns { pointer-events: all; display: flex; flex-direction: column; }' +
-         '.jsroot_browser_area p { margin-top: 5px; margin-bottom: 5px; white-space: nowrap; }' +
-         '.jsroot_browser_hierarchy { flex: 1; margin-top: 2px; }' +
-         `.jsroot_status_area { background-color: ${bkgr_color}; overflow: hidden; font-size: 12px; font-family: Verdana; pointer-events: all; }` +
-         '.jsroot_browser_resize { position: absolute; right: 3px; bottom: 3px; margin-bottom: 0px; margin-right: 0px; opacity: 0.5; cursor: se-resize; z-index: 1; }',
-         this.main().node(), 'browser_layout_style');
+      injectStyle(`
+.jsroot_browser { pointer-events: none; position: absolute; left: 0px; top: 0px; bottom: 0px; right: 0px; margin: 0px; border: 0px; overflow: hidden; }
+.jsroot_draw_area { background-color: ${bkgr_color}; overflow: hidden; margin: 0px; border: 0px; }
+.jsroot_browser_area { color: ${text_color}; background-color: ${bkgr_color}; font-size: 12px; font-family: Verdana; pointer-events: all; box-sizing: initial; }
+.jsroot_browser_area input { ${input_style} }
+.jsroot_browser_area select { ${input_style} }
+.jsroot_browser_title { font-family: Verdana; font-size: 20px; color: ${title_color}; }
+.jsroot_browser_btns { pointer-events: all; display: flex; flex-direction: column; }
+.jsroot_browser_area p { margin-top: 5px; margin-bottom: 5px; white-space: nowrap; }
+.jsroot_browser_hierarchy { flex: 1; margin-top: 2px; }
+.jsroot_status_area { background-color: ${bkgr_color}; overflow: hidden; font-size: 12px; font-family: Verdana; pointer-events: all; }
+.jsroot_browser_resize { position: absolute; right: 3px; bottom: 3px; margin-bottom: 0px; margin-right: 0px; opacity: 0.5; cursor: se-resize; z-index: 1; }
+`, this.main().node(), 'browser_layout_style');
    }
 
    /** @summary method used to create basic elements
@@ -1453,7 +1455,7 @@ class BrowserLayout {
       if (!keep_status)
          this.createStatusLine(0, 'delete');
 
-      this.toggleBrowserVisisbility(true);
+      this.toggleBrowserVisibility(true);
 
       if (keep_status) {
          // try to delete only content, not status
@@ -1481,7 +1483,7 @@ class BrowserLayout {
       const main = this.browser(),
             elem = !main.empty() ? main.select('.jsroot_browser_title') : null;
       if (elem)
-         elem.text(title).style('cursor', this.browser_kind === 'flex' ? 'move' : null);
+         elem.text(title).style('cursor', this.browser_kind === kBrFloat ? 'move' : null);
       return elem;
    }
 
@@ -1490,7 +1492,7 @@ class BrowserLayout {
    toggleKind(browser_kind) {
       if (this.browser_visible !== 'changing') {
          if (browser_kind === this.browser_kind)
-            this.toggleBrowserVisisbility();
+            this.toggleBrowserVisibility();
          else
             this.toggleBrowserKind(browser_kind);
       }
@@ -1580,7 +1582,7 @@ class BrowserLayout {
       if (this.status_layout === 'app')
          return id;
 
-      this.status_layout = new GridDisplay(id, 'horizx4_1213');
+      this.status_layout = new GridDisplay(id, 'horizx4_1231');
 
       const frame_titles = ['object name', 'object title', 'mouse coordinates', 'object info'];
       for (let k = 0; k < 4; ++k) {
@@ -1672,7 +1674,7 @@ class BrowserLayout {
    }
 
    /** @summary Toggle browser visibility */
-   toggleBrowserVisisbility(fast_close) {
+   toggleBrowserVisibility(fast_close) {
       if (!this.gui_div || isStr(this.browser_visible))
          return;
 
@@ -1728,7 +1730,7 @@ class BrowserLayout {
          drawing.transition().style('left', tgt_drawing).duration(_duration).on('end', this.checkResize.bind(this));
       }
 
-      if (this.status_layout && (this.browser_kind === 'fix')) {
+      if (this.status_layout && (this.browser_kind === kBrFix)) {
          main.select('.jsroot_h_separator').transition().style('left', tgt_drawing).duration(_duration);
          main.select('.jsroot_status_area').transition().style('left', tgt_drawing).duration(_duration);
       }
@@ -1736,7 +1738,7 @@ class BrowserLayout {
 
    /** @summary Adjust browser size */
    adjustBrowserSize(onlycheckmax) {
-      if (!this.gui_div || (this.browser_kind !== 'float'))
+      if (!this.gui_div || (this.browser_kind !== kBrFloat))
          return;
 
       const main = this.browser();
@@ -1790,20 +1792,20 @@ class BrowserLayout {
       if (!kind) {
          if (!this.browser_kind)
             return null;
-         kind = (this.browser_kind === 'float') ? 'fix' : 'float';
+         kind = (this.browser_kind === kBrFloat) ? kBrFix : kBrFloat;
       }
 
       const main = this.browser(),
             area = main.select('.jsroot_browser_area');
 
-      if (this.browser_kind === 'float') {
+      if (this.browser_kind === kBrFloat) {
          area.style('bottom', '0px')
              .style('top', '0px')
              .style('width', '')
              .style('height', '')
              .classed('jsroot_float_browser', false)
              .style('border', null);
-      } else if (this.browser_kind === 'fix') {
+      } else if (this.browser_kind === kBrFix) {
          main.select('.jsroot_v_separator').remove();
          area.style('left', '0px');
          this.drawing().style('left', '0px'); // reset size
@@ -1815,10 +1817,10 @@ class BrowserLayout {
       this.browser_kind = kind;
       this.browser_visible = true;
 
-      main.select('.jsroot_browser_resize').style('display', (kind === 'float') ? null : 'none');
-      main.select('.jsroot_browser_title').style('cursor', (kind === 'float') ? 'move' : null);
+      main.select('.jsroot_browser_resize').style('display', kind === kBrFloat ? null : 'none');
+      main.select('.jsroot_browser_title').style('cursor', kind === kBrFloat ? 'move' : null);
 
-      if (kind === 'float') {
+      if (kind === kBrFloat) {
          area.style('bottom', '40px')
              .classed('jsroot_float_browser', true)
              .style('border', 'solid 3px white');
@@ -1899,4 +1901,4 @@ class BrowserLayout {
 } // class BrowserLayout
 
 export { MDIDisplay, CustomDisplay, BatchDisplay, GridDisplay, TabsDisplay, FlexibleDisplay,
-         BrowserLayout, getHPainter, setHPainter };
+         BrowserLayout, getHPainter, setHPainter, kBrFix, kBrFloat };

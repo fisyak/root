@@ -15,12 +15,11 @@
 #include "TROOT.h"
 #include "TBuffer.h"
 #include "TBox.h"
+#include "TBoxInteractive.h"
 #include "TVirtualPad.h"
-#include "TVirtualPadPainter.h"
 #include "TCanvasImp.h"
 #include "TClass.h"
 #include "TMath.h"
-#include "TPoint.h"
 
 
 /** \class TBox
@@ -212,6 +211,7 @@ TBox *TBox::DrawBox(Double_t x1, Double_t y1,Double_t x2, Double_t  y2)
    return newbox;
 }
 
+
 ////////////////////////////////////////////////////////////////////////////////
 /// Execute action corresponding to one event.
 ///
@@ -240,47 +240,27 @@ void TBox::ExecuteEvent(Int_t event, Int_t px, Int_t py)
    if (!parent.IsEditable() && event != kMouseEnter) return;
 
    Bool_t isBox = !(InheritsFrom("TPave") || InheritsFrom("TWbox"));
+   Bool_t canX = kTRUE, canY = kTRUE, liveUpdate = kFALSE;
 
-   constexpr Int_t kMaxDiff = 7;
-   constexpr Int_t kMinSize = 20;
+   if (event >= 10000) {
+      // special config from TSliderBox, where only single dimension can be changed
+      Int_t mask = event / 10000;
+      liveUpdate = kTRUE;
+      canX = mask & 1;
+      canY = mask & 2;
+      event = event % 10000;
+   }
 
-   static Int_t px1, px2, py1, py2, dpx1, dpy2;
-   static Int_t px1p, px2p, py1p, py2p;
-   static Double_t oldX1, oldY1, oldX2, oldY2;
-   static Bool_t hasOld = kFALSE;
-   static enum { pNone, pA, pB, pC, pD, pTop, pL, pR, pBot, pINSIDE } mode = pNone;
-   static bool firstPaint = kFALSE;
-   Bool_t opaque  = parent.OpaqueMoving();
-   Bool_t ropaque = parent.OpaqueResizing();
+   auto inter = parent.GetInteractive<TBoxInteractive>(this);
 
-   // convert to user coordinates and either paint ot set back
-   auto paint_or_set = [&parent,isBox,this](Bool_t paint)
-   {
-      auto x1 = parent.AbsPixeltoX(px1);
-      auto y1 = parent.AbsPixeltoY(py1);
-      auto x2 = parent.AbsPixeltoX(px2);
-      auto y2 = parent.AbsPixeltoY(py2);
-      if (!paint) {
-         if (isBox) {
-            if (parent.GetLogx()) {
-               x1 = TMath::Power(10, x1);
-               x2 = TMath::Power(10, x2);
-            }
-            if (parent.GetLogy()) {
-               y1 = TMath::Power(10, y1);
-               y2 = TMath::Power(10, y2);
-            }
-         }
-         SetX1(x1);
-         SetY1(y1);
-         SetX2(x2);
-         SetY2(y2);
-      } else if (firstPaint) {
-         firstPaint = kFALSE;
-      } else {
-         auto pp = parent.GetPainter();
-         pp->SetAttLine({GetFillColor() > 0 ? GetFillColor() : (Color_t) 1, GetLineStyle(), 2});
-         pp->DrawBox(x1, y1, x2, y2, TVirtualPadPainter::kHollow);
+   auto setNewValues = [&inter, this, canX, canY]() {
+      if (canX) {
+         SetX1(inter->newX1);
+         SetX2(inter->newX2);
+      }
+      if (canY) {
+         SetY1(inter->newY1);
+         SetY2(inter->newY2);
       }
    };
 
@@ -289,198 +269,76 @@ void TBox::ExecuteEvent(Int_t event, Int_t px, Int_t py)
    switch (event) {
 
    case kMouseEnter:
-      if (fTip) parent.ResetToolTip(fTip);
+      if (fTip)
+         parent.ResetToolTip(fTip);
       break;
 
    case kArrowKeyPress:
    case kButton1Down:
-
-      oldX1 = fX1;
-      oldY1 = fY1;
-      oldX2 = fX2;
-      oldY2 = fY2;
-      hasOld = kTRUE;
-
+      inter = parent.MakeInteractive<TBoxInteractive>(this, isBox, GetX1(), GetY1(), GetX2(), GetY2());
       // No break !!!
 
-   case kMouseMotion:
+   case kMouseMotion: {
+      // use dummy when simple motion without mouse down performed
+      TBoxInteractive dummy(isBox);
+      if (!inter) inter = &dummy;
+      inter->CalcPixelCoord(parent, GetX1(), GetY1(), GetX2(), GetY2());
 
-      px1 = parent.XtoAbsPixel(isBox ? parent.XtoPad(GetX1()) : GetX1());
-      py1 = parent.YtoAbsPixel(isBox ? parent.YtoPad(GetY1()) : GetY1());
-      px2 = parent.XtoAbsPixel(isBox ? parent.XtoPad(GetX2()) : GetX2());
-      py2 = parent.YtoAbsPixel(isBox ? parent.YtoPad(GetY2()) : GetY2());
-      if (px1 > px2)
-         std::swap(px1, px2);
-      if (py1 < py2)
-         std::swap(py1, py2);
-
-      px1p = parent.XtoAbsPixel(parent.GetX1()) + parent.GetBorderSize();
-      py1p = parent.YtoAbsPixel(parent.GetY1()) - parent.GetBorderSize();
-      px2p = parent.XtoAbsPixel(parent.GetX2()) - parent.GetBorderSize();
-      py2p = parent.YtoAbsPixel(parent.GetY2()) + parent.GetBorderSize();
-      if (px1p > px2p)
-         std::swap(px1p, px2p);
-      if (py1p < py2p)
-         std::swap(py1p, py2p);
-
-      mode = pNone;
-
-      if (TMath::Abs(px - px1) <= kMaxDiff && TMath::Abs(py - py2) <= kMaxDiff) {
-         mode = pA;
-         parent.SetCursor(kTopLeft);
-      } else if (TMath::Abs(px - px2) <= kMaxDiff && TMath::Abs(py - py2) <= kMaxDiff) {
-         mode = pB;
-         parent.SetCursor(kTopRight);
-      } else if (TMath::Abs(px - px2) <= kMaxDiff && TMath::Abs(py - py1) <= kMaxDiff) {
-         mode = pC;
-         parent.SetCursor(kBottomRight);
-      } else if (TMath::Abs(px - px1) <= kMaxDiff && TMath::Abs(py - py1) <= kMaxDiff) {
-         mode = pD;
-         parent.SetCursor(kBottomLeft);
-      } else if ((px > px1 + kMaxDiff && px < px2 - kMaxDiff) && TMath::Abs(py - py2) < kMaxDiff) {
-         mode = pTop;
-         parent.SetCursor(kTopSide);
-      } else if ((px > px1 + kMaxDiff && px < px2 - kMaxDiff) && TMath::Abs(py - py1) < kMaxDiff) {
-         mode = pBot;
-         parent.SetCursor(kBottomSide);
-      } else if ((py > py2 + kMaxDiff && py < py1 - kMaxDiff) && TMath::Abs(px - px1) < kMaxDiff) {
-         mode = pL;
-         parent.SetCursor(kLeftSide);
-      } else if ((py > py2 + kMaxDiff && py < py1 - kMaxDiff) && TMath::Abs(px - px2) < kMaxDiff) {
-         mode = pR;
-         parent.SetCursor(kRightSide);
-      } else if ((px > px1+kMaxDiff && px < px2-kMaxDiff) && (py > py2+kMaxDiff && py < py1-kMaxDiff)) {
-         dpx1 = px - px1; // cursor position relative to top-left corner
-         dpy2 = py - py2;
-         mode = pINSIDE;
-         if (event == kButton1Down)
-            parent.SetCursor(kMove);
-         else
-            parent.SetCursor(kCross);
+      if (!inter->SelectCorner(px, py, canX, canY)) {
+         // refuse interactive changes
+         parent.FreeInteractive(this);
+      } else {
+         inter->SetCursor(parent, event == kButton1Down);
+         fResizing = inter->IsResizing() && (event != kMouseMotion);
       }
-
-      fResizing = (mode != pNone) && (mode != pINSIDE);
-      firstPaint = kTRUE;
-      if (mode == pNone)
-         parent.SetCursor(kCross);
 
       break;
+   }
 
    case kArrowKeyRelease:
-   case kButton1Motion:
-
-      switch (mode) {
-      case pNone:
+   case kButton1Motion: {
+      if (!inter)
          return;
-      case pA:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pB:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pC:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pD:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pTop:
-         if (!ropaque) paint_or_set(kTRUE);
-         py2 = TMath::Max(py2p, TMath::Min(py, py1 - kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pBot:
-         if (!ropaque) paint_or_set(kTRUE);
-         py1 = TMath::Min(py1p, TMath::Max(py, py2 + kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pL:
-         if (!ropaque) paint_or_set(kTRUE);
-         px1 = TMath::Max(px1p, TMath::Min(px, px2 - kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pR:
-         if (!ropaque) paint_or_set(kTRUE);
-         px2 = TMath::Min(px2p, TMath::Max(px, px1 + kMinSize));
-         paint_or_set(!ropaque);
-         break;
-      case pINSIDE:
-         if (!opaque) paint_or_set(kTRUE);
-         px2 += px - dpx1 - px1;
-         px1 = px - dpx1;
-         py1 += py - dpy2 - py2;
-         py2 = py - dpy2;
-         if (px1 < px1p) { px2 += px1p - px1; px1 = px1p; }
-         if (px2 > px2p) { px1 -= px2 - px2p; px2 = px2p; }
-         if (py1 > py1p) { py2 -= py1 - py1p; py1 = py1p; }
-         if (py2 < py2p) { py1 += py2p - py2; py2 = py2p; }
-         paint_or_set(!opaque);
-         break;
-      }
 
-      if ((mode == pINSIDE && opaque) || (fResizing && ropaque)) {
-         switch(mode) {
-            case pINSIDE: parent.ShowGuidelines(this, event, 'i', true); break;
-            case pTop: parent.ShowGuidelines(this, event, 't', true); break;
-            case pBot: parent.ShowGuidelines(this, event, 'b', true); break;
-            case pL: parent.ShowGuidelines(this, event, 'l', true); break;
-            case pR: parent.ShowGuidelines(this, event, 'r', true); break;
-            case pA: parent.ShowGuidelines(this, event, '1', true); break;
-            case pB: parent.ShowGuidelines(this, event, '2', true); break;
-            case pC: parent.ShowGuidelines(this, event, '3', true); break;
-            case pD: parent.ShowGuidelines(this, event, '4', true); break;
-            default: break; // not involved
-         }
+      if (!inter->ProcessMouseMove(parent, px, py, canX, canY))
+         return;
+
+      inter->ApplyChanges(parent);
+
+      if (liveUpdate)
+         setNewValues();
+
+      if (inter->IsOpaque(parent)) {
+         setNewValues();
+         parent.ShowGuidelines(this, event, inter->GetGuideChar(), true);
          parent.Modified(kTRUE);
       }
 
       break;
+   }
 
-   case kButton1Up:
-      if (opaque || ropaque)
+   case kButton1Up: {
+      if (inter && inter->IsOpaque(parent))
          parent.ShowGuidelines(this, event);
 
       if (gROOT->IsEscaped()) {
          gROOT->SetEscape(kFALSE);
-         if (opaque && (mode != pNone)) {
-            if (hasOld) {
-               SetX1(oldX1);
-               SetY1(oldY1);
-               SetX2(oldX2);
-               SetY2(oldY2);
-            }
-            hasOld = kFALSE;
-            mode = pNone;
-            fResizing = kFALSE;
-            parent.Modified(kTRUE);
-            parent.Update();
+         if (inter && inter->IsOpaque(parent)) {
+            SetX1(inter->oldX1);
+            SetY1(inter->oldY1);
+            SetX2(inter->oldX2);
+            SetY2(inter->oldY2);
          }
-         break;
+      } else if (inter && !inter->IsOpaque(parent) && (inter->newX1 != inter->newX2)) {
+         setNewValues();
       }
 
-      if ((!opaque && mode == pINSIDE) || (!ropaque && fResizing))
-         paint_or_set(kFALSE);
-
-      if (mode != pNone)
-         parent.Modified(kTRUE);
-
-      mode = pNone;
+      parent.Modified();
+      parent.FreeInteractive(this);
       fResizing = kFALSE;
-      hasOld = kFALSE;
 
       break;
+   }
 
    case kButton1Locate:
       // Sergey: code is never used, has to be removed in ROOT7
@@ -648,16 +506,10 @@ Rectangle_t TBox::GetBBox()
       Int_t py1 = gPad->YtoPixel(fY1);
       Int_t py2 = gPad->YtoPixel(fY2);
 
-      if (px1 > px2) {
-         Int_t tmp = px1;
-         px1 = px2;
-         px2 = tmp;
-      }
-      if (py1 > py2) {
-         Int_t tmp = py1;
-         py1 = py2;
-         py2 = tmp;
-      }
+      if (px1 > px2)
+         std::swap(px1, px2);
+      if (py1 > py2)
+         std::swap(py1, py2);
 
       BBox.fX = px1;
       BBox.fY = py1;
@@ -669,60 +521,14 @@ Rectangle_t TBox::GetBBox()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Return the center of the Box as TPoint in pixels
-
-TPoint TBox::GetBBoxCenter()
-{
-   TPoint p(0, 0);
-   if (gPad) {
-      p.SetX(gPad->XtoPixel(TMath::Min(fX1, fX2) + 0.5 * (TMath::Max(fX1, fX2) - TMath::Min(fX1, fX2))));
-      p.SetY(gPad->YtoPixel(TMath::Min(fY1, fY2) + 0.5 * (TMath::Max(fY1, fY2) - TMath::Min(fY1, fY2))));
-   }
-   return p;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Set center of the Box
-
-void TBox::SetBBoxCenter(const TPoint &p)
-{
-   if (!gPad) return;
-   Double_t w = TMath::Max(fX1, fX2)-TMath::Min(fX1, fX2);
-   Double_t h = TMath::Max(fY1, fY2)-TMath::Min(fY1, fY2);
-   if (fX2>fX1) {
-      this->SetX1(gPad->PixeltoX(p.GetX())-0.5*w);
-      this->SetX2(gPad->PixeltoX(p.GetX())+0.5*w);
-   }
-   else {
-      this->SetX2(gPad->PixeltoX(p.GetX())-0.5*w);
-      this->SetX1(gPad->PixeltoX(p.GetX())+0.5*w);
-   }
-   if (fY2>fY1) {
-      this->SetY1(gPad->PixeltoY(p.GetY()-gPad->VtoPixel(0))-0.5*h);
-      this->SetY2(gPad->PixeltoY(p.GetY()-gPad->VtoPixel(0))+0.5*h);
-   }
-   else {
-      this->SetY2(gPad->PixeltoY(p.GetY()-gPad->VtoPixel(0))-0.5*h);
-      this->SetY1(gPad->PixeltoY(p.GetY()-gPad->VtoPixel(0))+0.5*h);
-   }
-}
-
-////////////////////////////////////////////////////////////////////////////////
 /// Set X coordinate of the center of the Box
 
 void TBox::SetBBoxCenterX(const Int_t x)
 {
-   if (!gPad) return;
-   if (x<0) return;
-   Double_t w = TMath::Max(fX1, fX2)-TMath::Min(fX1, fX2);
-   if (fX2>fX1) {
-      this->SetX1(gPad->PixeltoX(x)-0.5*w);
-      this->SetX2(gPad->PixeltoX(x)+0.5*w);
-   }
-   else {
-      this->SetX2(gPad->PixeltoX(x)-0.5*w);
-      this->SetX1(gPad->PixeltoX(x)+0.5*w);
-   }
+   Double_t w2 = 0.5* (fX2 - fX1);
+   Double_t midx = GetXCoord(x);
+   SetX1(midx - w2);
+   SetX2(midx + w2);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -730,17 +536,10 @@ void TBox::SetBBoxCenterX(const Int_t x)
 
 void TBox::SetBBoxCenterY(const Int_t y)
 {
-   if (!gPad) return;
-   if (y<0) return;
-   Double_t h = TMath::Max(fY1, fY2)-TMath::Min(fY1, fY2);
-   if (fY2>fY1) {
-      this->SetY1(gPad->PixeltoY(y-gPad->VtoPixel(0))-0.5*h);
-      this->SetY2(gPad->PixeltoY(y-gPad->VtoPixel(0))+0.5*h);
-   }
-   else {
-      this->SetY2(gPad->PixeltoY(y-gPad->VtoPixel(0))-0.5*h);
-      this->SetY1(gPad->PixeltoY(y-gPad->VtoPixel(0))+0.5*h);
-   }
+   Double_t h2 = 0.5 * (fY2 - fY1);
+   Double_t midy = GetYCoord(y);
+   SetY1(midy - h2);
+   SetY2(midy + h2);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -749,9 +548,7 @@ void TBox::SetBBoxCenterY(const Int_t y)
 
 void TBox::SetBBoxX1(const Int_t x)
 {
-   if (x<0) return;
-   if (!gPad) return;
-   fX1 = gPad->PixeltoX(x);
+   SetX1(GetXCoord(x));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -760,9 +557,7 @@ void TBox::SetBBoxX1(const Int_t x)
 
 void TBox::SetBBoxX2(const Int_t x)
 {
-   if (x<0) return;
-   if (!gPad) return;
-   fX2 = gPad->PixeltoX(x);
+   SetX2(GetXCoord(x));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -770,9 +565,7 @@ void TBox::SetBBoxX2(const Int_t x)
 
 void TBox::SetBBoxY1(const Int_t y)
 {
-   if (y<0) return;
-   if (!gPad) return;
-   fY2 = gPad->PixeltoY(y - gPad->VtoPixel(0));
+   SetY2(GetYCoord(y));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -781,7 +574,5 @@ void TBox::SetBBoxY1(const Int_t y)
 
 void TBox::SetBBoxY2(const Int_t y)
 {
-   if (y<0) return;
-   if (!gPad) return;
-   fY1 = gPad->PixeltoY(y - gPad->VtoPixel(0));
+   SetY1(GetYCoord(y));
 }

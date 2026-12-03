@@ -150,7 +150,7 @@ class RBufferReader {
 
 /** @summary Rearrange bytes from split format to normal format (row-wise) for decoding
  * @private */
-function recontructUnsplitBuffer(view, coltype) {
+function reconstructUnsplitBuffer(view, coltype) {
    // Determine byte size based on column type
    let byteSize;
    switch (coltype) {
@@ -191,7 +191,7 @@ function recontructUnsplitBuffer(view, coltype) {
    return outView;
 }
 
-/** @summary Decode a 32 bit intex buffer
+/** @summary Decode a 32 bit index buffer
  * @private */
 function decodeIndex32(view) {
    for (let o = 0, prev = 0; o < view.byteLength; o += 4) {
@@ -201,7 +201,7 @@ function decodeIndex32(view) {
    }
 }
 
-/** @summary Decode a 64 bit intex buffer
+/** @summary Decode a 64 bit index buffer
  * @private */
 function decodeIndex64(view, shift) {
    for (let o = 0, prev = 0n; o < view.byteLength; o += (8 + shift)) {
@@ -234,8 +234,8 @@ function decodeZigzag32(view) {
  * @private */
 function decodeZigzag64(view) {
    for (let o = 0; o < view.byteLength; o += 8) {
-      const x = view.getUint64(o, LITTLE_ENDIAN);
-      view.setInt64(o, (x >>> 1) ^ (-(x & 1)), LITTLE_ENDIAN);
+      const x = view.getBigUint64(o, LITTLE_ENDIAN);
+      view.setBigInt64(o, (x >> 1n) ^ (-(x & 1n)), LITTLE_ENDIAN);
    }
 }
 
@@ -450,7 +450,7 @@ class RNTupleDescriptorBuilder {
             index: i
          };
          column.isDeferred = function() {
-            return (this.flags & RNTupleDescriptorBuilder.kFlagDeferredColumn) !== 0;
+            return (this.flags & kFlagDeferredColumn) !== 0;
          };
          column.isSuppressed = function() {
             return this.firstElementIndex !== null && this.firstElementIndex < 0;
@@ -562,7 +562,7 @@ class RNTupleDescriptorBuilder {
       if (clusterSummaryListSize >= 0)
          throw new Error('Expected a list frame for cluster summaries');
       const clusterSummaryCount = reader.readU32();
-      this.clusterSummaries = [];
+      this.clusterSummaries ??= []; // don't overwrite summaries if there is more than one cluster group
 
       for (let i = 0; i < clusterSummaryCount; ++i) {
          const recordStart = BigInt(reader.offset),
@@ -588,7 +588,7 @@ class RNTupleDescriptorBuilder {
       if (numListClusters >= 0)
          throw new Error('Expected list frame for clusters');
 
-      this.pageLocations = [];
+      this.pageLocations ??= []; // don't overwrite locations if there is more than one cluster group
 
       for (let i = 0; i < numRecordCluster; ++i) {
          const outerListSize = reader.readS64();
@@ -704,37 +704,46 @@ async function readHeaderFooter(tuple) {
       if (!header_blob || !footer_blob)
          throw new Error('Failure when uncompress header and footer blobs');
 
-      tuple.builder = new RNTupleDescriptorBuilder;
+      tuple.builder = new RNTupleDescriptorBuilder();
       tuple.builder.deserializeHeader(header_blob);
       tuple.builder.deserializeFooter(footer_blob);
 
-      // Deserialize Page List
-      const group = tuple.builder.clusterGroups?.[0];
-      if (!group || !group.pageListLocator)
-         throw new Error('No valid cluster group or page list locator found');
+      // Deserialize Page List. Get byte range of each cluster group
+      const groups = tuple.builder.clusterGroups;
+      if (!groups?.length)
+         return tuple.builder; // process RNTuples with no cluster groups
 
-      const offset = Number(group.pageListLocator.offset),
-            size = Number(group.pageListLocator.size);
-
-      return tuple.$file.readBuffer([offset, size]);
+      const ranges = [];
+      for (const g of groups) {
+         if (!g.pageListLocator)
+            throw new Error('Missing pageListLocator in cluster group');
+         ranges.push(Number(g.pageListLocator.offset),
+                     Number(g.pageListLocator.size));
+      }
+      return tuple.$file.readBuffer(ranges); // array of DataViews
    }).then(page_list_blob => {
-      if (!(page_list_blob instanceof DataView))
-         throw new Error(`Expected DataView from readBuffer, got ${Object.prototype.toString.call(page_list_blob)}`);
-
-      const group = tuple.builder.clusterGroups?.[0],
-            uncompressedSize = Number(group.pageListLength);
-
-      // Check if page list data is uncompressed
-      if (page_list_blob.byteLength === uncompressedSize)
-         return page_list_blob;
-
-      // Attempt to decompress the page list
-      return R__unzip(page_list_blob, uncompressedSize);
+      const groups = tuple.builder.clusterGroups,
+            blobs = Array.isArray(page_list_blob) ? page_list_blob : [page_list_blob], // keep it an array of DataViews even for one cluster group
+            unzipped_blobs = [];
+      for (let i = 0; i < groups.length; i++) {
+         const g = groups[i],
+               blob = blobs[i],
+               uncompressedSize = Number(g.pageListLength);
+         if (!(blob instanceof DataView))
+            throw new Error(`Expected DataView from readBuffer, got ${Object.prototype.toString.call(blob)}`);
+         if (blob.byteLength === uncompressedSize)
+            unzipped_blobs.push(blob);
+         else
+            unzipped_blobs.push(R__unzip(blob, uncompressedSize));
+      }
+      return Promise.all(unzipped_blobs);
    }).then(unzipped_blob => {
-      if (!(unzipped_blob instanceof DataView))
-         throw new Error(`Unzipped page list is not a DataView, got ${Object.prototype.toString.call(unzipped_blob)}`);
+      unzipped_blob.forEach(blob => {
+         if (!(blob instanceof DataView))
+            throw new Error(`Expected DataView from readBuffer, got ${Object.prototype.toString.call(blob)}`);
 
-      tuple.builder.deserializePageList(unzipped_blob);
+         tuple.builder.deserializePageList(blob);
+      });
       return tuple.builder;
    }).catch(err => {
       console.error('Error during readHeaderFooter execution:', err);
@@ -743,12 +752,12 @@ async function readHeaderFooter(tuple) {
 }
 
 
-/** @class Base class to read columns/fields from RNtuple
+/** @class Base class to read columns/fields from RNTuple
  * @private */
 
 class ReaderItem {
 
-   constructor(column, name) {
+   constructor(column, name, preserveBigInt) {
       this.column = null;
       this.name = name;
       this.id = -1;
@@ -756,6 +765,7 @@ class ReaderItem {
       this.sz = 0;
       this.simple = true;
       this.page = -1; // current page for the reading
+      this.preserveBigInt = preserveBigInt; // keep precision of bigint
 
       if (column?.coltype !== undefined) {
          this.column = column;
@@ -870,7 +880,7 @@ class ReaderItem {
          case kReal32Quant:
             this.nbits = this.column.bitsOnStorage;
             if (!this.buf) {
-               this.factor = (this.column.maxValue - this.column.minValue) / ((1 << this.nbits) - 1);
+               this.factor = (this.column.maxValue - this.column.minValue) / (2 ** this.nbits - 1);
                this.min = this.column.minValue;
             }
 
@@ -899,22 +909,22 @@ class ReaderItem {
                   this.buf.setUint32(0, res << (32 - this.nbits), true);
                   obj[this.name] = this.buf.getFloat32(0, true);
                } else
-                  obj[this.name] = res * this.factor + this.min;
+                  obj[this.name] = (res >>> 0) * this.factor + this.min; // convert res to Uint32
             };
             break;
          case kInt64:
          case kIndex64:
             this.func = function(obj) {
-               // FIXME: let process BigInt in the TTree::Draw
-               obj[this.name] = Number(this.view.getBigInt64(this.o, LITTLE_ENDIAN));
+               const val = this.view.getBigInt64(this.o, LITTLE_ENDIAN);
+               obj[this.name] = this.preserveBigInt ? val : Number(val);
                this.shift_o(8);
             };
             this.sz = 8;
             break;
          case kUInt64:
             this.func = function(obj) {
-               // FIXME: let process BigInt in the TTree::Draw
-               obj[this.name] = Number(this.view.getBigUint64(this.o, LITTLE_ENDIAN));
+               const val = this.view.getBigUint64(this.o, LITTLE_ENDIAN);
+               obj[this.name] = this.preserveBigInt ? val : Number(val);
                this.shift_o(8);
             };
             this.sz = 8;
@@ -1050,7 +1060,7 @@ class ReaderItem {
          throw new Error(`Invalid blob type for column ${this.id}: ${Object.prototype.toString.call(rawblob)}`);
 
       const originalColtype = this.column.coltype,
-            view = recontructUnsplitBuffer(rawblob, originalColtype);
+            view = reconstructUnsplitBuffer(rawblob, originalColtype);
 
       // Handle split index types
       switch (originalColtype) {
@@ -1200,7 +1210,7 @@ class BitsetReaderItem extends ReaderItem {
             if (this.bigint)
                res |= (1n << BigInt(len));
             else
-               res |= 1 << len;
+               res += 2 ** len;
          }
          len++;
       }
@@ -1338,6 +1348,17 @@ class PairReaderItem extends ReaderItem {
 }
 
 
+/** @summary Process selector for the RNTuple
+  * @desc function similar to the {@link treeProcess}
+  * @param {object} rntuple - instance of RNTuple class
+  * @param {object} selector - instance of {@link TSelector} class
+  * @param {object} [args] - different arguments
+  * @param {number} [args.firstentry] - first entry to process, 0 when not specified
+  * @param {number} [args.numentries] - number of entries to process, all when not specified
+  * @param {Array} [args.elist] - arrays of entries id to process
+  * @param {Array} [args.preserveBigInt] - do not convert BigInt values to Number
+  * @return {Promise} with TSelector instance */
+
 async function rntupleProcess(rntuple, selector, args = {}) {
    const handle = {
       rntuple, // keep rntuple reference
@@ -1437,7 +1458,7 @@ async function rntupleProcess(rntuple, selector, args = {}) {
    }
 
    function addColumnReadout(column, tgtname) {
-      const item = new ReaderItem(column, tgtname);
+      const item = new ReaderItem(column, tgtname, args.preserveBigInt);
       item.assignReadFunc();
       handle.columns.push(item);
       return item;
@@ -1524,7 +1545,7 @@ async function rntupleProcess(rntuple, selector, args = {}) {
 
    return readHeaderFooter(rntuple).then(builder => {
       if (!builder)
-         throw new Error('Not able to read header for the RNtuple');
+         throw new Error('Not able to read header for the RNTuple');
 
       for (let i = 0; i < selector.numBranches(); ++i) {
          const br = selector.getBranch(i),
@@ -1541,11 +1562,15 @@ async function rntupleProcess(rntuple, selector, args = {}) {
          handle.items.push(item);
       }
 
+      // no entries for empty clusters
+      if (builder.clusterSummaries === undefined)
+         return selector;
+
       // calculate number of entries
       builder.clusterSummaries.forEach(summary => { handle.lastentry += summary.numEntries; });
 
       if (handle.firstentry >= handle.lastentry)
-         throw new Error('Not able to find entries in the RNtuple');
+         throw new Error('Not able to find entries in the RNTuple');
 
       // select range of entries to process
       handle.process_min = handle.firstentry;
@@ -1578,7 +1603,7 @@ async function rntupleProcess(rntuple, selector, args = {}) {
       }
 
       if (handle.current_cluster < 0)
-         throw new Error(`Not able to find cluster for entry ${handle.process_min} in the RNtuple`);
+         throw new Error(`Not able to find cluster for entry ${handle.process_min} in the RNTuple`);
 
       handle.current_entry = handle.process_min;
 
@@ -1619,7 +1644,7 @@ class TDrawSelectorTuple extends TDrawSelector {
  * @param {Array} [args.elist=undefined] - array of entries id to process, all by default
  * @param {boolean} [args.staged] - staged processing, first apply cut to select entries and then perform drawing for selected entries
  * @param {object} [args.branch=undefined] - TBranch object from TTree itself for the direct drawing
- * @param {function} [args.progress=undefined] - function called during histogram accumulation with obj argument
+ * @param {Function} [args.progress=undefined] - function called during histogram accumulation with obj argument
  * @return {Promise} with produced object */
 
 async function rntupleDraw(rntuple, args) {
@@ -1651,7 +1676,7 @@ async function tupleHierarchy(tuple_node, tuple) {
             _name: field.fieldName,
             _typename: 'ROOT::RNTupleField', // pseudo class name, used in draw.mjs
             _kind: 'ROOT::RNTupleField',
-            _title: `Filed of type ${field.typeName}`,
+            _title: `Field of type ${field.typeName}`,
             $tuple: tuple, // reference on tuple, need for drawing
             $field: field
          };

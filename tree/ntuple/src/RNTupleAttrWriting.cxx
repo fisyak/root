@@ -1,5 +1,4 @@
 /// \file RNTupleAttrWriting.cxx
-/// \ingroup NTuple
 /// \author Giacomo Parolini <giacomo.parolini@cern.ch>
 /// \date 2026-01-27
 /// \warning This is part of the ROOT 7 prototype! It will change without notice. It might trigger earthquakes. Feedback
@@ -18,12 +17,16 @@ static ROOT::RResult<void> ValidateAttributeModel(const ROOT::RNTupleModel &mode
 {
    const auto &projFields = ROOT::Internal::GetProjectedFieldsOfModel(model);
    if (!projFields.IsEmpty())
-      return R__FAIL("The Model used to create an AttributeSet cannot contain projected fields.");
+      return R__FAIL("The Model used to create an attribute set cannot contain projected fields.");
 
    for (const auto &field : model.GetConstFieldZero()) {
       if (field.GetStructure() == ROOT::ENTupleStructure::kStreamer)
-         return R__FAIL(std::string("The Model used to create an AttributeSet cannot contain Streamer field '") +
+         return R__FAIL(std::string("The Model used to create an attribute set cannot contain Streamer field '") +
                         field.GetQualifiedFieldName() + "'");
+      if (field.GetTypeName().empty())
+         return R__FAIL(
+            std::string("Untyped records or collections are currently unsupported as attribute types (field '") +
+            field.GetQualifiedFieldName() + "')");
    }
    return ROOT::RResult<void>::Success();
 }
@@ -143,6 +146,7 @@ void ROOT::Experimental::RNTupleAttrSetWriter::CommitRange(ROOT::Experimental::R
 ROOT::Internal::RNTupleLink ROOT::Experimental::RNTupleAttrSetWriter::Commit()
 {
    fFillContext.FlushCluster();
-   fFillContext.fSink->CommitClusterGroup();
+   if (fFillContext.GetNEntries() > 0)
+      fFillContext.fSink->CommitClusterGroup();
    return fFillContext.fSink->CommitDataset();
 }

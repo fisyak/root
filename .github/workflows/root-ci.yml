@@ -25,13 +25,13 @@ on:
     inputs:
       head_ref:
         type: string
-        default: v6-40-00-patches
+        default: v6-42-00-patches
       base_ref:
         type: string
-        default: v6-40-00-patches
+        default: v6-42-00-patches
       ref_name:
         type: string
-        default: v6-40-00-patches
+        default: v6-42-00-patches
 
   # Enables manual start of workflow
   workflow_dispatch:
@@ -40,12 +40,12 @@ on:
         description: rebase from ...
         type: string
         required: true
-        default: v6-40-00-patches
+        default: v6-42-00-patches
       base_ref:
         description: ... to ... (can have same value)
         type: string
         required: true
-        default: v6-40-00-patches
+        default: v6-42-00-patches
       incremental:
         description: 'Do incremental build'
         type: boolean
@@ -112,24 +112,21 @@ jobs:
 
     env:
       VIRTUAL_ENV_DIR: ${{ github.workspace }}/ROOT_CI_VENV
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform == 'mac-beta' && '27' || '' }} # Problems with gfortran falling back 18 (unsupported)
+      HOME: /Users/sftnight
 
     strategy:
       fail-fast: false
       matrix:
         # Specify platform + optional build option overrides
         # Build options: https://root.cern/install/build_from_source/#all-build-options
+        platform: [mac26, mac27, mac-beta]
+        arch: [ARM64]
         include:
-          - platform: mac14
-            arch: X64
-            overrides: ["CMAKE_CXX_STANDARD=20"]
           - platform: mac15
-            arch: ARM64
-            overrides: ["CMAKE_CXX_STANDARD=23"]
-          - platform: mac26
-            arch: ARM64
+            arch: X86
           - platform: mac-beta
             is_special: true
-            arch: ARM64
 
     runs-on:
       - self-hosted
@@ -153,8 +150,6 @@ jobs:
       - name: Pull Request Build
         if: github.event_name == 'pull_request'
         env:
-          HOME: /Users/sftnight
-          INCREMENTAL: ${{ !contains(github.event.pull_request.labels.*.name, 'clean build') && !matrix.platform == 'mac15' && !matrix.platform == 'mac26'}}
           GITHUB_PR_ORIGIN: ${{ github.event.pull_request.head.repo.clone_url }}
           OVERRIDES: ${{ join( matrix.overrides, ' ') }}
         run: |
@@ -162,7 +157,7 @@ jobs:
           echo "Python is now $(which python3) $(python3 --version)"
           src/.github/workflows/root-ci-config/build_root.py  \
                     --buildtype       RelWithDebInfo          \
-                    --incremental     $INCREMENTAL            \
+                    --incremental     false                   \
                     --base_ref        ${{ github.base_ref }}  \
                     --sha             ${{ github.sha }}       \
                     --pull_repository ${{ github.event.pull_request.head.repo.clone_url }}  \
@@ -186,34 +181,27 @@ jobs:
                     --binaries       ${{ inputs.binaries }}   \
                     --repository     ${{ github.server_url }}/${{ github.repository }}
 
-      - name: Nightly build
-        if:   github.event_name == 'schedule'
-        run: |
-          [ -d "${VIRTUAL_ENV_DIR}" ] && source ${VIRTUAL_ENV_DIR}/bin/activate
-          echo "Python is now $(which python3) $(python3 --version)"
-          src/.github/workflows/root-ci-config/build_root.py  \
-                    --buildtype      RelWithDebInfo           \
-                    --platform       ${{ matrix.platform }}   \
-                    --incremental    false                    \
-                    --binaries       true                     \
-                    --base_ref       ${{ inputs.ref_name }}   \
-                    --repository     ${{ github.server_url }}/${{ github.repository }}
-
-      - name: Update build cache after push to release branch
-        if:   github.event_name == 'push'
+      - name: Nightlies and push to branch
+        if:   github.event_name == 'schedule' || github.event_name == 'push'
         env:
-          OVERRIDES: ${{ join( matrix.overrides, ' ') }}
+          OVERRIDES: ${{ github.event_name == 'push' && format('{0} {1} {2}', '--overrides', env.GLOBAL_OVERRIDES, join( matrix.overrides, ' ')) || '' }}
+          BASE_REF:  ${{ github.event_name == 'push' && github.ref_name || inputs.ref_name }}
+          # For pushes, build exactly the pushed commit, not wherever the
+          # branch happens to be when the job starts (issue #14061).
+          SHA:       ${{ github.event_name == 'push' && format('--sha {0}', github.sha) || '' }}
         run: |
           [ -d "${VIRTUAL_ENV_DIR}" ] && source ${VIRTUAL_ENV_DIR}/bin/activate
           echo "Python is now $(which python3) $(python3 --version)"
-          src/.github/workflows/root-ci-config/build_root.py  \
-                    --buildtype      RelWithDebInfo           \
-                    --platform       ${{ matrix.platform }}   \
-                    --incremental    false                    \
-                    --base_ref       ${{ github.ref_name }}   \
-                    --binaries       ${{ startsWith(github.ref, 'refs/tags/') }}  \
-                    --repository     ${{ github.server_url }}/${{ github.repository }}  \
-                    --overrides       ${GLOBAL_OVERRIDES} ${OVERRIDES}
+          src/.github/workflows/root-ci-config/build_root.py    \
+                    --buildtype        RelWithDebInfo           \
+                    --platform         ${{ matrix.platform }}   \
+                    --incremental      false                    \
+                    --upload_artifacts false                    \
+                    --binaries         ${{ github.event_name == 'schedule' }} \
+                    --base_ref         ${BASE_REF}              \
+                    ${SHA}                                      \
+                    --repository       ${{ github.server_url }}/${{ github.repository }} \
+                    ${OVERRIDES}
 
       - name: Upload test results
         if:   ${{ !cancelled() }}
@@ -229,6 +217,30 @@ jobs:
           name: Binaries ${{ matrix.platform }} ${{ matrix.arch }}
           path: /Users/sftnight/ROOT-CI/packages/root_v*
           if-no-files-found: error
+
+      - name: Install
+        env:
+          BUILD_DIR: ${{ env.HOME }}/ROOT-CI/build
+          INSTALL_DIR: ${{ env.HOME }}/ROOT-CI/install
+        if: ${{ success() && !matrix.is_special }}
+        run: "cmake --install ${{ env.BUILD_DIR }} --prefix ${{ env.INSTALL_DIR }}"
+
+      - name: Build post-install test project
+        if: ${{ success() && !matrix.is_special }}
+        env:
+          SOURCE_DIR: ${{ env.HOME }}/ROOT-CI/src/test/PostInstall/
+          INSTALL_DIR: ${{ env.HOME }}/ROOT-CI/install
+          POST_INSTALL_DIR: ${{ env.HOME }}/ROOT-CI/PostInstall
+        run: |
+          cmake -S ${{ env.SOURCE_DIR }} -B ${{ env.POST_INSTALL_DIR }} -DCMAKE_PREFIX_PATH=${{ env.INSTALL_DIR }};
+          cmake --build ${{ env.POST_INSTALL_DIR }};
+
+      - name: CTest in post-install test project
+        if: ${{ success() && !matrix.is_special }}
+        env:
+          POST_INSTALL_DIR: ${{ env.HOME }}/ROOT-CI/PostInstall
+        working-directory: ${{ env.POST_INSTALL_DIR }}
+        run: ctest --output-on-failure -j $(sysctl -n hw.logicalcpu)
 
 
   build-windows:
@@ -336,6 +348,7 @@ jobs:
                     --platform     windows10
                     --incremental  false
                     --base_ref     ${{ github.ref_name }}
+                    --sha          ${{ github.sha }}
                     --binaries     ${{ startsWith(github.ref, 'refs/tags/') }}
                     --repository   ${{ github.server_url }}/${{ github.repository }}
                     --architecture ${{ matrix.target_arch }}"
@@ -393,10 +406,12 @@ jobs:
             overrides: ["CMAKE_BUILD_TYPE=Debug"]
           - image: alma10
           - image: ubuntu22
+            python_venv: "/py-venv-3.12/ROOT-CI"
             overrides: ["imt=Off", "CMAKE_BUILD_TYPE=Debug"]
           - image: ubuntu2404
             overrides: ["CMAKE_BUILD_TYPE=Debug"]
           - image: ubuntu2604
+          - image: ubuntu2610
           - image: debian13
             overrides: ["dev=ON", "CMAKE_CXX_FLAGS=-Wsuggest-override"]
           # Special builds
@@ -415,10 +430,17 @@ jobs:
             is_special: true
             property: "clang Ninja builtins auto-registration off"
             overrides: ["CMAKE_CXX_STANDARD=20"]
-          # Fedora Rawhide with Python debug build
-          - image: rawhide
+          # Asan build
+          - image: alma10
+            platform_config: alma10-asan
             is_special: true
-            property: "Fedora pydebug"
+            property: "asan"
+            overrides: ["ROOT_CTEST_CUSTOM_FLAGS=-E@\\(^tutorial-\\|gtest-core-metacling-TClingTest$\\|roottest-cling-specialobj-runf02$\\|roottest-root-collection-DeleteWarning$\\|roottest-root-io-evolution-fixarr2$\\|roottest-root-meta-rlibmap$\\|roottest-root-tree-cloning-runtreeCloneTest2$\\|roottest-root-treeproxy-vectorint-vectorint$\\)"]
+          # Fedora Rawhide with Python freethreading+debug build
+          - image: rawhide
+            python_venv: "/py-venv-3.15td/ROOT-CI"
+            is_special: true
+            property: "Fedora pydebug no GIL"
             overrides: ["CMAKE_CXX_STANDARD=23"]
           # Minimal build
           - image: alma10
@@ -438,8 +460,8 @@ jobs:
           #   property: gpu
           #   extra-runs-on: gpu
           # openSUSE Leap
-          - image: opensuse15
-            platform_config: opensuse15-march_native
+          - image: opensuse16
+            platform_config: opensuse16-march_native
             is_special: true
             property: march_native
 
@@ -466,14 +488,15 @@ jobs:
       BUILD_DIR: /github/home/ROOT-CI/build
       INSTALL_DIR: /github/home/ROOT-CI/install
       POST_INSTALL_DIR: /github/home/ROOT-CI/PostInstall
+      PYTHON_VENV: ${{ matrix.python_venv || '/py-venv/ROOT-CI' }}
 
     steps:
       - name: Set up environment
         run: |
           ccache -o max_size=${{ matrix.is_special && '5G' || '1.5G' }}
           ccache -s || true
-          if [ -d /py-venv/ROOT-CI/bin/ ]; then
-            . /py-venv/ROOT-CI/bin/activate && echo PATH=$PATH >> $GITHUB_ENV;
+          if [ -d "$PYTHON_VENV/bin/" ]; then
+            . "$PYTHON_VENV/bin/activate" && echo PATH=$PATH >> $GITHUB_ENV;
           fi
           if ${{ contains(matrix.property, 'auto-registration off') }}; then
             echo "Disabling ROOT's object auto registration for this job"
@@ -563,6 +586,7 @@ jobs:
                     --platform_config ${{ matrix.platform_config }}
                     --incremental    false
                     --base_ref       ${{ github.ref_name }}
+                    --sha            ${{ github.sha }}
                     --binaries       ${{ startsWith(github.ref, 'refs/tags/') }}
                     --repository     ${{ github.server_url }}/${{ github.repository }}
                     --overrides       ${GLOBAL_OVERRIDES} ${OVERRIDES}
@@ -588,17 +612,22 @@ jobs:
           ccache -s || true
 
       - name: Install
-        if: ${{ !cancelled() && !matrix.is_special }}
-        run: "cmake --install ${{ env.BUILD_DIR }} --prefix ${{ env.INSTALL_DIR }}"
+        id: install
+        run: cmake --install ${{ env.BUILD_DIR }} --prefix ${{ env.INSTALL_DIR }}
+
+      - name: Check headers
+        if: steps.install.outcome == 'success'
+        run: bash test/PostInstall/check-headers.sh ${{ env.INSTALL_DIR }}/include/
 
       - name: Build post-install test project
-        if: ${{ !cancelled() && !matrix.is_special }}
+        id: postInstall
+        if: steps.install.outcome == 'success'
         run: |
           cmake -S test/PostInstall/ -B ${{ env.POST_INSTALL_DIR }} -DCMAKE_PREFIX_PATH=${{ env.INSTALL_DIR }};
           cmake --build ${{ env.POST_INSTALL_DIR }};
 
       - name: CTest in post-install test project
-        if: ${{ !cancelled() && !matrix.is_special }}
+        if: steps.postInstall.outcome == 'success' && matrix.property != 'asan'
         working-directory: ${{ env.POST_INSTALL_DIR }}
         run: ctest --output-on-failure -j $(nproc)
 
@@ -639,16 +668,11 @@ jobs:
         EOS_PATH: /eos/project/r/root-eos/website/download
         EOS_ENDPOINT: root://eosproject-r.cern.ch
         KRB5CCNAME: /tmp/krb5cc
-      working-directory: ${{ env.WORKDIR }}
       run: |
-        echo +++ Content
         ls
-        echo +++ Retrieving the secret
         echo ${RWEBEOS_KT} | base64 -d > ${KT_FILE_NAME}
-        echo +++ Creating the token
         kinit  -p ${{ secrets.KRB5USER }}@${{ secrets.KRB5REALM }} -kt ${KT_FILE_NAME}
-        echo +++ Running the copy
-        xrdcp -rf Binaries*/root_v* ${EOS_ENDPOINT}/${EOS_PATH}/
+        xrdcp --parallel 64 -rf Binaries*/root_v* ${EOS_ENDPOINT}/${EOS_PATH}/
 
 
   invoke_rn_creation:

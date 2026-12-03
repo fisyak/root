@@ -30,7 +30,6 @@ class TGLPadPainter : public TPadPainterBase {
 private:
    Rgl::Pad::PolygonStippleSet fSSet;
    Rgl::Pad::Tesselator        fTess;
-   Rgl::Pad::MarkerPainter     fMarker;
    Rgl::Pad::GLLimits          fLimits;
 
    WinContext_t   fWinContext; // context of selected drawable
@@ -43,21 +42,26 @@ private:
 
    Int_t                       fVp[4];
 
-   std::vector<TPoint>         fPoly;
    Bool_t                      fIsHollowArea;
 
    Bool_t                      fLocked;
 
+   Bool_t IsInvertMode();
+
    void SelectGLFont(Font_t font, Float_t size);
+
+   template<class ValueType>
+   void DrawPolyMarkerHelper(Int_t n, const ValueType *x, const ValueType *y);
+
+   template<class ValueType>
+   void DrawPolyLineHelper(Int_t n, const ValueType *x, const ValueType *y);
 
    template<class Char_t>
    void DrawTextHelper(Double_t x, Double_t y, const Char_t *text, ETextMode mode);
 
-   template<class Char_t>
-   void TextExtentHelper(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const Char_t *text);
+protected:
 
-   template<class Char_t>
-   void TextAscentDescentHelper(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const Char_t *text);
+   Double_t GetTTFScale() const override { return 1./0.93376068; }
 
 public:
    TGLPadPainter();
@@ -88,6 +92,8 @@ public:
    void     InvalidateCS() override;
    void     LockPainter() override;
 
+   Bool_t    HasTTFonts() const override;
+
    void     DrawLine(Double_t x1, Double_t y1, Double_t x2, Double_t y2) override;
    void     DrawLineNDC(Double_t u1, Double_t v1, Double_t u2, Double_t v2) override;
 
@@ -110,23 +116,18 @@ public:
    void     DrawTextNDC(Double_t x, Double_t y, const char *text, ETextMode mode) override;
    void     DrawTextNDC(Double_t, Double_t, const wchar_t *, ETextMode) override;
 
-   void     GetTextExtent(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const char *mess) override;
-   void     GetTextExtent(Font_t font, Double_t size, UInt_t &w, UInt_t &h, const wchar_t *mess) override;
-   void     GetTextAscentDescent(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const char *mess) override;
-   void     GetTextAscentDescent(Font_t font, Double_t size, UInt_t &a, UInt_t &d, const wchar_t *mess) override;
-   UInt_t   GetTextAdvance(Font_t font, Double_t size, const char *text, Bool_t kern) override;
+   void     DrawImage(TImage *img, Int_t x, Int_t y, Int_t flags = 0) override;
 
    //jpg, png, gif and bmp output.
-   void     SaveImage(TVirtualPad *pad, const char *fileName, Int_t type) const override;
+   Bool_t   FillImageFromPad(TImage *image, TVirtualPad *pad) const override;
 
    //TASImage support.
    void     DrawPixels(const unsigned char *pixelData, UInt_t width, UInt_t height,
                        Int_t dstX, Int_t dstY, Bool_t enableBlending) override;
 
-   Bool_t IsNative() const override { return kTRUE; }
-
+   Bool_t   IsNative() const override { return kTRUE; }
+   Bool_t   IsX11() const override;
    Bool_t   IsCocoa() const override;
-
    Bool_t   IsSupportAlpha() const override { return kTRUE; }
 
 private:
@@ -143,8 +144,6 @@ private:
 
    void     SaveViewport();
    void     RestoreViewport();
-
-   void     DrawPolyMarker();
 
    //Aux. functions for a gradient and solid fill:
    void DrawPolygonWithGradient(Int_t n, const Double_t *x, const Double_t *y);

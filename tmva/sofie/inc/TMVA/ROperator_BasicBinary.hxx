@@ -5,6 +5,7 @@
 #include "TMVA/ROperator.hxx"
 #include "TMVA/RModel.hxx"
 
+#include <algorithm> // for std::all_of
 #include <sstream>
 
 namespace TMVA {
@@ -88,17 +89,6 @@ public:
    {
       fInputTensorNames = {fNA, fNB};
       fOutputTensorNames = {fNY};
-   }
-
-   // type of output given input
-   std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override { return input; }
-
-   // shape of output tensors given input tensors
-   std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> input) override
-   {
-      // assume now inputs have same shape (no broadcasting)
-      auto ret = std::vector<std::vector<size_t>>(1, input[0]); // return vector size 1 with first input
-      return ret;
    }
 
    void Initialize(RModel &model) override
@@ -209,8 +199,8 @@ public:
                          << ConvertShapeToString(fShapeY) << " : " << ConvertValuesToString(dataY) << std::endl;
             }
          } else if (((model.IsShapeTensor(fNA) && model.IsShapeTensor(fNB)) ||
-                    (model.IsShapeTensor(fNA) && model.IsConstantTensor(fNB)) ||
-                    (model.IsShapeTensor(fNB) && model.IsConstantTensor(fNA)))
+                    (model.IsShapeTensor(fNA) && model.IsInitializedTensor(fNB)) ||
+                    (model.IsShapeTensor(fNB) && model.IsInitializedTensor(fNA)))
                      && (fShapeA.size() <=1 && fShapeB.size() <=1 &&  model.GetTensorType(fNA) == ETensorType::INT64)) {
             // case of shape tensors ( tensors are of rank 0 or 1  )
             std::vector<Dim> dimValA;
@@ -235,9 +225,9 @@ public:
                      dimValues[i] = Dim{ static_cast<size_t>(data[0])};
                }
             };
-            if (model.IsConstantTensor(fNA)) {
+            if (model.IsInitializedTensor(fNA)) {
                convertDataToDim(fNA,fShapeA,dimValA);
-            } else if (model.IsConstantTensor(fNB)) {
+            } else if (model.IsInitializedTensor(fNB)) {
                convertDataToDim(fNB,fShapeB,dimValB);
             }
 
@@ -454,6 +444,24 @@ public:
       }
    }
 };
+
+inline std::unique_ptr<ROperator> createBasicBinary(std::string layerDType, std::string layerType, std::string nameA,
+                                                    std::string nameB, std::string nameY)
+{
+   if (ConvertStringToType(layerDType) != ETensorType::FLOAT) {
+      throw std::runtime_error(
+         ("TMVA::SOFIE - Unsupported - Operator BasicBinary does not yet support input type " + layerDType).c_str());
+   }
+   if (layerType == "Add")
+      return std::make_unique<ROperator_BasicBinary<float, EBasicBinaryOperator::Add>>(nameA, nameB, nameY);
+   if (layerType == "Subtract")
+      return std::make_unique<ROperator_BasicBinary<float, EBasicBinaryOperator::Sub>>(nameA, nameB, nameY);
+   if (layerType == "Multiply")
+      return std::make_unique<ROperator_BasicBinary<float, EBasicBinaryOperator::Mul>>(nameA, nameB, nameY);
+
+   throw std::runtime_error(
+      ("TMVA::SOFIE - Unsupported - Operator BasicBinary does not yet support layer type " + layerType).c_str());
+}
 
 } // namespace SOFIE
 } // namespace Experimental

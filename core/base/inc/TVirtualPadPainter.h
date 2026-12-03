@@ -17,6 +17,7 @@
 
 class TVirtualPad;
 class TVirtualPS;
+class TImage;
 class TAttFill;
 class TAttLine;
 class TAttMarker;
@@ -36,6 +37,8 @@ public:
 #pragma clang diagnostic pop
 #endif
       kOpaque};
+
+   enum ESaveImageResult  {kSaveNotImplemented, kSaveFail, kSaveOk};
 
    virtual ~TVirtualPadPainter();
 
@@ -102,13 +105,12 @@ public:
    virtual void     SelectDrawable(Int_t device) = 0;//gVirtualX->SelectWindow
    virtual void     UpdateDrawable(Int_t /* mode */) {}
    virtual void     SetDrawMode(Int_t /* device */, Int_t /* mode */) {}
-   virtual void     SetDoubleBuffer(Int_t device, Int_t mode);
-   virtual void     SetCursor(Int_t win, ECursor cursor);
+   virtual void     SetDoubleBuffer(Int_t /* device */, Int_t /* mode */) {}
 
 
    //TASImage support.
-   virtual void     DrawPixels(const unsigned char *pixelData, UInt_t width, UInt_t height,
-                               Int_t dstX, Int_t dstY, Bool_t enableAlphaBlending) = 0;
+   virtual void     R__DEPRECATED(7,00, "Use DrawImage instead") DrawPixels(const unsigned char * /* pixelData */, UInt_t /* width */, UInt_t /* height */,
+                               Int_t /* dstX */, Int_t /* dstY */, Bool_t /* enableAlphaBlending */) {}
    //
    //These functions are not required by X11/GDI.
    virtual void     InitPainter();
@@ -117,7 +119,7 @@ public:
    virtual void     NewPage() {}
 
    //Methods for text dimensions handling
-   virtual Bool_t    HasTTFonts() const;
+   virtual Bool_t    HasTTFonts() const { return kFALSE; }
    virtual void      GetTextExtent(Font_t /* font */, Double_t /* size */, UInt_t & /* w */, UInt_t & /* h */, const char * /* mess */) {}
    virtual void      GetTextExtent(Font_t /* font */, Double_t /* size */, UInt_t & /* w */, UInt_t & /* h */, const wchar_t * /* mess */) {}
    virtual void      GetTextAscentDescent(Font_t /* font */, Double_t /* size */, UInt_t & /* w */, UInt_t & /* h */, const char * /* mess */) {}
@@ -151,12 +153,19 @@ public:
 
    virtual void     DrawTextUrl(Double_t x, Double_t y, const char *text, const char *url);
 
+   virtual void     DrawImage(TImage *img, Int_t x, Int_t y, Int_t flags = 0);
+
    //gif, jpg, png, bmp output.
-   virtual void     SaveImage(TVirtualPad *pad, const char *fileName, Int_t type) const = 0;
+   virtual void     R__DEPRECATED(7,00, "Old method, replaced by SaveAsImage") SaveImage(TVirtualPad *pad, const char *fileName, Int_t type) const ;
+
+   // New API for all kind of image formats.
+   virtual ESaveImageResult   SaveAsImage(TVirtualPad *pad, const char *fileName, Int_t type) const;
+   virtual Bool_t   FillImageFromPad(TImage *image, TVirtualPad *pad) const;
 
    virtual void     OnPad(TVirtualPad *) {}
 
    virtual Bool_t   IsNative() const { return kFALSE; }
+   virtual Bool_t   IsX11() const { return kFALSE; }
    virtual Bool_t   IsCocoa() const { return kFALSE; }
    virtual TVirtualPS *GetPS() const { return nullptr; }
    virtual Bool_t   IsSupportAlpha() const { return kFALSE; }

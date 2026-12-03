@@ -25,6 +25,8 @@ namespace SOFIE{
    private:
       bool fIsDynamic = false;
       bool fBroadcastBias = false;
+      bool fCheckBiasShapeAtRuntime = false; // flag to identify the need to do a run time check of bias shape compatibility in case of dynamic shapes and uni-directional broadcasting
+      bool fBiasBroadcastAssumed = false;    // Initialize assumed a broadcast: the integer shape of Y was unknown
 
       float fAttrAlpha = 1.0;
       float fAttrBeta = 1.0;
@@ -68,11 +70,6 @@ namespace SOFIE{
 
          fInputTensorNames = {fNA, fNB, fNC};
          fOutputTensorNames = { fNY };
-      }
-
-      std::vector<ETensorType> TypeInference(std::vector<ETensorType> input) override {
-         ETensorType out = input[0];
-         return {out};
       }
 
       template <typename U>
@@ -146,11 +143,6 @@ namespace SOFIE{
          return s_y;
       }
 
-      std::vector<std::vector<size_t>> ShapeInference(std::vector<std::vector<size_t>> input) override {
-         std::vector<std::vector<size_t>> ret;
-         ret.push_back(DoShapeInference<size_t>(input));
-         return ret;
-      }
       std::vector<Dim> DynamicShapeInference(const std::vector<std::vector<Dim>> & input){
          return DoShapeInference<Dim>(input);
       }
@@ -221,9 +213,10 @@ namespace SOFIE{
             }
             // for dynamic outputs broadcasting is always needed
             bool broadcast_needed = false;
-            if (fIsDynamic && shapeY.empty())
+            if (fIsDynamic && shapeY.empty()) {
                broadcast_needed = true;
-            else
+               fBiasBroadcastAssumed = true;
+            } else
                // consider broadcasting also if they have different length
                broadcast_needed = (fShapeC != shapeY);
 
@@ -232,9 +225,13 @@ namespace SOFIE{
                fBroadcastBias = true;
                // check if broadcasting is compatible and note that prepend 1 to shapeC
                auto r = UTILITY::MultidirectionalBroadcastShape(fShapeY, fDimShapeC);
-               // return flag must be equal to 1 since this is a unidirectional broadcast of C->Y
-               if (r.first > 1) {
+               // return flag must not have bit equal to 2 since this is a unidirectional broadcast of C->Y
+               //
+               if ((r.first & 2) == 2) {
                   throw std::runtime_error("TMVA SOFIE Gemm Op - bias tensor of shape " + ConvertDimShapeToString(fDimShapeC) + " cannot be uni-directional broadcasted to " + ConvertDimShapeToString(fShapeY));
+               } else if (r.first  == 4) {
+                  // we need to do a run time check of bias shape if it is compatible
+                  fCheckBiasShapeAtRuntime = true;
                }
                fShapeC = ConvertShapeToInt(fDimShapeC);
             }
@@ -254,6 +251,72 @@ namespace SOFIE{
                shapeY.erase(shapeY.end()-1);
          }
 
+         // Constant-fold Gemm/MatMul when A, B (and C) are all initializers, following the
+         // ROperator_BasicBinary pattern (compute now, skip Generate() entirely). Only full
+         // constant folding is handled; propagating just A or B (see the TODO above) would
+         // need a different mechanism than fIsOutputConstant's all-or-nothing fold.
+         bool canFold = !fIsDynamic
+            && model.IsInitializedTensor(fNA)
+            && model.IsInitializedTensor(fNB)
+            && (fNC.empty() || model.IsInitializedTensor(fNC))
+            && fShapeA.size() <= 2       // exclude stacked/batched MatMul
+            && !fBroadcastBias           // exclude bias requiring run-time broadcast
+            && !fCheckBiasShapeAtRuntime;
+
+         if (canFold) {
+            auto shapeA_i = ConvertShapeToInt(fShapeA);
+            auto shapeB_i = ConvertShapeToInt(fShapeB);
+            size_t dimA = shapeA_i.size();
+            size_t dimB = shapeB_i.size();
+            size_t m = fAttrTransA ? shapeA_i[dimA - 1] : shapeA_i[dimA - 2];
+            size_t k = fAttrTransA ? shapeA_i[dimA - 2] : shapeA_i[dimA - 1];
+            size_t n = fAttrTransB ? shapeB_i[dimB - 2] : shapeB_i[dimB - 1];
+
+            auto dataA = static_cast<T *>(model.GetInitializedTensorData(fNA).get());
+            auto dataB = static_cast<T *>(model.GetInitializedTensorData(fNB).get());
+
+            // plain host-side 2D matrix multiply: Y = alpha * op(A) * op(B)
+            std::vector<T> dataY(m * n, T(0));
+            for (size_t i = 0; i < m; i++) {
+               for (size_t j = 0; j < n; j++) {
+                  T sum{};
+                  for (size_t p = 0; p < k; p++) {
+                     T aVal = fAttrTransA ? dataA[p * m + i] : dataA[i * k + p];
+                     T bVal = fAttrTransB ? dataB[j * k + p] : dataB[p * n + j];
+                     sum += aVal * bVal;
+                  }
+                  dataY[i * n + j] = static_cast<T>(fAttrAlpha) * sum;
+               }
+            }
+            // Y += beta * C (fBroadcastBias is false here, so C already matches Y's length)
+            if (!fNC.empty()) {
+               auto dataC = static_cast<T *>(model.GetInitializedTensorData(fNC).get());
+               for (size_t idx = 0; idx < dataY.size(); idx++)
+                  dataY[idx] += static_cast<T>(fAttrBeta) * dataC[idx];
+            }
+            // fuse ReLU now since Generate() will be skipped entirely for a constant output
+            if (fActivation == EActivationType::RELU) {
+               for (auto &v : dataY)
+                  v = std::max(v, T(0));
+            }
+
+            model.AddConstantTensor<T>(fNY, shapeY, dataY.data());
+            // flag the operand tensors to not be written in the generated code or weight file
+            model.SetNotWritableInitializedTensor(fNA);
+            model.SetNotWritableInitializedTensor(fNB);
+            if (!fNC.empty())
+               model.SetNotWritableInitializedTensor(fNC);
+            fIsOutputConstant = true;
+
+            if (model.Verbose()) {
+               std::cout << "Gemm (or MatMul) " << fNA << " , " << fNB;
+               if (!fNC.empty())
+                  std::cout << " , " << fNC;
+               std::cout << " ---> " << fNY << " (constant) " << ConvertShapeToString(shapeY) << std::endl;
+            }
+            return;
+         }
+
          if (!fIsDynamic)
             model.AddIntermediateTensor(fNY, model.GetTensorType(fNA), shapeY);
          else
@@ -268,14 +331,28 @@ namespace SOFIE{
          }
 
          model.AddNeededStdLib("algorithm");
+
+         // register the inference helper functions used by the generated code
+         if (fType == "float")
+            model.AddNeededHelperFunction("Gemm_Call");
+         // bias handling emits Copy / Fill, fused activation emits Relu
+         if (fNC != "") {
+            model.AddNeededHelperFunction("Copy");
+            model.AddNeededHelperFunction("Fill");
+         }
+         if (fActivation == EActivationType::RELU)
+            model.AddNeededHelperFunction("Relu");
       }
 
       std::string Generate(std::string opName) override {
+         if (fIsOutputConstant)
+            return ""; // no op for constant tensors
+
          opName = "op_" + opName;
 
-         if (fShapeA.empty() || fShapeB.empty() || fShapeY.empty() || (fNC != "" && fShapeC.empty())) {
-            throw std::runtime_error("TMVA SOFIE Gemm Op called to Generate without being initialized first");
-         }
+         // if (fShapeA.empty() || fShapeB.empty() || fShapeY.empty() || (fNC != "" && fShapeC.empty())) {
+         //    throw std::runtime_error("TMVA SOFIE Gemm Op called to Generate without being initialized first");
+         // }
          std::stringstream out;
          out << "\n//--------- Gemm " << opName << " " << ConvertDimShapeToString(fShapeA) << " * " << ConvertDimShapeToString(fShapeB)
              << " -> " << ConvertDimShapeToString(fShapeY) << "\n";
@@ -324,27 +401,37 @@ namespace SOFIE{
          // case bias is present
          if (!fNC.empty()){
              // when the 2 last dims of bias and Y are not compatible we need to perform a run time broadcast
-            if (sC != sY) fBroadcastBias = true;
-            if (!fBroadcastBias) {
-               // add a check in case broadcasting was not needed or done outside of session
-               // C should have smaller dimension of Y
-               if (!fIsDynamic) {
-                  if ((std::stoi(lengthGemm) != std::stoi(ConvertDimShapeToLength(sC))) ||
-                      ( haveExtraC &&  std::stoi(lengthExtra_Y) != std::stoi(lengthExtra_C)))
-                     throw std::runtime_error("TMVA SOFIE Gemm Op " + opName + " Bias tensor " + fNC + " has not correct size "
-                            + ConvertShapeToString(fShapeC) + " output length " + lengthGemm);
-               } else {
-                  // add a dynamic check (C should not be a dynamic tensor)
-                  out << SP << "assert(" << lengthGemm << " == " <<  ConvertDimShapeToLength(sC) << ");\n";
-                  if (haveExtraC) out << SP << "assert(" << lengthExtra_Y << " == " <<  lengthExtra_C << ");\n";
-               }
-            }
+             if (sC != sY)
+                fBroadcastBias = true;
+             else if (fBiasBroadcastAssumed && sExtraC == sExtraY)
+                // C has exactly the shape of Y, nothing to broadcast. Only revisit the
+                // assumption Initialize had to make while the shape of Y was still unknown:
+                // a bias it did compare and found to need broadcasting keeps it.
+                fBroadcastBias = false;
+             if (!fBroadcastBias) {
+                // add a check in case broadcasting was not needed or done outside of session
+                // C should have smaller dimension of Y
+                if (!fIsDynamic) {
+                   if ((std::stoi(lengthGemm) != std::stoi(ConvertDimShapeToLength(sC))) ||
+                       (haveExtraC && std::stoi(lengthExtra_Y) != std::stoi(lengthExtra_C)))
+                      throw std::runtime_error("TMVA SOFIE Gemm Op " + opName + " Bias tensor " + fNC +
+                                               " has not correct size " + ConvertShapeToString(fShapeC) +
+                                               " output length " + lengthGemm);
+                } else {
+                   // add a dynamic check (C should not be a dynamic tensor)
+                   out << SP << "assert(" << lengthGemm << " == " << ConvertDimShapeToLength(sC) << ");\n";
+                   if (haveExtraC)
+                      out << SP << "assert(" << lengthExtra_Y << " == " << lengthExtra_C << ");\n";
+                }
+             }
          } else {
             fBroadcastBias = false;
             //in this case fAttrBeta needs to be equal to zero otherwise second time we run we will use
             // the previous result
             if (fAttrBeta != 0) {
-               throw std::runtime_error("TMVA SOFIE Gemm Op " + opName + " Bias tensor is not present but beta value in Gemm is not zero");
+               // some model don't have bias but Beta is not zero - force it to zero
+               fAttrBeta = 0;
+               std::cout << "WARNING: TMVA SOFIE Gemm Op " + opName + " Bias tensor is not present but beta value in Gemm is not zero - force it to zero\n";
             }
          }
 
@@ -371,6 +458,47 @@ namespace SOFIE{
          bool extraA = (doStackMul && lengthExtra_A != "1");
          bool extraB = (doStackMul && lengthExtra_B != "1");
          bool extraC = (doStackMul && haveExtraC && !fBroadcastBias);
+         // run time check for bias broadcasting
+         std::string biasShapeType = opName + "_biasShapeType";
+         if (fBroadcastBias && fCheckBiasShapeAtRuntime) {
+            // create a flag according to bias shape:
+            // = 1 for (1,Y2)
+            // = 2 for (Y1,1)
+            // = 3 for a scalar
+            out << SP << "int " << biasShapeType << " = 0;\n";
+            // case vector of columns
+            if (sC[0].GetVal() != "1" && sC[1].GetVal() != sY[1].GetVal())
+               out << SP << "if (" << sC[0] << " == 1 && " << sC[1] << " == " << sY[1] << ")\n";
+            else if (sC[0].GetVal() == "1")
+               out << SP << "if (" << sC[1] << " == " << sY[1] << ")\n";
+            else if (sC[1].GetVal() == sY[1].GetVal())
+               out << SP << "if (" << sC[0] << " == 1)\n";
+
+            out << SP << SP << biasShapeType << " = 1;\n";
+
+            // case vector of rows
+            if (sC[1].GetVal() != "1" && sC[0].GetVal() != sY[0].GetVal())
+               out << SP << "else if (" << sC[1] << " == 1 && " << sC[0] << " == " << sY[0] << ")\n";
+            else if (sC[1].GetVal() == "1")
+                out << SP << "else if (" << sC[0] << " == " << sY[0] << ")\n";
+            else if (sC[0].GetVal() == sY[0].GetVal())
+               out << SP << "else if (" << sC[1] << " == 1)\n";
+
+            out << SP << SP << biasShapeType << " = 2;\n";
+
+            // case scalar
+            if (sC[0].GetVal() != "1" && sC[1].GetVal() != "1")
+               out << SP << "else if (" << sC[0] << " == 1 && " << sC[1] << " == 1 )\n";
+            else if (sC[0].GetVal() == "1")
+               out << SP << "else if (" << sC[1] << " == 1)\n";
+            else if (sC[1].GetVal() == "1")
+               out << SP << "else if (" << sC[0] << " == 1)\n";
+            out << SP << SP << biasShapeType << " = 3;\n";
+            out << SP << "else\n";
+            out << SP << SP << "throw std::runtime_error(\"TMVA SOFIE Gemm Op - bias tensor "
+                                 << ConvertDimShapeToString(fDimShapeC) << " cannot be broadcasted to "
+                                 << ConvertDimShapeToString(fShapeY) << "\");\n";
+         }
          auto SP2 = SP;
          if (doStackMul) {
             out << SP << "size_t " << opName << "_y_offset = 0;\n"; // needed if we stack the gemm operations
@@ -388,16 +516,18 @@ namespace SOFIE{
          if (fBroadcastBias) {
 
             fAttrBeta = 1.;
+
+            // loop on first output dimension
             out << SP2 << "for (size_t j = 0; j < " << sY[0] << "; j++) { \n";
             out << SP2 << SP << "size_t y_index = ";
-            if (doStackMul) // add offset in caseof stack multiplications (not sure if bias is present in these cases)
+            if (doStackMul) // add offset in case of stack multiplications (not sure if bias is present in these cases)
                out <<  opName << "_y_offset + ";
             if (sY[1].GetVal() != "1")
                out << sY[1] << " * j;\n";
             else
                out << "j;\n";
 
-            std::string prefix = SP2 + SP + "TMVA::Experimental::SOFIE::";
+            std::string prefix = SP2 + SP;
             std::string target = "tensor_" + fNY;
             if (sC.size() != 2) {
                throw std::runtime_error("TMVA SOFIE Gemm Op - invalid rank for bias tensor " + ConvertDimShapeToString(fDimShapeC) + ConvertDimShapeToString(sC));
@@ -408,6 +538,16 @@ namespace SOFIE{
             } else if (sC[0].GetVal() == "1" && sC[1].GetVal() == "1") {
                // scalar case
                out << prefix << "Fill(" << target << " + y_index, tensor_" << fNC << "[0], " << sY[1] << ");\n";
+            } else if (fCheckBiasShapeAtRuntime) {
+               // in the generic dynamic case we check at run time that bias is compatible
+               // we check that bias[0] = 1 or equal to SY[0] and that bias[1] = 1 or equal to SY[1]
+               // tbd: this run-time check coul;d be moved outside the loop for better run time efficiency
+               out << SP2 << SP << "if (" << biasShapeType << " == 1)\n";   // case vector of columns
+               out << SP << prefix << "Copy(" << target << " + y_index, tensor_" << fNC << ", " << sY[1] << ");\n";
+               out << SP2 << SP << "else if (" << biasShapeType << " == 2)\n";  // case vector of rows
+               out << SP << prefix << "Fill(" << target << " + y_index, tensor_" << fNC << "[j], " << sY[1] << ");\n";
+               out << SP2 << SP << "else \n";  // scalar case
+               out << SP << prefix << "Fill(" << target << " + y_index, tensor_" << fNC << "[0], " << sY[1] << ");\n";
             } else {
                throw std::runtime_error("TMVA SOFIE Gemm Op - invalid shape for bias tensor " + ConvertDimShapeToString(fDimShapeC));
             }
@@ -417,7 +557,7 @@ namespace SOFIE{
 
          if (fType == "float"){
 
-            out << SP2 << "TMVA::Experimental::SOFIE::Gemm_Call(" << "tensor_" << fNY;
+            out << SP2 << "Gemm_Call(" << "tensor_" << fNY;
              if (doStackMul) out << " + " << opName << "_y_offset";
             out <<   ", "
              << (fAttrTransB ? "true, " : "false, ")
@@ -458,7 +598,7 @@ namespace SOFIE{
                out << SP << "//--- applying RELU to output\n";
                std::string tnsr = "tensor_" + fNY;
                std::string reluSize = ConvertDimShapeToLength(fShapeY);
-               out << SP << "TMVA::Experimental::SOFIE::Relu(" << tnsr << ", " << tnsr << ", " << reluSize << ");\n";
+               out << SP << "Relu(" << tnsr << ", " << tnsr << ", " << reluSize << ");\n";
          }
 
          return out.str();

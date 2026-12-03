@@ -9,7 +9,6 @@
  * For the list of contributors see $ROOTSYS/README/CREDITS.             *
  *************************************************************************/
 
-#include <iostream>
 #include "TROOT.h"
 #include "TLatex.h"
 #include "TMathText.h"
@@ -17,7 +16,9 @@
 #include "TVirtualPad.h"
 #include "TVirtualPadPainter.h"
 #include "TVirtualPS.h"
-#include "snprintf.h"
+
+#include <cstdio>
+#include <iostream>
 
 const Double_t kPI = TMath::Pi();
 
@@ -586,7 +587,7 @@ TLatex::TLatexFormSize TLatex::Analyse(Double_t x, Double_t y, const TextSpec_t 
                  "vee","Leftrightarrow","Leftarrow","Uparrow","Rightarrow",
                  "Downarrow","diamond","LT","void1","copyright","void3","sum",
                  "arctop","lbar","arcbottom","topbar","void8", "bottombar","arcbar",
-                 "ltbar","AA","aa","void06","GT","int","forall","exists" };
+                 "ltbar","AA","aa","void06","GT","int","forall","exists", "textendash", "textemdash" };
 
    const char *tab3[] = { "bar","vec","dot","hat","ddot","acute","grave","check","tilde","slash"};
 
@@ -955,14 +956,17 @@ TLatex::TLatexFormSize TLatex::Analyse(Double_t x, Double_t y, const TextSpec_t 
             }
          }
          UInt_t lastsize = 0;
-         if (!opFound)
-         for(k=0;k<82;k++) {
-            if ((opSpec==-1 || strlen(tab2[k])>lastsize) && UInt_t(length)>i+strlen(tab2[k])) {
-               if (strncmp(&text[i+1],tab2[k],strlen(tab2[k]))==0) {
-                  lastsize = strlen(tab2[k]);
-                  opSpec=k;
-                  opFound = kTRUE;
-                  if (i>0 && opCloseCurly==-2) opCloseCurly=i-1;
+         constexpr Int_t lenTab2 = sizeof(tab2) / sizeof(const char *);
+         if (!opFound) {
+            for (k = 0; k < lenTab2; k++) {
+               if ((opSpec == -1 || strlen(tab2[k]) > lastsize) && UInt_t(length) > i + strlen(tab2[k])) {
+                  if (strncmp(&text[i + 1], tab2[k], strlen(tab2[k])) == 0) {
+                     lastsize = strlen(tab2[k]);
+                     opSpec = k;
+                     opFound = kTRUE;
+                     if (i > 0 && opCloseCurly == -2)
+                        opCloseCurly = i - 1;
+                  }
                }
             }
          }
@@ -1361,20 +1365,21 @@ TLatex::TLatexFormSize TLatex::Analyse(Double_t x, Double_t y, const TextSpec_t 
       TextSpec_t newSpec = spec;
       newSpec.fFont = fItalic ? 152 : 122;
       char letter = '\243' + opSpec;
-      if(opSpec == 75 || opSpec == 76) {
+      if (opSpec == 75) {
          newSpec.fFont = GetTextFont();
-         if (gPad->GetPainter()->IsCocoa()) {
-            if (opSpec == 75) letter = '\201'; // AA Angstroem
-            if (opSpec == 76) letter = '\214'; // aa Angstroem
-         } else {
-            if (opSpec == 75) letter = '\305'; // AA Angstroem
-            if (opSpec == 76) letter = '\345'; // aa Angstroem
-         }
-      }
-      if(opSpec == 80 || opSpec == 81) {
-         if (opSpec == 80) letter = '\042'; // #forall
-         if (opSpec == 81) letter = '\044'; // #exists
-      }
+         letter = '\305'; // AA Angstroem
+      } else if (opSpec == 76) {
+         newSpec.fFont = GetTextFont();
+         letter = '\345'; // aa Angstroem
+      } else if (opSpec == 80)
+         letter = '\042'; // #forall
+      else if (opSpec == 81)
+         letter = '\044'; // #exists
+      else if (opSpec == 82)
+         letter = '\055'; // #textendash
+      else if (opSpec == 83)
+         letter = '\276'; // #textemdash
+
       Double_t props, propi;
       props = 1.8 ; // scale factor for #sum(66)
       propi = 2.3 ; // scale factor for  #int(79)
@@ -1500,8 +1505,6 @@ TLatex::TLatexFormSize TLatex::Analyse(Double_t x, Double_t y, const TextSpec_t 
                ps->SetTextAlign(22);
                ps->Text(xx, yy, "~");
             } else {
-               if (gPad->GetPainter()->IsCocoa())
-                  y2 -= 4.7*sub;
                Rotate(gPad, spec.fAngle, x2, y2, xx, yy);
                // TODO: use pad painter SetAttText and DrawText directly
                TText tilde;
@@ -1770,10 +1773,7 @@ TLatex::TLatexFormSize TLatex::Analyse(Double_t x, Double_t y, const TextSpec_t 
          return TLatexFormSize(0,0,0);
       }
       TextSpec_t newSpec = spec;
-      Char_t *url = new Char_t[opSquareCurly-opUrl-4];
-      strncpy(url,text+opUrl+5,opSquareCurly-opUrl-5);
-      fName = url;
-      delete[] url;
+      fName = TString(text + opUrl + 5, opSquareCurly - opUrl - 5);
       if (!fShow) {
          result = Anal1(newSpec,text+opSquareCurly+1,length-opSquareCurly-1);
       } else {

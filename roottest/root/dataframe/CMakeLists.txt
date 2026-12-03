@@ -70,9 +70,11 @@ endif()
 
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 ROOTTEST_GENERATE_EXECUTABLE(test_hugeRDF test_hugeRDF.cxx
-                             COMPILE_FLAGS "-O2"  # too slow otherwise
                              LIBRARIES ${DFLIBRARIES}
                              FIXTURES_SETUP root-dataframe-hugeRDF-fixture)
+if(NOT MSVC)
+  set_source_files_properties(test_hugeRDF.cxx COMPILE_FLAGS "-O2") # too slow otherwise
+endif()
 
 ROOTTEST_ADD_TEST(test_hugeRDF
                   EXEC ./test_hugeRDF
@@ -215,15 +217,7 @@ ROOTTEST_ADD_TEST(typeguessing
                   OUTREF test_typeguessing.ref
                   FIXTURES_REQUIRED root-dataframe-typeguessing-fixture)
 
-ROOTTEST_GENERATE_EXECUTABLE(misc
-                             test_misc.cxx
-                             LIBRARIES ${DFLIBRARIES} GenVector
-                             FIXTURES_SETUP root-dataframe-misc-fixture)
-
-ROOTTEST_ADD_TEST(misc
-                  EXEC ./misc
-                  OUTREF test_misc.ref
-                  FIXTURES_REQUIRED root-dataframe-misc-fixture)
+ROOT_ADD_GTEST(misc test_misc.cxx LIBRARIES ROOT::ROOTDataFrame ROOT::GenVector)
 
 ROOTTEST_ADD_TEST(ctors
                   MACRO test_ctors.C+

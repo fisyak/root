@@ -22,12 +22,13 @@
 #include <memory> // std::unique_ptr
 #include <sstream> // std::stringstream
 #include <iostream>
+#include <algorithm>
+
 #include "TROOT.h"
 #include "TSystem.h"
 #include "TError.h"
 #include "TInterpreter.h"
 #include "TUUID.h"
-#include "TMVA/RTensor.hxx"
 #include "Math/Util.h"
 
 namespace TMVA {
@@ -37,10 +38,7 @@ namespace Experimental {
 
 
 /// TMVA::RSofieReader class for reading external Machine Learning models
-/// in ONNX files, Keras .h5  or .keras files or PyTorch .pt files
-/// and performing the inference using SOFIE
-/// It is reccomended to use ONNX if possible since there is a larger support for
-/// model operators.
+/// in ONNX files and performing the inference using SOFIE.
 
 class RSofieReader  {
 
@@ -58,26 +56,9 @@ public:
    void Load(const std::string &path, std::vector<std::vector<size_t>> inputShapes = {}, int verbose = 0)
    {
 
-      enum EModelType {kONNX, kKeras, kPt, kROOT, kNotDef}; // type of model
-      EModelType type = kNotDef;
-
-      size_t pos2 = std::string::npos;
-      if ( (pos2 = path.find(".onnx")) != std::string::npos) {
-         if (verbose) std::cout << "input model type is ONNX" << std::endl;
-         type = kONNX;
-      } else if ( (pos2 = path.find(".h5")) != std::string::npos || (pos2 = path.find(".keras")) != std::string::npos) {
-         if (verbose) std::cout << "input model type is Keras" << std::endl;
-         type = kKeras;
-      } else if ( (pos2 = path.find(".pt")) != std::string::npos) {
-         if (verbose) std::cout << "input model type is PyTorch" << std::endl;
-         type = kPt;
-      } else if ( (pos2 = path.find(".root")) != std::string::npos) {
-         if (verbose) std::cout << "input model type is ROOT" << std::endl;
-         type = kROOT;
-      }
-
-      if (type == kNotDef) {
-         throw std::runtime_error("Input file is not an ONNX or Keras or PyTorch file");
+      auto pos2 = path.find(".onnx");
+      if (pos2 == std::string::npos) {
+         throw std::runtime_error("Input file is not an ONNX file");
       }
       auto pos1 = path.rfind("/");
       if (pos1 == std::string::npos)
@@ -95,75 +76,17 @@ public:
       // create code for parsing model and generate C++ code for inference
       // make it in a separate scope to avoid polluting global interpreter space
       std::string parserCode;
-      std::string parserPythonCode;  // for Python parsers
-      if (type == kONNX) {
-         // check first if we can load the SOFIE parser library
-         if (gSystem->Load("libROOTTMVASofieParser") < 0) {
-            throw std::runtime_error("RSofieReader: cannot use SOFIE with ONNX since libROOTTMVASofieParser is missing");
-         }
-         gInterpreter->Declare("#include \"TMVA/RModelParser_ONNX.hxx\"");
-         parserCode += "{\nTMVA::Experimental::SOFIE::RModelParser_ONNX parser ; \n";
-         if (verbose == 2)
-            parserCode += "TMVA::Experimental::SOFIE::RModel model = parser.Parse(\"" + path + "\",true); \n";
-         else
-            parserCode += "TMVA::Experimental::SOFIE::RModel model = parser.Parse(\"" + path + "\"); \n";
-      }
-      else if (type == kKeras) {
-         // use Keras Python parser
-         parserPythonCode += "\"\"\"\n";
-         parserPythonCode += "import ROOT\n";
 
-         // assume batch size is first entry in first input otherwise set to 1
-         std::string batch_size = "1"; // need to fix parser with parm batch sizes
-         if (!inputShapes.empty() && ! inputShapes[0].empty())
-            batch_size = std::to_string(inputShapes[0][0]);
-         parserPythonCode += "model = ROOT.TMVA.Experimental.SOFIE.PyKeras.Parse('" + path + "'," + batch_size + ")\n";
+      // check first if we can load the SOFIE parser library
+      if (gSystem->Load("libROOTTMVASofieParser") < 0) {
+         throw std::runtime_error("RSofieReader: cannot use SOFIE with ONNX since libROOTTMVASofieParser is missing");
       }
-      else if (type == kPt) {
-         // use PyTorch direct parser
-         if (gSystem->Load("libROOTTMVASofiePyParsers") < 0) {
-            throw std::runtime_error("RSofieReader: cannot use SOFIE with PyTorch since libROOTTMVASofiePyParsers is missing");
-         }
-         if (inputShapes.size() == 0) {
-            throw std::runtime_error("RSofieReader: cannot use SOFIE with PyTorch since the input tensor shape is missing and is needed by the PyTorch parser");
-         }
-         std::string inputShapesStr = "{";
-         for (unsigned int i = 0; i < inputShapes.size(); i++) {
-            inputShapesStr += "{ ";
-            for (unsigned int j = 0; j < inputShapes[i].size(); j++) {
-               inputShapesStr += ROOT::Math::Util::ToString(inputShapes[i][j]);
-               if (j < inputShapes[i].size()-1) inputShapesStr += ", ";
-            }
-            inputShapesStr += "}";
-            if (i < inputShapes.size()-1) inputShapesStr += ", ";
-         }
-         inputShapesStr += "}";
-         parserCode += "{\nTMVA::Experimental::SOFIE::RModel model = TMVA::Experimental::SOFIE::PyTorch::Parse(\"" + path + "\", "
-                    + inputShapesStr + "); \n";
-      }
-      else if (type == kROOT) {
-         // use  parser from ROOT
-         parserCode += "{\nauto fileRead = TFile::Open(\"" + path + "\",\"READ\");\n";
-         parserCode += "TMVA::Experimental::SOFIE::RModel * modelPtr;\n";
-         parserCode += "auto keyList = fileRead->GetListOfKeys(); TString name;\n";
-         parserCode += "for (const auto&& k : *keyList)  { \n";
-         parserCode += "   TString cname =  ((TKey*)k)->GetClassName();  if (cname==\"TMVA::Experimental::SOFIE::RModel\") name = k->GetName(); }\n";
-         parserCode += "fileRead->GetObject(name,modelPtr); fileRead->Close(); delete fileRead;\n";
-         parserCode += "TMVA::Experimental::SOFIE::RModel & model = *modelPtr;\n";
-      }
-
-       // add custom operators if needed
-      if (fCustomOperators.size() > 0) {
-         if (!parserPythonCode.empty())
-            throw std::runtime_error("Cannot use Custom operator with a Python parser (e.g. from a Keras model)");
-
-         for (auto & op : fCustomOperators) {
-            parserCode += "{ auto p = new TMVA::Experimental::SOFIE::ROperator_Custom<float>(\""
-                      + op.fOpName + "\"," + op.fInputNames + "," + op.fOutputNames + "," + op.fOutputShapes + ",\"" + op.fFileName + "\");\n";
-            parserCode += "std::unique_ptr<TMVA::Experimental::SOFIE::ROperator> op(p);\n";
-            parserCode += "model.AddOperator(std::move(op));\n}\n";
-         }
-      }
+      gInterpreter->Declare("#include \"TMVA/RModelParser_ONNX.hxx\"");
+      parserCode += "{\nTMVA::Experimental::SOFIE::RModelParser_ONNX parser ; \n";
+      if (verbose == 2)
+         parserCode += "TMVA::Experimental::SOFIE::RModel model = parser.Parse(\"" + path + "\",true); \n";
+      else
+         parserCode += "TMVA::Experimental::SOFIE::RModel model = parser.Parse(\"" + path + "\"); \n";
 
       int batchSize = 1;
       if (inputShapes.size() > 0 && inputShapes[0].size() > 0) {
@@ -172,59 +95,31 @@ public:
       }
       if (verbose) std::cout << "generating the code with batch size = " << batchSize << " ...\n";
 
-      if (parserPythonCode.empty()) {
-         parserCode += "model.Generate(TMVA::Experimental::SOFIE::Options::kDefault,"
-                    + ROOT::Math::Util::ToString(batchSize) + ", 0, " + std::to_string(verbose) + ");\n";
+      parserCode += "model.Generate(TMVA::Experimental::SOFIE::Options::kDefault,"
+                 + ROOT::Math::Util::ToString(batchSize) + ", " + std::to_string(verbose) + ");\n";
 
-         parserCode += "model.OutputGenerated(\"" + modelHeader + "\");\n";
-         if (verbose) {
-            parserCode += "model.PrintRequiredInputTensors();\n";
-            parserCode += "model.PrintIntermediateTensors();\n";
-            parserCode += "model.PrintOutputTensors();\n";
-            if (verbose > 1)
-               parserCode += "model.PrintGenerated(); \n";
-         }
-
-         // need information on number of inputs (assume output is 1)
-         parserCode += "int nInputs = model.GetInputTensorNames().size();\n";
-
-         //end of parsing C++ code
-         parserCode += "return nInputs;\n}\n";
-      } else {
-         // Python case
-         parserPythonCode += "model.Generate(ROOT.TMVA.Experimental.SOFIE.Options.kDefault,"
-                   + ROOT::Math::Util::ToString(batchSize) + ", 0, " + std::to_string(verbose) + ")\n";
-
-         parserPythonCode += "model.OutputGenerated('" + modelHeader + "');\n";
-         if (verbose) {
-            parserPythonCode += "model.PrintRequiredInputTensors()\n";
-            parserPythonCode += "model.PrintIntermediateTensors()\n";
-            parserPythonCode += "model.PrintOutputTensors()\n";
-            if (verbose > 1)
-               parserPythonCode += "model.PrintGenerated()\n";
-         }
-         // end of Python parsing code
-         parserPythonCode += "\"\"\"";
+      parserCode += "model.OutputGenerated(\"" + modelHeader + "\");\n";
+      if (verbose) {
+         parserCode += "model.PrintRequiredInputTensors();\n";
+         parserCode += "model.PrintIntermediateTensors();\n";
+         parserCode += "model.PrintOutputTensors();\n";
+         if (verbose > 1)
+            parserCode += "model.PrintGenerated(); \n";
       }
+
+      // need information on number of inputs (assume output is 1)
+      parserCode += "int nInputs = model.GetInputTensorNames().size();\n";
+
+      //end of parsing C++ code
+      parserCode += "return nInputs;\n}\n";
       // executing parsing and generating code
       int iret = -1;
-      if (parserPythonCode.empty()) {
-         if (verbose) {
-            std::cout << "...ParserCode being executed...:\n";
-            std::cout << parserCode << std::endl;
-         }
-         iret = gROOT->ProcessLine(parserCode.c_str());
-         fNInputs = iret;
-      } else {
-         if (verbose) {
-            std::cout << "executing python3 -c ......" << std::endl;
-            std::cout << parserPythonCode << std::endl;
-         }
-         iret = gSystem->Exec(TString("python3 -c ") + TString(parserPythonCode.c_str()));
-         fNInputs = 1;
-         // need number of inputs from input shapes
-         if (!inputShapes.empty()) fNInputs = inputShapes.size();
+      if (verbose) {
+         std::cout << "...ParserCode being executed...:\n";
+         std::cout << parserCode << std::endl;
       }
+      iret = gROOT->ProcessLine(parserCode.c_str());
+      fNInputs = iret;
 
       if (iret < 0) {
          std::string msg = "RSofieReader: error processing the parser code: \n" + parserCode;
@@ -300,13 +195,6 @@ public:
       fInitialized = true;
    }
 
-   // Add custom operator
-    void AddCustomOperator(const std::string &opName, const std::string &inputNames, const std::string & outputNames,
-      const std::string & outputShapes, const std::string & fileName) {
-         if (fInitialized)  std::cout << "WARNING: Model is already loaded and initialised. It must be done after adding the custom operators" << std::endl;
-         fCustomOperators.push_back( {fileName, opName,inputNames, outputNames,outputShapes});
-      }
-
    // implementations for different outputs
    std::vector<float> DoCompute(const std::vector<float> & x1) {
       if (fNInputs != 1) {
@@ -359,30 +247,6 @@ public:
       // Evaluate TMVA model (need to add support for multiple outputs)
       return DoCompute(x);
    }
-   /// Compute model prediction on input RTensor
-   /// The shape of the input tensor should be {nevents, nfeatures}
-   /// and the return shape will be {nevents, noutputs}
-   /// support for now only a single input
-   RTensor<float> Compute(RTensor<float> &x)
-   {
-      if(!fInitialized) {
-         return RTensor<float>({0});
-      }
-      const auto nrows = x.GetShape()[0];
-      const auto rowsize = x.GetStrides()[0];
-      auto fptr = reinterpret_cast<std::vector<float> (*)(void *, const float *)>(fFuncPtr);
-      auto result = fptr(fSessionPtr, x.GetData());
-
-      RTensor<float> y({nrows, result.size()}, MemoryLayout::ColumnMajor);
-      std::copy(result.begin(),result.end(), y.GetData());
-      //const bool layout = x.GetMemoryLayout() == MemoryLayout::ColumnMajor ? false : true;
-      // assume column major layout
-      for (size_t i = 1; i < nrows; i++) {
-         result = fptr(fSessionPtr, x.GetData() + i*rowsize);
-         std::copy(result.begin(),result.end(), y.GetData() + i*result.size());
-      }
-      return y;
-   }
 
 private:
 
@@ -390,17 +254,6 @@ private:
    int fNInputs = 0;
    void * fSessionPtr = nullptr;
    void * fFuncPtr = nullptr;
-
-   // data to insert custom operators
-   struct CustomOperatorData {
-      std::string fFileName; // code implementing the custom operator
-      std::string fOpName; // operator name
-      std::string fInputNames;  // input tensor names (convert as string as {"n1", "n2"})
-      std::string fOutputNames;  // output tensor names converted as trind
-      std::string fOutputShapes; // output shapes
-   };
-   std::vector<CustomOperatorData> fCustomOperators;
-
 };
 
 } // namespace Experimental

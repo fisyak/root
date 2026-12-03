@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -63,6 +64,8 @@ public:
    void addToCodeBody(RooAbsArg const *klass, std::string const &in);
 
    void addToCodeBody(std::string const &in, bool isScopeIndep = false);
+
+   bool isScopeIndependent(RooAbsArg const *in) const;
 
    /// @brief Build the code to call the function with name `funcname`, passing some arguments.
    /// The arguments can either be doubles or some RooFit arguments whose
@@ -129,8 +132,6 @@ private:
    template <class T>
    std::string buildArgSpanImpl(std::span<const T> arr);
 
-   bool isScopeIndependent(RooAbsArg const *in) const;
-
    void endLoop(LoopScope const &scope);
 
    void addResult(TNamed const *key, std::string const &value);
@@ -139,6 +140,7 @@ private:
    std::string buildArg(T x)
    {
       std::stringstream ss;
+      ss.imbue(std::locale::classic()); // the generated code is C++, not locale-dependent text
       ss << std::setprecision(std::numeric_limits<double>::max_digits10) << x;
       return ss.str();
    }
@@ -215,6 +217,7 @@ std::string CodegenContext::buildArgSpanImpl(std::span<const T> arr)
    unsigned int n = arr.size();
    std::string arrName = getTmpVarName();
    std::stringstream ss;
+   ss.imbue(std::locale::classic()); // the generated code is C++, not locale-dependent text
    ss << typeName<T>() << " " << arrName << "[" << n << "] = {";
    for (unsigned int i = 0; i < n; i++) {
       ss << " " << arr[i] << ",";

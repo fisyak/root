@@ -14,7 +14,7 @@
 
 /**
 \class TDCacheFile
-\ingroup IO
+\ingroup io_files
 A TDCacheFile is like a normal TFile except that it may read and
 write its data via a dCache server (for more on the dCache daemon
 see http://www-dcache.desy.de/. Given a path which doesn't belong
@@ -36,7 +36,7 @@ TFile behaviour.
 #ifndef R__WIN32
 #include <unistd.h>
 #if defined(R__SUN) || defined(R__HPUX) || \
-    defined(R__AIX) || defined(R__LINUX) || defined(R__SOLARIS) || \
+    defined(R__LINUX) || defined(R__SOLARIS) || \
     defined(R__HIUX) || defined(R__FBSD) || defined(R__MACOSX) || \
     defined(R__HURD) || defined(R__OBSD)
 #define HAS_DIRENT

@@ -16,15 +16,15 @@
 /** \class TGWin32
 \ingroup win32
 This class is the basic interface to the Win32 graphics system.
-It is  an implementation of the abstract TVirtualX class.
+It is an implementation of the abstract TVirtualX class.
 
 This code was initially developed in the context of HIGZ and PAW
 by Olivier Couet (package X11INT).
 */
-
-#include <ft2build.h>
-#include FT_FREETYPE_H
-#include FT_GLYPH_H
+#define ROOT_TGWin32cxx
+#include "Windows4Root.h"
+#include "gdk/gdk.h"
+#include "gdk/win32/gdkwin32.h"
 #include "TGWin32.h"
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +41,7 @@ by Olivier Couet (package X11INT).
 #include "TApplication.h"
 #include "TColor.h"
 #include "TPoint.h"
+#include "TTFhandle.h"
 #include "TMath.h"
 #include "TStorage.h"
 #include "TStyle.h"
@@ -119,9 +120,6 @@ void gdk_win32_draw_lines     (GdkDrawable    *drawable,
 
 };
 
-enum EAlign { kAlignNone, kTLeft, kTCenter, kTRight, kMLeft, kMCenter, kMRight,
-              kBLeft, kBCenter, kBRight };
-
 const int kMAXGC = 7,
           kGCline = 0, kGCmark = 1, kGCfill = 2,
           kGCtext = 3, kGCinvt = 4, kGCdash = 5, kGCpxmp = 6;
@@ -158,13 +156,11 @@ struct XWindow_t {
    Int_t      fillFasi = -1;         ///< fasi parameter for fill pattern
    GdkPixmap *fillPattern = nullptr; ///< current fill pattern
    TAttMarker fAttMarker = { -1, -1, -1 }; ///< current marker attribute
-   Int_t     markerType = 0;          ///< 4 differen kinds of marker
+   TAttMarker::EMarkerShape markerType = TAttMarker::kShapeDot; ///< 5 differen kinds of marker
    Int_t     markerSize = 0;          ///< size of simple markers
-   std::vector<GdkPoint> markerShape; ///< marker shape points
+   std::vector<TPoint> markerShape;   ///< marker shape points
    Int_t markerLineWidth = 0;         ///< line width used for marker
    TAttText fAttText;                 ///< current text attributes
-   EAlign textAlign = kAlignNone;     ///< selected text align
-   FT_Vector  alignVector;            ///< alignment vector
 };
 
 
@@ -181,11 +177,6 @@ static XWindow_t *gTws;         // gTws: temporary pointer
 const Int_t kBIGGEST_RGB_VALUE = 65535;
 
 static GdkGC *gGCecho;          // Input echo - global
-
-//
-// Text management
-//
-static const char *gTextFont = "arial.ttf";      // Current font
 
 //
 // Markers
@@ -1052,16 +1043,8 @@ Int_t TGWin32::OpenDisplay(const char *dpyName)
    SetName("Win32TTF");
    SetTitle("ROOT interface to Win32 with TrueType fonts");
 
-   TTF::Init();
-
-   if (fDepth > 8) {
-      TTF::SetSmoothing(kTRUE);
-   } else {
-      TTF::SetSmoothing(kFALSE);
-   }
-
    TGWin32VirtualXProxy::fMaxResponseTime = 1000;
-   fHasTTFonts = kTRUE;
+   fHasTTFonts = TTFhandle::Init();
    return 0;
 }
 
@@ -1121,159 +1104,6 @@ void TGWin32::QueryColors(GdkColormap *cmap, GdkColor *color, Int_t ncolors)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Compute alignment variables. The alignment is done on the horizontal string
-/// then the rotation is applied on the alignment variables.
-/// SetRotation and LayoutGlyphs should have been called before.
-
-void TGWin32::Align(WinContext_t wctxt)
-{
-   auto ctxt = (XWindow_t *) wctxt;
-
-   auto align = ctxt->textAlign;
-
-   // vertical alignment
-   if (align == kTLeft || align == kTCenter || align == kTRight) {
-      ctxt->alignVector.y = TTF::GetAscent();
-   } else if (align == kMLeft || align == kMCenter || align == kMRight) {
-      ctxt->alignVector.y = TTF::GetAscent()/2;
-   } else {
-      ctxt->alignVector.y = 0;
-   }
-   // horizontal alignment
-   if (align == kTRight || align == kMRight || align == kBRight) {
-      ctxt->alignVector.x = TTF::GetWidth();
-   } else if (align == kTCenter || align == kMCenter || align == kBCenter) {
-      ctxt->alignVector.x = TTF::GetWidth()/2;
-   } else {
-      ctxt->alignVector.x = 0;
-   }
-
-   FT_Vector_Transform(&ctxt->alignVector, TTF::GetRotMatrix());
-   ctxt->alignVector.x = ctxt->alignVector.x >> 6;
-   ctxt->alignVector.y = ctxt->alignVector.y >> 6;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Draw FT_Bitmap bitmap to xim image at position bx,by using specified
-/// foreground color.
-
-void TGWin32::DrawImage(FT_Bitmap *source, ULong_t fore, ULong_t back,
-                         GdkImage *xim, Int_t bx, Int_t by)
-{
-   UChar_t d = 0, *s = source->buffer;
-
-   if (TTF::GetSmoothing()) {
-
-      static GdkColor col[5];
-      GdkColor *bcol = 0, *bc;
-      Int_t    x, y;
-
-      // background kClear, i.e. transparent, we take as background color
-      // the average of the rgb values of all pixels covered by this character
-      if (back == (ULong_t) -1 && (UInt_t)source->width) {
-         ULong_t r, g, b;
-         Int_t   dots, dotcnt;
-         const Int_t maxdots = 50000;
-
-         dots = Int_t(source->width * source->rows);
-         dots = dots > maxdots ? maxdots : dots;
-         bcol = new GdkColor[dots];
-         if (!bcol) return;
-
-         bc = bcol;
-         dotcnt = 0;
-         for (y = 0; y < (int) source->rows; y++) {
-            for (x = 0; x < (int) source->width; x++, bc++) {
-               bc->pixel = GetPixelImage((Drawable_t)xim, bx + x, by + y);
-               if (++dotcnt >= maxdots) break;
-            }
-         }
-         QueryColors(fColormap, bcol, dots);
-         r = g = b = 0;
-         bc = bcol;
-         dotcnt = 0;
-         for (y = 0; y < (int) source->rows; y++) {
-            for (x = 0; x < (int) source->width; x++, bc++) {
-               r += bc->red;
-               g += bc->green;
-               b += bc->blue;
-               if (++dotcnt >= maxdots) break;
-            }
-         }
-         if (dots != 0) {
-            r /= dots;
-            g /= dots;
-            b /= dots;
-         }
-         bc = &col[0];
-         if (bc->red == r && bc->green == g && bc->blue == b) {
-            bc->pixel = back;
-         } else {
-            bc->pixel = ~back;
-            bc->red   = (UShort_t) r;
-            bc->green = (UShort_t) g;
-            bc->blue  = (UShort_t) b;
-         }
-      }
-      delete [] bcol;
-
-      // if fore or background have changed from previous character
-      // recalculate the 3 smooting colors (interpolation between fore-
-      // and background colors)
-      if (fore != col[4].pixel || back != col[0].pixel) {
-         col[4].pixel = fore;
-         if (back != (ULong_t) -1) {
-            col[3].pixel = back;
-            QueryColors(fColormap, &col[3], 2);
-            col[0] = col[3];
-         } else {
-            QueryColors(fColormap, &col[4], 1);
-         }
-
-         // interpolate between fore and backgound colors
-         for (x = 3; x > 0; x--) {
-            col[x].red   = (col[4].red  *x + col[0].red  *(4-x)) /4;
-            col[x].green = (col[4].green*x + col[0].green*(4-x)) /4;
-            col[x].blue  = (col[4].blue *x + col[0].blue *(4-x)) /4;
-            if (!AllocColor(fColormap, &col[x])) {
-               Warning("DrawImage", "cannot allocate smoothing color");
-               col[x].pixel = col[x+1].pixel;
-            }
-         }
-      }
-
-      // put smoothed character, character pixmap values are an index
-      // into the 5 colors used for aliasing (4 = foreground, 0 = background)
-      for (y = 0; y < (int) source->rows; y++) {
-         for (x = 0; x < (int) source->width; x++) {
-            d = *s++ & 0xff;
-            d = ((d + 10) * 5) / 256;
-            if (d > 4) d = 4;
-            if (d && x < (int) source->width) {
-               ULong_t p = col[d].pixel;
-               PutPixel((Drawable_t)xim, bx + x, by + y, p);
-            }
-         }
-      }
-   } else {
-      // no smoothing, just put character using foreground color
-      UChar_t* row=s;
-      for (int y = 0; y < (int) source->rows; y++) {
-         int n = 0;
-         s = row;
-         for (int x = 0; x < (int) source->width; x++) {
-            if (n == 0) d = *s++;
-            if (TESTBIT(d,7-n)) {
-               PutPixel((Drawable_t)xim, bx + x, by + y, fore);
-            }
-            if (++n == (int) kBitsPerByte) n = 0;
-         }
-         row += source->pitch;
-      }
-   }
-}
-
-////////////////////////////////////////////////////////////////////////////////
 /// Draw text using TrueType fonts. If TrueType fonts are not available the
 /// text is drawn with TGWin32::DrawText.
 
@@ -1283,23 +1113,212 @@ void TGWin32::DrawText(Int_t x, Int_t y, Float_t angle, Float_t mgn,
    DrawTextW((WinContext_t) gCws, x, y, angle, mgn, text, mode);
 }
 
+
+template<typename CharType>
+void TGWin32::DrawTextHelper(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle,
+                             const CharType *text, ETextMode mode)
+{
+   auto ctxt = (XWindow_t *) wctxt;
+   if (!ctxt)
+      return;
+
+   UInt_t width = 0, height = 0;
+   Int_t xy;
+   GetWindowSize((Drawable_t) ctxt->drawing, xy, xy, width, height);
+
+   TTFhandle ttf;
+   ttf.SetSmoothing(fDepth > 8);
+   ttf.SetTextFont(ctxt->fAttText.GetTextFont());
+   ttf.SetTextSize(ctxt->fAttText.GetTextSize());
+   ttf.SetRotationMatrix(angle);
+   ttf.PrepareString(text);
+
+   ttf.LayoutGlyphs();
+
+   if (ttf.ApplyAlignRotate(x, y, ctxt->fAttText.GetTextAlign(), width, height))
+      DrawTTFglyphsW(wctxt, x, y, ttf, mode);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Draw TTF glyphs on the specified window context
+
+void TGWin32::DrawTTFglyphsW(WinContext_t wctxt, Int_t x1, Int_t y1, TTFhandle &ttf, ETextMode mode)
+{
+   auto ctxt = (XWindow_t *) wctxt;
+   if (!ctxt)
+      return;
+
+   Int_t w    = ttf.GetGlyphsWidth();
+   Int_t h    = ttf.GetGlyphsHeight();
+
+   // create the XImage that will contain the text
+   UInt_t depth = fDepth;
+   GdkImage *xim  = gdk_image_new(GDK_IMAGE_SHARED, gdk_visual_get_best(), w, h);
+
+   // use malloc since Xlib will use free() in XDestroyImage
+//   xim->data = (char *) malloc(xim->bytes_per_line * h);
+//   memset(xim->data, 0, xim->bytes_per_line * h);
+
+   ULong_t   pixel;
+   ULong_t   back;
+   GdkGCValues gcvals;
+
+   gdk_gc_get_values(ctxt->fGClist[kGCtext], &gcvals);
+
+   // get the background
+   if (mode == kClear) {
+      // if mode == kClear we need to get an image of the background
+      GdkImage *bim = GetBackground(wctxt, x1, y1, w, h);
+      if (!bim) {
+         Error("DrawTTFglyphsW", "error getting background image");
+         return;
+      }
+
+      // and copy it into the text image
+      Int_t xo = x1 < 0 ? -x1 : 0;
+      Int_t yo = y1 < 0 ? -y1 : 0;
+
+      for (int yp = 0; yp < (int) bim->height; yp++) {
+         for (int xp = 0; xp < (int) bim->width; xp++) {
+            pixel = GetPixelImage((Drawable_t)bim, xp, yp);
+            PutPixel((Drawable_t)xim, xo+xp, yo+yp, pixel);
+         }
+      }
+
+      gdk_image_unref((GdkImage *)bim);
+
+   } else {
+      // if mode == kOpaque its simple, we just draw the background
+
+      GdkImage *bim = GetBackground(wctxt, x1, y1, w, h);
+      if (!bim) {
+         pixel = gcvals.background.pixel;
+      } else {
+         pixel = GetPixelImage((Drawable_t)bim, 0, 0);
+      }
+      Int_t xo = x1 < 0 ? -x1 : 0;
+      Int_t yo = y1 < 0 ? -y1 : 0;
+
+      for (int yp = 0; yp < h; yp++) {
+         for (int xp = 0; xp < w; xp++) {
+            PutPixel((Drawable_t)xim, xo+xp, yo+yp, pixel);
+         }
+      }
+      if (bim) {
+         gdk_image_unref((GdkImage *)bim);
+         mode = kClear;
+      } else {
+         back = pixel;
+      }
+   }
+
+   // paint the glyphs in the XImage
+   for (UInt_t nglyph = 0; nglyph < ttf.GetNumGlyphs(); nglyph++) {
+      Int_t bx = 0, by = 0;
+      UChar_t *buffer = nullptr;
+      UInt_t width = 0, rows = 0, pitch = 0;
+      if (!ttf.GetGlyphData(nglyph, bx, by, buffer, width, rows, pitch))
+         continue;
+
+      if (ttf.GetSmoothing()) {
+
+         GdkColor col[5];
+
+         // background kClear, i.e. transparent, we take as background color
+         // the average of the rgb values of all pixels covered by this character
+         if (mode == kClear) {
+            const UInt_t ndots = TMath::Min((UInt_t) 50000, width * rows);
+            std::vector<GdkColor> bcol(ndots);
+            if (!bcol.size())
+               return;
+
+            for (UInt_t y = 0, dotcnt = 0; y < rows; y++)
+               for (UInt_t x = 0; (x < width) && (dotcnt < bcol.size()); x++)
+                  bcol[dotcnt++].pixel = GetPixelImage((Drawable_t)xim, bx + x, by + y);
+            QueryColors(fColormap, bcol.data(), bcol.size());
+            ULong_t r = 0, g = 0, b = 0;
+            for (auto &bc : bcol) {
+               r += bc.red;
+               g += bc.green;
+               b += bc.blue;
+            }
+            col[0].red   = (UShort_t) (r / bcol.size());
+            col[0].green = (UShort_t) (g / bcol.size());
+            col[0].blue  = (UShort_t) (b / bcol.size());
+         } else {
+            // query background color
+            col[0].pixel = back;
+            QueryColors(fColormap, &col[0], 1);
+         }
+
+         // query foreground color
+         col[4].pixel = gcvals.foreground.pixel;
+         QueryColors(fColormap, &col[4], 1);
+
+         // calculate the 3 smooting colors
+         // (interpolation between fore- and background colors)
+
+         // interpolate between fore and backgound colors
+         for (int x = 3; x > 0; x--) {
+            col[x].red   = (col[4].red  *x + col[0].red  *(4-x)) /4;
+            col[x].green = (col[4].green*x + col[0].green*(4-x)) /4;
+            col[x].blue  = (col[4].blue *x + col[0].blue *(4-x)) /4;
+            if (!AllocColor(fColormap, &col[x])) {
+               Warning("DrawImage", "cannot allocate smoothing color");
+               col[x].pixel = col[x+1].pixel;
+            }
+         }
+
+         // put smoothed character, character pixmap values are an index
+         // into the 5 colors used for aliasing (4 = foreground, 0 = background)
+         UChar_t* row = buffer;
+         for (unsigned y = 0; y < rows; y++) {
+            UChar_t *s = row;
+            for (unsigned x = 0; x < width; x++) {
+               UChar_t d = (((*s++ & 0xff) + 10) * 5) / 256;
+               if (d > 4)
+                  d = 4;
+               if (d > 0)
+                  PutPixel((Drawable_t)xim, bx + x, by + y, col[d].pixel);
+            }
+            row += pitch;
+         }
+      } else {
+         // no smoothing, just put character using foreground color
+         UChar_t* row = buffer;
+         for (unsigned y = 0; y < rows; y++) {
+            unsigned n = 0;
+            UChar_t *s = row;
+            UChar_t d;
+            for (unsigned x = 0; x < width; x++) {
+               if (n == 0)
+                  d = *s++;
+               if (TESTBIT(d, 7-n))
+                  PutPixel((Drawable_t)xim, bx + x, by + y, gcvals.foreground.pixel);
+               if (++n == kBitsPerByte)
+                  n = 0;
+            }
+            row += pitch;
+         }
+      }
+   }
+
+   // put the Ximage on the screen
+   gdk_draw_image(ctxt->drawing, ctxt->fGClist[kGCpxmp], xim, 0, 0, x1, y1, w, h);
+
+   gdk_image_unref(xim);
+}
+
+
 ////////////////////////////////////////////////////////////////////////////////
 /// Draw text using TrueType fonts on specified window.
 /// If TrueType fonts are not available the
 /// text is drawn with TGWin32::DrawText.
 
-void TGWin32::DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t mgn,
+void TGWin32::DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t /* mgn */,
                         const char *text, ETextMode mode)
 {
-   if (!wctxt) return;
-
-   TTF::Init();
-   TTF::SetRotationMatrix(angle);
-   TTF::PrepareString(text);
-   TTF::LayoutGlyphs();
-   Align(wctxt);
-   RenderString(wctxt, x, y, mode);
-   TTF::CleanupGlyphs();
+   DrawTextHelper(wctxt, x, y, angle, text, mode);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1317,18 +1336,10 @@ void TGWin32::DrawText(Int_t x, Int_t y, Float_t angle, Float_t mgn,
 /// If TrueType fonts are not available the
 /// text is drawn with TGWin32::DrawText.
 
-void TGWin32::DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t mgn,
+void TGWin32::DrawTextW(WinContext_t wctxt, Int_t x, Int_t y, Float_t angle, Float_t /* mgn */,
                         const wchar_t *text, ETextMode mode)
 {
-   if (!wctxt) return;
-
-   TTF::Init();
-   TTF::SetRotationMatrix(angle);
-   TTF::PrepareString(text);
-   TTF::LayoutGlyphs();
-   Align(wctxt);
-   RenderString(wctxt, x, y, mode);
-   TTF::CleanupGlyphs();
+   DrawTextHelper(wctxt, x, y, angle, text, mode);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1359,135 +1370,6 @@ GdkImage *TGWin32::GetBackground(WinContext_t wctxt, Int_t x, Int_t y, UInt_t w,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Test if there is really something to render
-
-Bool_t TGWin32::IsVisible(WinContext_t wctxt, Int_t x, Int_t y, UInt_t w, UInt_t h)
-{
-   auto ctxt = (XWindow_t *) wctxt;
-
-   UInt_t width;
-   UInt_t height;
-   Int_t xy;
-   GetWindowSize((Drawable_t) ctxt->drawing, xy, xy, width, height);
-
-   // If w or h is 0, very likely the string is only blank characters
-   if ((int)w == 0 || (int)h == 0)  return kFALSE;
-
-   // If string falls outside window, there is probably no need to draw it.
-   if (x + (int)w <= 0 || x >= (int)width)  return kFALSE;
-   if (y + (int)h <= 0 || y >= (int)height) return kFALSE;
-
-   return kTRUE;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-/// Perform the string rendering in the pad.
-/// LayoutGlyphs should have been called before.
-
-void TGWin32::RenderString(WinContext_t wctxt, Int_t x, Int_t y, ETextMode mode)
-{
-   auto ctxt = (XWindow_t *) wctxt;
-
-   GdkGCValues gcvals;
-
-   // compute the size and position of the XImage that will contain the text
-   Int_t Xoff = 0; if (TTF::GetBox().xMin < 0) Xoff = -TTF::GetBox().xMin;
-   Int_t Yoff = 0; if (TTF::GetBox().yMin < 0) Yoff = -TTF::GetBox().yMin;
-   Int_t w    = TTF::GetBox().xMax + Xoff;
-   Int_t h    = TTF::GetBox().yMax + Yoff;
-   Int_t x1   = x - Xoff - ctxt->alignVector.x;
-   Int_t y1   = y + Yoff + ctxt->alignVector.y - h;
-
-   if (!IsVisible(wctxt, x1, y1, w, h)) {
-       return;
-   }
-
-   // create the XImage that will contain the text
-   UInt_t depth = fDepth;
-   GdkImage *xim  = gdk_image_new(GDK_IMAGE_SHARED, gdk_visual_get_best(), w, h);
-
-   // use malloc since Xlib will use free() in XDestroyImage
-//   xim->data = (char *) malloc(xim->bytes_per_line * h);
-//   memset(xim->data, 0, xim->bytes_per_line * h);
-
-   ULong_t   pixel;
-   ULong_t   bg;
-
-   gdk_gc_get_values(ctxt->fGClist[kGCtext], &gcvals);
-
-   // get the background
-   if (mode == kClear) {
-      // if mode == kClear we need to get an image of the background
-      GdkImage *bim = GetBackground(wctxt, x1, y1, w, h);
-      if (!bim) {
-         Error("DrawText", "error getting background image");
-         return;
-      }
-
-      // and copy it into the text image
-      Int_t xo = 0, yo = 0;
-      if (x1 < 0) xo = -x1;
-      if (y1 < 0) yo = -y1;
-
-      for (int yp = 0; yp < (int) bim->height; yp++) {
-         for (int xp = 0; xp < (int) bim->width; xp++) {
-            pixel = GetPixelImage((Drawable_t)bim, xp, yp);
-            PutPixel((Drawable_t)xim, xo+xp, yo+yp, pixel);
-         }
-      }
-
-      gdk_image_unref((GdkImage *)bim);
-
-      bg = (ULong_t) -1;
-   } else {
-      // if mode == kOpaque its simple, we just draw the background
-
-      GdkImage *bim = GetBackground(wctxt, x1, y1, w, h);
-      if (!bim) {
-         pixel = gcvals.background.pixel;
-      } else {
-         pixel = GetPixelImage((Drawable_t)bim, 0, 0);
-      }
-      Int_t xo = 0, yo = 0;
-      if (x1 < 0) xo = -x1;
-      if (y1 < 0) yo = -y1;
-
-      for (int yp = 0; yp < h; yp++) {
-         for (int xp = 0; xp < (int) w; xp++) {
-            PutPixel((Drawable_t)xim, xo+xp, yo+yp, pixel);
-         }
-      }
-      if (bim) {
-         gdk_image_unref((GdkImage *)bim);
-         bg = (ULong_t) -1;
-      } else {
-         bg = pixel;
-      }
-   }
-
-   // paint the glyphs in the XImage
-   TTF::TTGlyph* glyph = TTF::GetGlyphs();
-   for (int n = 0; n < TTF::GetNumGlyphs(); n++, glyph++) {
-      if (FT_Glyph_To_Bitmap(&glyph->fImage,
-                             TTF::GetSmoothing() ? ft_render_mode_normal
-                                              : ft_render_mode_mono,
-                             0, 1 )) continue;
-      FT_BitmapGlyph bitmap = (FT_BitmapGlyph)glyph->fImage;
-      FT_Bitmap*     source = &bitmap->bitmap;
-      Int_t          bx, by;
-
-      bx = bitmap->left+Xoff;
-      by = h - bitmap->top-Yoff;
-      DrawImage(source, gcvals.foreground.pixel, bg, xim, bx, by);
-   }
-
-   // put the Ximage on the screen
-   gdk_draw_image(ctxt->drawing, ctxt->fGClist[kGCpxmp], xim, 0, 0, x1, y1, w, h);
-
-   gdk_image_unref(xim);
-}
-
-////////////////////////////////////////////////////////////////////////////////
 /// Set specified font.
 
 void TGWin32::SetTextFont(Font_t fontnumber)
@@ -1510,9 +1392,10 @@ void TGWin32::SetTextFont(Font_t fontnumber)
 /// Set text font to specified name. This function returns 0 if
 /// the specified font is found, 1 if not.
 
-Int_t TGWin32::SetTextFont(char *fontname, ETextSetMode /* mode */)
+Int_t TGWin32::SetTextFont(char * /* fontname */, ETextSetMode /* mode */)
 {
-   return TTF::SetTextFont(fontname);
+   Error("SetTextFont", "Direct set of TTF font no longer supported");
+   return 1;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1849,7 +1732,7 @@ void TGWin32::DrawPolyMarkerW(WinContext_t wctxt, Int_t n, TPoint *xyt)
    auto ctxt = (XWindow_t *) wctxt;
    if (!ctxt) return;
 
-   if ((ctxt->markerShape.size() == 0) && (ctxt->markerSize <= 0)) {
+   if (ctxt->markerType == TAttMarker::kShapeDot) {
       std::vector<GdkPoint> xy(n);
       for (int i = 0; i < n; i++) {
          xy[i].x = xyt[i].fX;
@@ -1857,51 +1740,49 @@ void TGWin32::DrawPolyMarkerW(WinContext_t wctxt, Int_t n, TPoint *xyt)
       }
 
       gdk_win32_draw_points(ctxt->drawing, ctxt->fGClist[kGCmark], xy.data(), n);
-   } else {
-      int r = ctxt->markerSize / 2;
-      auto &shape = ctxt->markerShape;
+      return;
+   }
+   int r = ctxt->markerSize / 2;
+   auto &shape0 = ctxt->markerShape;
+   std::vector<GdkPoint> shape(shape0.size());
 
-      for (int m = 0; m < n; m++) {
-         int hollow = 0;
-         switch (ctxt->markerType) {
-         case 0:               // hollow circle
+   for (int m = 0; m < n; m++) {
+      for (size_t i = 0; i < shape.size(); i++) {
+         shape[i].x = xyt[m].fX + shape0[i].fX;
+         shape[i].y = xyt[m].fY + shape0[i].fY;
+      }
+      switch(ctxt->markerType) {
+         case TAttMarker::kShapeDot:
+            // handled before
+            break;
+         case TAttMarker::kShapeCircle:
+            // hollow circle
             gdk_win32_draw_arc(ctxt->drawing, ctxt->fGClist[kGCmark], kFALSE, xyt[m].fX - r, xyt[m].fY - r,
                               ctxt->markerSize, ctxt->markerSize, 0, 23040);
             break;
-
-         case 1:               // filled circle
+         case TAttMarker::kShapeFilledCircle:
+            // filled circle
             gdk_win32_draw_arc(ctxt->drawing, ctxt->fGClist[kGCmark], kTRUE, xyt[m].fX - r, xyt[m].fY - r,
-                              ctxt->markerSize, ctxt->markerSize, 0, 23040);
+                                 ctxt->markerSize, ctxt->markerSize, 0, 23040);
             break;
-
-         case 2:               // hollow polygon
-            hollow = 1;
-         case 3:               // filled polygon
-            for (size_t i = 0; i < shape.size(); i++) {
-               shape[i].x += xyt[m].fX;
-               shape[i].y += xyt[m].fY;
-            }
-            if (hollow) {
-               gdk_win32_draw_lines(ctxt->drawing, ctxt->fGClist[kGCmark], shape.data(), shape.size());
-            } else {
-               gdk_win32_draw_polygon(ctxt->drawing, ctxt->fGClist[kGCmark], 1, shape.data(), shape.size());
-            }
-            for (size_t i = 0; i < shape.size(); i++) {
-               shape[i].x -= xyt[m].fX;
-               shape[i].y -= xyt[m].fY;
-            }
+         case TAttMarker::kShapePolyLine:
+            // hollow polygon
+            gdk_win32_draw_lines(ctxt->drawing, ctxt->fGClist[kGCmark], shape.data(), shape.size());
             break;
-
-         case 4: // segmented line
-            for (size_t i = 0; i < shape.size(); i += 2) {
+         case TAttMarker::kShapeFilledArea:
+            // fillded area
+            gdk_win32_draw_polygon(ctxt->drawing, ctxt->fGClist[kGCmark], 1, shape.data(), shape.size());
+            break;
+         case TAttMarker::kShapeSegments:
+            for (std::size_t i = 0; i < shape.size(); i += 2)
                gdk_draw_line(ctxt->drawing, ctxt->fGClist[kGCmark],
-                             xyt[m].fX + shape[i].x,
-                             xyt[m].fY + shape[i].y,
-                             xyt[m].fX + shape[i+1].x,
-                             xyt[m].fY + shape[i+1].y);
-            }
+                              shape[i].x, shape[i].y, shape[i+1].x, shape[i+1].y);
             break;
-         }
+         case TAttMarker::kShapeTriangles:
+            // filled triangles
+            for (std::size_t t = 0; t < shape.size(); t += 3)
+               gdk_win32_draw_polygon(ctxt->drawing, ctxt->fGClist[kGCmark], 1, shape.data() + t, 3);
+            break;
       }
    }
 }
@@ -2043,16 +1924,17 @@ void TGWin32::GetRGB(int index, float &r, float &g, float &b)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Return the size of a character string.
+/// Return the size of a character string - no longer used
 /// iw          : text width
 /// ih          : text height
 /// mess        : message
 
 void TGWin32::GetTextExtent(UInt_t &w, UInt_t &h, char *mess)
 {
-   TTF::SetTextFont(gTextFont);
-   TTF::SetTextSize(fTextSize);
-   TTF::GetTextExtent(w, h, mess);
+   TTFhandle ttf;
+   ttf.SetTextFont(GetTextFont());
+   ttf.SetTextSize(GetTextSize());
+   ttf.GetTextExtent(w, h, mess);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2060,9 +1942,10 @@ void TGWin32::GetTextExtent(UInt_t &w, UInt_t &h, char *mess)
 
 void TGWin32::GetTextExtent(UInt_t &w, UInt_t &h, wchar_t *mess)
 {
-   TTF::SetTextFont(gTextFont);
-   TTF::SetTextSize(fTextSize);
-   TTF::GetTextExtent(w, h, mess);
+   TTFhandle ttf;
+   ttf.SetTextFont(GetTextFont());
+   ttf.SetTextSize(GetTextSize());
+   ttf.GetTextExtent(w, h, mess);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2492,8 +2375,9 @@ Int_t TGWin32::RequestString(int x, int y, char *text)
    // Set max response time to 2 minutes to avoid timeout
    // in TGWin32ProxyBase::ForwardCallBack during RequestString
    TGWin32VirtualXProxy::fMaxResponseTime = 120000;
-   TTF::SetTextFont(gTextFont);
-   TTF::SetTextSize(fTextSize);
+   TTFhandle ttf;
+   ttf.SetTextFont(GetTextFont());
+   ttf.SetTextSize(GetTextSize());
    do {
       char tmp[2];
       char keybuf[8];
@@ -2510,7 +2394,7 @@ Int_t TGWin32::RequestString(int x, int y, char *text)
       }
 
       DrawText(x, y, 0.0, 1.0, text, kOpaque);
-      TTF::GetTextExtent(dx, h, text);
+      ttf.GetTextExtent(dx, h, text);
       DrawText(x+dx, y, 0.0, 1.0, " ", kOpaque);
 
       if (pt == 0) {
@@ -2519,7 +2403,7 @@ Int_t TGWin32::RequestString(int x, int y, char *text)
          char *stmp = new char[pt+1];
          strncpy(stmp, text, pt);
          stmp[pt] = '\0';
-         TTF::GetTextExtent(ddx, h, stmp);
+         ttf.GetTextExtent(ddx, h, stmp);
          dx = ddx;
          delete[] stmp;
       }
@@ -3409,573 +3293,17 @@ void TGWin32::SetAttMarker(WinContext_t wctxt, const TAttMarker &att)
    if (!changed)
       return;
 
-   auto markerstyle = TAttMarker::GetMarkerStyleBase(att.GetMarkerStyle());
    ctxt->markerLineWidth = TAttMarker::GetMarkerLineWidth(att.GetMarkerStyle());
+   ctxt->markerType = att.GetMarkerShape(ctxt->markerSize, ctxt->markerShape, 1., TAttMarker::kDotAsLines);
 
    // The fast pixel markers need to be treated separately
-   if (markerstyle == 1 || markerstyle == 6 || markerstyle == 7) {
-      gdk_gc_set_line_attributes(ctxt->fGClist[kGCmark], 0, GDK_LINE_SOLID, GDK_CAP_BUTT, GDK_JOIN_MITER);
+   if (ctxt->markerType == TAttMarker::kShapeSegments) {
+      gdk_gc_set_line_attributes(ctxt->fGClist[kGCmark], ctxt->markerLineWidth, GDK_LINE_SOLID, GDK_CAP_BUTT, GDK_JOIN_MITER);
    } else {
       gdk_gc_set_line_attributes(ctxt->fGClist[kGCmark], ctxt->markerLineWidth,
                                  (GdkLineStyle) gMarkerLineStyle,
                                  (GdkCapStyle)  gMarkerCapStyle,
                                  (GdkJoinStyle) gMarkerJoinStyle);
-   }
-
-   Float_t markerSizeReduced = att.GetMarkerSize() - TMath::Floor(ctxt->markerLineWidth/2.)/4.;
-   Int_t im = Int_t(4 * markerSizeReduced + 0.5);
-
-   auto& shape = ctxt->markerShape;
-   ctxt->markerSize = 0;
-   ctxt->markerType = 0;
-
-   if (markerstyle == 2) {
-      // + shaped marker
-      shape.resize(4);
-      shape[0].x = -im;
-      shape[0].y = 0;
-      shape[1].x = im;
-      shape[1].y = 0;
-      shape[2].x = 0;
-      shape[2].y = -im;
-      shape[3].x = 0;
-      shape[3].y = im;
-      ctxt->markerType = 4;
-   } else if (markerstyle == 3 || markerstyle == 31) {
-      // * shaped marker
-      shape.resize(8);
-      shape[0].x = -im;
-      shape[0].y = 0;
-      shape[1].x = im;
-      shape[1].y = 0;
-      shape[2].x = 0;
-      shape[2].y = -im;
-      shape[3].x = 0;
-      shape[3].y = im;
-      im = Int_t(0.707 * Float_t(im) + 0.5);
-      shape[4].x = -im;
-      shape[4].y = -im;
-      shape[5].x = im;
-      shape[5].y = im;
-      shape[6].x = -im;
-      shape[6].y = im;
-      shape[7].x = im;
-      shape[7].y = -im;
-      ctxt->markerType = 4;
-   } else if (markerstyle == 4 || markerstyle == 24) {
-      // O shaped marker
-      shape.resize(0);
-      ctxt->markerType = 0;
-      ctxt->markerSize = im * 2;
-   } else if (markerstyle == 5) {
-      // X shaped marker
-      im = Int_t(0.707 * Float_t(im) + 0.5);
-      shape.resize(4);
-      shape[0].x = -im;
-      shape[0].y = -im;
-      shape[1].x = im;
-      shape[1].y = im;
-      shape[2].x = -im;
-      shape[2].y = im;
-      shape[3].x = im;
-      shape[3].y = -im;
-      ctxt->markerType = 4;
-   } else if (markerstyle == 6) {
-      // + shaped marker (with 1 pixel)
-      shape.resize(4);
-      shape[0].x = -1;
-      shape[0].y = 0;
-      shape[1].x = 1;
-      shape[1].y = 0;
-      shape[2].x = 0;
-      shape[2].y = -1;
-      shape[3].x = 0;
-      shape[3].y = 1;
-      ctxt->markerType = 4;
-   } else if (markerstyle == 7) {
-      // . shaped marker (with 9 pixel)
-      shape.resize(6);
-      shape[0].x = -1;
-      shape[0].y = 1;
-      shape[1].x = 1;
-      shape[1].y = 1;
-      shape[2].x = -1;
-      shape[2].y = 0;
-      shape[3].x = 1;
-      shape[3].y = 0;
-      shape[4].x = -1;
-      shape[4].y = -1;
-      shape[5].x = 1;
-      shape[5].y = -1;
-      ctxt->markerType = 4;
-   } else if (markerstyle == 8 || markerstyle == 20) {
-      // O shaped marker (filled)
-      shape.resize(0);
-      ctxt->markerType = 0;
-      ctxt->markerSize = im * 2;
-   } else if (markerstyle == 21) {
-      // full square
-      shape.resize(5);
-      shape[0].x = -im;
-      shape[0].y = -im;
-      shape[1].x = im;
-      shape[1].y = -im;
-      shape[2].x = im;
-      shape[2].y = im;
-      shape[3].x = -im;
-      shape[3].y = im;
-      shape[4].x = -im;
-      shape[4].y = -im;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 22) {
-      // full triangle up
-      shape.resize(4);
-      shape[0].x = -im;
-      shape[0].y = im;
-      shape[1].x = im;
-      shape[1].y = im;
-      shape[2].x = 0;
-      shape[2].y = -im;
-      shape[3].x = -im;
-      shape[3].y = im;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 23) {
-      // full triangle down
-      shape.resize(4);
-      shape[0].x = 0;
-      shape[0].y = im;
-      shape[1].x = im;
-      shape[1].y = -im;
-      shape[2].x = -im;
-      shape[2].y = -im;
-      shape[3].x = 0;
-      shape[3].y = im;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 25) {
-      // open square
-      shape.resize(5);
-      shape[0].x = -im;
-      shape[0].y = -im;
-      shape[1].x = im;
-      shape[1].y = -im;
-      shape[2].x = im;
-      shape[2].y = im;
-      shape[3].x = -im;
-      shape[3].y = im;
-      shape[4].x = -im;
-      shape[4].y = -im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 26) {
-      // open triangle up
-      shape.resize(4);
-      shape[0].x = -im;
-      shape[0].y = im;
-      shape[1].x = im;
-      shape[1].y = im;
-      shape[2].x = 0;
-      shape[2].y = -im;
-      shape[3].x = -im;
-      shape[3].y = im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 27) {
-      // open losange
-      Int_t imx = Int_t(2.66 * markerSizeReduced + 0.5);
-      shape.resize(5);
-      shape[0].x = -imx;
-      shape[0].y = 0;
-      shape[1].x = 0;
-      shape[1].y = -im;
-      shape[2].x = imx;
-      shape[2].y = 0;
-      shape[3].x = 0;
-      shape[3].y = im;
-      shape[4].x = -imx;
-      shape[4].y = 0;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 28) {
-      // open cross
-      Int_t imx = Int_t(1.33 * markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x = -im;
-      shape[0].y = -imx;
-      shape[1].x = -imx;
-      shape[1].y = -imx;
-      shape[2].x = -imx;
-      shape[2].y = -im;
-      shape[3].x = imx;
-      shape[3].y = -im;
-      shape[4].x = imx;
-      shape[4].y = -imx;
-      shape[5].x = im;
-      shape[5].y = -imx;
-      shape[6].x = im;
-      shape[6].y = imx;
-      shape[7].x = imx;
-      shape[7].y = imx;
-      shape[8].x = imx;
-      shape[8].y = im;
-      shape[9].x = -imx;
-      shape[9].y = im;
-      shape[10].x = -imx;
-      shape[10].y = imx;
-      shape[11].x = -im;
-      shape[11].y = imx;
-      shape[12].x = -im;
-      shape[12].y = -imx;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 29) {
-      // full star pentagone
-      Int_t im1 = Int_t(0.66 * markerSizeReduced + 0.5);
-      Int_t im2 = Int_t(2.00 * markerSizeReduced + 0.5);
-      Int_t im3 = Int_t(2.66 * markerSizeReduced + 0.5);
-      Int_t im4 = Int_t(1.33 * markerSizeReduced + 0.5);
-      shape.resize(11);
-      shape[0].x = -im;
-      shape[0].y = im4;
-      shape[1].x = -im2;
-      shape[1].y = -im1;
-      shape[2].x = -im3;
-      shape[2].y = -im;
-      shape[3].x = 0;
-      shape[3].y = -im2;
-      shape[4].x = im3;
-      shape[4].y = -im;
-      shape[5].x = im2;
-      shape[5].y = -im1;
-      shape[6].x = im;
-      shape[6].y = im4;
-      shape[7].x = im4;
-      shape[7].y = im4;
-      shape[8].x = 0;
-      shape[8].y = im;
-      shape[9].x = -im4;
-      shape[9].y = im4;
-      shape[10].x = -im;
-      shape[10].y = im4;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 30) {
-      // open star pentagone
-      Int_t im1 = Int_t(0.66 * markerSizeReduced + 0.5);
-      Int_t im2 = Int_t(2.00 * markerSizeReduced + 0.5);
-      Int_t im3 = Int_t(2.66 * markerSizeReduced + 0.5);
-      Int_t im4 = Int_t(1.33 * markerSizeReduced + 0.5);
-      shape.resize(11);
-      shape[0].x = -im;
-      shape[0].y = im4;
-      shape[1].x = -im2;
-      shape[1].y = -im1;
-      shape[2].x = -im3;
-      shape[2].y = -im;
-      shape[3].x = 0;
-      shape[3].y = -im2;
-      shape[4].x = im3;
-      shape[4].y = -im;
-      shape[5].x = im2;
-      shape[5].y = -im1;
-      shape[6].x = im;
-      shape[6].y = im4;
-      shape[7].x = im4;
-      shape[7].y = im4;
-      shape[8].x = 0;
-      shape[8].y = im;
-      shape[9].x = -im4;
-      shape[9].y = im4;
-      shape[10].x = -im;
-      shape[10].y = im4;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 32) {
-      // open triangle down
-      shape.resize(4);
-      shape[0].x =   0;  shape[0].y = im;
-      shape[1].x =  im;  shape[1].y = -im;
-      shape[2].x = -im;  shape[2].y = -im;
-      shape[3].x =   0;  shape[3].y = im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 33) {
-      // full losange
-      Int_t imx = Int_t(2.66*markerSizeReduced + 0.5);
-      shape.resize(5);
-      shape[0].x =-imx;  shape[0].y = 0;
-      shape[1].x =   0;  shape[1].y = -im;
-      shape[2].x = imx;  shape[2].y = 0;
-      shape[3].x =   0;  shape[3].y = im;
-      shape[4].x =-imx;  shape[4].y = 0;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 34) {
-      // full cross
-      Int_t imx = Int_t(1.33*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x = -im;  shape[0].y =-imx;
-      shape[1].x =-imx;  shape[1].y =-imx;
-      shape[2].x =-imx;  shape[2].y = -im;
-      shape[3].x = imx;  shape[3].y = -im;
-      shape[4].x = imx;  shape[4].y =-imx;
-      shape[5].x =  im;  shape[5].y =-imx;
-      shape[6].x =  im;  shape[6].y = imx;
-      shape[7].x = imx;  shape[7].y = imx;
-      shape[8].x = imx;  shape[8].y = im;
-      shape[9].x =-imx;  shape[9].y = im;
-      shape[10].x=-imx;  shape[10].y= imx;
-      shape[11].x= -im;  shape[11].y= imx;
-      shape[12].x= -im;  shape[12].y=-imx;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 35) {
-      // square with diagonal cross
-      shape.resize(8);
-      shape[0].x = -im;  shape[0].y = -im;
-      shape[1].x =  im;  shape[1].y = -im;
-      shape[2].x =  im;  shape[2].y = im;
-      shape[3].x = -im;  shape[3].y = im;
-      shape[4].x = -im;  shape[4].y = -im;
-      shape[5].x =  im;  shape[5].y = im;
-      shape[6].x = -im;  shape[6].y = im;
-      shape[7].x =  im;  shape[7].y = -im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 36) {
-      // diamond with cross
-      shape.resize(8);
-      shape[0].x =-im;  shape[0].y = 0;
-      shape[1].x =  0;  shape[1].y = -im;
-      shape[2].x = im;  shape[2].y = 0;
-      shape[3].x =  0;  shape[3].y = im;
-      shape[4].x =-im;  shape[4].y = 0;
-      shape[5].x = im;  shape[5].y = 0;
-      shape[6].x =  0;  shape[6].y = im;
-      shape[7].x =  0;  shape[7].y =-im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 37) {
-      // open three triangles
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(10);
-      shape[0].x =   0;  shape[0].y =   0;
-      shape[1].x =-im2;  shape[1].y =  im;
-      shape[2].x = -im;  shape[2].y =   0;
-      shape[3].x =   0;  shape[3].y =   0;
-      shape[4].x =-im2;  shape[4].y = -im;
-      shape[5].x = im2;  shape[5].y = -im;
-      shape[6].x =   0;  shape[6].y =   0;
-      shape[7].x =  im;  shape[7].y =   0;
-      shape[8].x = im2;  shape[8].y =  im;
-      shape[9].x =   0;  shape[9].y =   0;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 38) {
-      // + shaped marker with octagon
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(15);
-      shape[0].x = -im;  shape[0].y = 0;
-      shape[1].x = -im;  shape[1].y =-im2;
-      shape[2].x =-im2;  shape[2].y =-im;
-      shape[3].x = im2;  shape[3].y = -im;
-      shape[4].x =  im;  shape[4].y =-im2;
-      shape[5].x =  im;  shape[5].y = im2;
-      shape[6].x = im2;  shape[6].y = im;
-      shape[7].x =-im2;  shape[7].y = im;
-      shape[8].x = -im;  shape[8].y = im2;
-      shape[9].x = -im;  shape[9].y = 0;
-      shape[10].x = im;  shape[10].y = 0;
-      shape[11].x =  0;  shape[11].y = 0;
-      shape[12].x =  0;  shape[12].y = -im;
-      shape[13].x =  0;  shape[13].y = im;
-      shape[14].x =  0;  shape[14].y = 0;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 39) {
-      // filled three triangles
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(9);
-      shape[0].x =   0;  shape[0].y =   0;
-      shape[1].x =-im2;  shape[1].y =  im;
-      shape[2].x = -im;  shape[2].y =   0;
-      shape[3].x =   0;  shape[3].y =   0;
-      shape[4].x =-im2;  shape[4].y = -im;
-      shape[5].x = im2;  shape[5].y = -im;
-      shape[6].x =   0;  shape[6].y =   0;
-      shape[7].x =  im;  shape[7].y =   0;
-      shape[8].x = im2;  shape[8].y =  im;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 40) {
-      // four open triangles X
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x =     0;  shape[0].y =    0;
-      shape[1].x =   im2;  shape[1].y =   im;
-      shape[2].x =    im;  shape[2].y =  im2;
-      shape[3].x =     0;  shape[3].y =    0;
-      shape[4].x =    im;  shape[4].y = -im2;
-      shape[5].x =   im2;  shape[5].y =  -im;
-      shape[6].x =     0;  shape[6].y =    0;
-      shape[7].x =  -im2;  shape[7].y =  -im;
-      shape[8].x =   -im;  shape[8].y = -im2;
-      shape[9].x =     0;  shape[9].y =    0;
-      shape[10].x =   -im;  shape[10].y =  im2;
-      shape[11].x =  -im2;  shape[11].y =   im;
-      shape[12].x =     0;  shape[12].y =  0;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 41) {
-      // four filled triangles X
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x =     0;  shape[0].y =    0;
-      shape[1].x =   im2;  shape[1].y =   im;
-      shape[2].x =    im;  shape[2].y =  im2;
-      shape[3].x =     0;  shape[3].y =    0;
-      shape[4].x =    im;  shape[4].y = -im2;
-      shape[5].x =   im2;  shape[5].y =  -im;
-      shape[6].x =     0;  shape[6].y =    0;
-      shape[7].x =  -im2;  shape[7].y =  -im;
-      shape[8].x =   -im;  shape[8].y = -im2;
-      shape[9].x =     0;  shape[9].y =    0;
-      shape[10].x =   -im;  shape[10].y =  im2;
-      shape[11].x =  -im2;  shape[11].y =   im;
-      shape[12].x =     0;  shape[12].y =  0;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 42) {
-      // open double diamonds
-      Int_t imx = Int_t(markerSizeReduced + 0.5);
-      shape.resize(9);
-      shape[0].x=     0;   shape[0].y= im;
-      shape[1].x=  -imx;   shape[1].y= imx;
-      shape[2].x  = -im;   shape[2].y = 0;
-      shape[3].x = -imx;   shape[3].y = -imx;
-      shape[4].x =    0;   shape[4].y = -im;
-      shape[5].x =  imx;   shape[5].y = -imx;
-      shape[6].x =   im;   shape[6].y = 0;
-      shape[7].x=   imx;   shape[7].y= imx;
-      shape[8].x=     0;   shape[8].y= im;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 43) {
-      // filled double diamonds
-      Int_t imx = Int_t(markerSizeReduced + 0.5);
-      shape.resize(9);
-      shape[0].x =    0;   shape[0].y =   im;
-      shape[1].x = -imx;   shape[1].y =  imx;
-      shape[2].x =  -im;   shape[2].y =    0;
-      shape[3].x = -imx;   shape[3].y = -imx;
-      shape[4].x =    0;   shape[4].y =  -im;
-      shape[5].x =  imx;   shape[5].y = -imx;
-      shape[6].x =   im;   shape[6].y =    0;
-      shape[7].x =  imx;   shape[7].y =  imx;
-      shape[8].x =    0;   shape[8].y =   im;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 44) {
-      // open four triangles plus
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(11);
-      shape[0].x =    0;  shape[0].y =    0;
-      shape[1].x =  im2;  shape[1].y =   im;
-      shape[2].x = -im2;  shape[2].y =   im;
-      shape[3].x =  im2;  shape[3].y =  -im;
-      shape[4].x = -im2;  shape[4].y =  -im;
-      shape[5].x =    0;  shape[5].y =    0;
-      shape[6].x =   im;  shape[6].y =  im2;
-      shape[7].x =   im;  shape[7].y = -im2;
-      shape[8].x =  -im;  shape[8].y =  im2;
-      shape[9].x =  -im;  shape[9].y = -im2;
-      shape[10].x =    0;  shape[10].y =    0;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 45) {
-      // filled four triangles plus
-      Int_t im0 = Int_t(0.4*markerSizeReduced + 0.5);
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x =  im0;  shape[0].y =  im0;
-      shape[1].x =  im2;  shape[1].y =   im;
-      shape[2].x = -im2;  shape[2].y =   im;
-      shape[3].x = -im0;  shape[3].y =  im0;
-      shape[4].x =  -im;  shape[4].y =  im2;
-      shape[5].x =  -im;  shape[5].y = -im2;
-      shape[6].x = -im0;  shape[6].y = -im0;
-      shape[7].x = -im2;  shape[7].y =  -im;
-      shape[8].x =  im2;  shape[8].y =  -im;
-      shape[9].x =  im0;  shape[9].y = -im0;
-      shape[10].x =   im;  shape[10].y = -im2;
-      shape[11].x =   im;  shape[11].y =  im2;
-      shape[12].x =  im0;  shape[12].y =  im0;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 46) {
-      // open four triangles X
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x =    0;  shape[0].y =  im2;
-      shape[1].x = -im2;  shape[1].y =   im;
-      shape[2].x =  -im;  shape[2].y =  im2;
-      shape[3].x = -im2;  shape[3].y =    0;
-      shape[4].x =  -im;  shape[4].y = -im2;
-      shape[5].x = -im2;  shape[5].y =  -im;
-      shape[6].x =    0;  shape[6].y = -im2;
-      shape[7].x =  im2;  shape[7].y =  -im;
-      shape[8].x =   im;  shape[8].y = -im2;
-      shape[9].x =  im2;  shape[9].y =    0;
-      shape[10].x =  im;  shape[10].y = im2;
-      shape[11].x = im2;  shape[11].y =  im;
-      shape[12].x =   0;  shape[12].y = im2;
-      ctxt->markerType = 2;
-   } else if (markerstyle == 47) {
-      // filled four triangles X
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(13);
-      shape[0].x =    0;  shape[0].y =  im2;
-      shape[1].x = -im2;  shape[1].y =   im;
-      shape[2].x =  -im;  shape[2].y =  im2;
-      shape[3].x = -im2;  shape[3].y =    0;
-      shape[4].x =  -im;  shape[4].y = -im2;
-      shape[5].x = -im2;  shape[5].y =  -im;
-      shape[6].x =    0;  shape[6].y = -im2;
-      shape[7].x =  im2;  shape[7].y =  -im;
-      shape[8].x =   im;  shape[8].y = -im2;
-      shape[9].x =  im2;  shape[9].y =    0;
-      shape[10].x =  im;  shape[10].y = im2;
-      shape[11].x = im2;  shape[11].y =  im;
-      shape[12].x =   0;  shape[12].y = im2;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 48) {
-      // four filled squares X
-      Int_t im2 = Int_t(2.0*markerSizeReduced + 0.5);
-      shape.resize(17);
-      shape[0].x =    0;  shape[0].y =  im2*1.005;
-      shape[1].x = -im2;  shape[1].y =   im;
-      shape[2].x =  -im;  shape[2].y =  im2;
-      shape[3].x = -im2;  shape[3].y =    0;
-      shape[4].x =  -im;  shape[4].y = -im2;
-      shape[5].x = -im2;  shape[5].y =  -im;
-      shape[6].x =    0;  shape[6].y = -im2;
-      shape[7].x =  im2;  shape[7].y =  -im;
-      shape[8].x =   im;  shape[8].y = -im2;
-      shape[9].x =  im2;  shape[9].y =    0;
-      shape[10].x =  im;  shape[10].y = im2;
-      shape[11].x = im2;  shape[11].y =  im;
-      shape[12].x =   0;  shape[12].y = im2*0.995;
-      shape[13].x =  im2*0.995;  shape[13].y =    0;
-      shape[14].x =    0;  shape[14].y = -im2*0.995;
-      shape[15].x = -im2*0.995;  shape[15].y =    0;
-      shape[16].x =    0;  shape[16].y =  im2*0.995;
-      ctxt->markerType = 3;
-   } else if (markerstyle == 49) {
-      // four filled squares plus
-      Int_t imx = Int_t(1.33*markerSizeReduced + 0.5);
-      shape.resize(17);
-      shape[0].x =-imx;  shape[0].y =-imx*1.005;
-      shape[1].x =-imx;  shape[1].y = -im;
-      shape[2].x = imx;  shape[2].y = -im;
-      shape[3].x = imx;  shape[3].y =-imx;
-      shape[4].x =  im;  shape[4].y =-imx;
-      shape[5].x =  im;  shape[5].y = imx;
-      shape[6].x = imx;  shape[6].y = imx;
-      shape[7].x = imx;  shape[7].y = im;
-      shape[8].x =-imx;  shape[8].y = im;
-      shape[9].x =-imx;  shape[9].y = imx;
-      shape[10].x = -im;  shape[10].y = imx;
-      shape[11].x = -im;  shape[11].y =-imx;
-      shape[12].x =-imx;  shape[12].y =-imx*0.995;
-      shape[13].x =-imx;  shape[13].y = imx;
-      shape[14].x = imx;  shape[14].y = imx;
-      shape[15].x = imx;  shape[15].y =-imx;
-      shape[16].x =-imx;  shape[16].y =-imx*1.005;
-      ctxt->markerType = 3;
-   } else {
-      // single dot
-      shape.resize(0);
-      ctxt->markerType = 0;
-      ctxt->markerSize = 0;
    }
 }
 
@@ -3988,54 +3316,6 @@ void TGWin32::SetAttText(WinContext_t wctxt, const TAttText &att)
    if (!ctxt)
       return;
 
-   Int_t txalh = att.GetTextAlign() / 10;
-   Int_t txalv = att.GetTextAlign() % 10;
-
-   ctxt->textAlign = kAlignNone;
-
-   switch (txalh) {
-      case 0 :
-      case 1 :
-         switch (txalv) {  //left
-            case 1 :
-               ctxt->textAlign = kBLeft;   //bottom
-               break;
-            case 2 :
-               ctxt->textAlign = kMLeft;   //middle
-               break;
-            case 3 :
-               ctxt->textAlign = kTLeft;   //top
-               break;
-         }
-         break;
-      case 2 :
-         switch (txalv) { //center
-            case 1 :
-               ctxt->textAlign = kBCenter;   //bottom
-               break;
-            case 2 :
-               ctxt->textAlign = kMCenter;   //middle
-               break;
-            case 3 :
-               ctxt->textAlign = kTCenter;   //top
-               break;
-         }
-         break;
-      case 3 :
-         switch (txalv) {  //right
-            case 1 :
-               ctxt->textAlign = kBRight;   //bottom
-               break;
-            case 2 :
-               ctxt->textAlign = kMRight;   //center
-               break;
-            case 3 :
-               ctxt->textAlign = kTRight;   //top
-               break;
-         }
-         break;
-   }
-
    SetColor(ctxt, ctxt->fGClist[kGCtext], att.GetTextColor());
 
    GdkGCValues values;
@@ -4043,9 +3323,6 @@ void TGWin32::SetAttText(WinContext_t wctxt, const TAttText &att)
    gdk_gc_set_foreground(ctxt->fGClist[kGCinvt], &values.background);
    gdk_gc_set_background(ctxt->fGClist[kGCinvt], &values.foreground);
    gdk_gc_set_background(ctxt->fGClist[kGCtext], (GdkColor *) & GetColor(0).color);
-
-   TTF::SetTextFont(att.GetTextFont());
-   TTF::SetTextSize(att.GetTextSize());
 
    ctxt->fAttText = att;
 }

@@ -317,6 +317,11 @@ The RNTupler merger is used by the `TFileMerger` and thus provides RNTuple merge
 The RNTupleImporter creates RNTuple data sets from ROOT trees.
 It is part of the `ROOTNTupleUtil` library.
 
+### RNTupleExporter
+The RNTupleExporter writes the pages of an RNTuple as individual files.
+This can be useful for compression studies.
+It is part of the `ROOTNTupleUtil` library.
+
 ### RNTupleInspector
 The RNTupleInspector provides insights of an RNTuple, e.g. the distribution of data volume wrt. column types.
 It is part of the `ROOTNTupleUtil` library.
@@ -457,7 +462,7 @@ RNTuple supports the following encodings (all mutually exclusive):
   Set by calling `RField::SetTruncated(n)`, with $10 <= n <= 31$ equal to the total number of bits used on disk.
   Note that `SetTruncated(16)` makes this effectively a `bfloat16` on disk;
 - **Real32Quant**: floating point with a normalized/quantized integer representation on disk using a user-specified number of bits.
-  Set by calling `RField::SetQuantized(min, max, nBits)`, where $1 <= nBits <= 32$.
+  Set by calling `RField::SetQuantized(nBits, {min, max})`, where $1 <= nBits <= 32$.
   This representation will map the floating point value `min` to 0, `max` to the highest representable integer with `nBits` and any
   value in between will be a linear interpolation of the two. It is up to the user to ensure that only values between `min` and `max`
   are stored in this field. The current RNTuple implementation will throw an exception if that is not the case when writing the values to disk.
@@ -473,7 +478,7 @@ auto field = std::make_unique<RField<float>>("f");
 // assuming we have an array of floats stored in `myFloats`:
 auto [minV, maxV] = std::minmax_element(myFloats.begin(), myFloats.end());
 constexpr auto nBits = 24;
-field->SetQuantized(*minV, *maxV, nBits);
+field->SetQuantized(nBits, {*minV, *maxV});
 model->AddField(std::move(field));
 auto f = model->GetDefaultEntry().GetPtr<float>("f");
 
@@ -498,6 +503,10 @@ For user-defined classes as well as sets and maps, RNTuple uses `TClass`.
 Simple types and other stdlib classes are natively supported and do not require dictionaries.
 See the format specification for an exhaustive list of types supported in RNTuple.
 The streamer field uses the standard ROOT streaming machinery.
+Without dictionaries, RNTuple can still read data with an emulated schema derived from the RNTuple fields.
+Type emulation reads classes as untyped records, collections as `std::vector`s, and custom enums as integers.
+Type emulation works for all fields except streamer fields.
+Emulated types cannot be used for writing, but they can be used for merging.
 
 Integration to RDataFrame is provided through an RNTuple data source.
 A universal RDataFrame constructor can create a data frame from either a TTree or an RNTuple with the same syntax.

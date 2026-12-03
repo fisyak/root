@@ -8,23 +8,6 @@
 # CMakeLists.txt file for building ROOT net/net package
 ############################################################################
 
-if(ssl)
-  add_definitions(-DR__SSL)
-
-  set(NET_SSL_HEADERS
-    TSSLSocket.h
-  )
-
-  set(NET_SSL_SOURCES
-    src/TSSLSocket.cxx
-  )
-
-  if(MACOSX_SSL_DEPRECATED)
-    set_source_files_properties(src/TSSLSocket.cxx
-      COMPILE_FLAGS -Wno-deprecated-declarations)
-  endif()
-endif()
-
 ROOT_STANDARD_LIBRARY_PACKAGE(Net
   HEADERS
     NetErrors.h
@@ -32,12 +15,18 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Net
     TApplicationRemote.h
     TApplicationServer.h
     TFileStager.h
+    TGrid.h
+    TGridCollection.h
+    TGridJDL.h
+    TGridJob.h
+    TGridJobStatus.h
+    TGridJobStatusList.h
+    TGridResult.h
     TMessage.h
     TMonitor.h
     TParallelMergingFile.h
     TPServerSocket.h
     TPSocket.h
-    TSecContext.h
     TServerSocket.h
     TSocket.h
     TSQLColumnInfo.h
@@ -48,18 +37,22 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Net
     TSQLStatement.h
     TSQLTableInfo.h
     TUDPSocket.h
-    ${NET_SSL_HEADERS}
   SOURCES
     src/NetErrors.cxx
     src/TApplicationRemote.cxx
     src/TApplicationServer.cxx
+    src/TGrid.cxx
+    src/TGridJDL.cxx
+    src/TGridJob.cxx
+    src/TGridJobStatus.cxx
+    src/TGridJobStatusList.cxx
+    src/TGridResult.cxx
     src/TFileStager.cxx
     src/TMessage.cxx
     src/TMonitor.cxx
     src/TParallelMergingFile.cxx
     src/TPServerSocket.cxx
     src/TPSocket.cxx
-    src/TSecContext.cxx
     src/TServerSocket.cxx
     src/TSocket.cxx
     src/TSQLColumnInfo.cxx
@@ -70,7 +63,6 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Net
     src/TSQLStatement.cxx
     src/TSQLTableInfo.cxx
     src/TUDPSocket.cxx
-    ${NET_SSL_SOURCES}
   DICTIONARY_OPTIONS
     -writeEmptyRootPCM
   DEPENDENCIES
@@ -78,10 +70,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Net
   LIBRARIES
     ${ROOT_ATOMIC_LIBS}
 )
-
-if(ssl)
-  target_include_directories(Net PRIVATE ${OPENSSL_INCLUDE_DIR})
-  target_link_libraries(Net PRIVATE ${OPENSSL_LIBRARIES})
-endif()
+# Suppress deprecation warnings across compilation units and during dictionary generation, remove with NetErrors.h
+target_compile_definitions(Net PRIVATE ROOT_NetErrors_cxx)
 
 ROOT_ADD_TEST_SUBDIRECTORY(test)
