@@ -201,13 +201,6 @@ fParent(0),fList(0)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// This copy ctor has been depricated (left for thwe sake of the backweard compatibility)
-
-TDataSet::TDataSet(TNode &)
-{
-   assert(0);
-}
-////////////////////////////////////////////////////////////////////////////////
 ///              std::cout << "Default destructor for " << GetName() << " - " << GetTitle() << std::endl;
 
 TDataSet::~TDataSet()

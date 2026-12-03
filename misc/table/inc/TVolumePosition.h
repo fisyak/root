@@ -21,9 +21,8 @@
 #define ROOT_TVolumePosition
 
 #include "TVolume.h"
-
-class TBrowser;
-class TRotMatrix;
+#include "TRotMatrix.h"
+#include "TBrowser.h"
 
 class TVolumePosition  : public TObject {
 protected:

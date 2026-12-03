@@ -34,7 +34,9 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Table
      TVolume.h	    
      TVolumePosition.h   
      TVolumeView.h	    
-     TVolumeViewIter.h   
+     TVolumeViewIter.h
+     X3DBuffer.h
+     X3DDefs.h
   SOURCES
      src/TCernLib.cxx	
      src/TChair.cxx		
@@ -63,6 +65,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Table
      src/TVolumePosition.cxx	
      src/TVolumeView.cxx	
      src/TVolumeViewIter.cxx 
+     src/X3DBuffer.c
   DEPENDENCIES
     Core
     Tree
@@ -72,6 +75,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Table
     Hist
     RIO
     MathCore
+    Geom
 )
 
 ROOT_ADD_TEST_SUBDIRECTORY(test)

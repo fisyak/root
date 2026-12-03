@@ -54,13 +54,13 @@ public:
 
 protected:
 
-  bool allowFunctionCache() override {
+  bool allowFunctionCache() /* override */ {
     // Disable function (component) caching if integration is requested as the function
     // will be evaluated at coordinates other than the points in the dataset
     return !_integrate ;
   }
 
-  RooArgSet requiredExtraObservables() const override ;
+  RooArgSet requiredExtraObservables() const /* override */;
 
   double fy() const ;
 

@@ -14,7 +14,7 @@
 
 #include "TShape.h"
 #include "TAttMarker.h"
-
+#include "X3DBuffer.h"
 class TPoints3DABC;
 class TVirtualPad;
 

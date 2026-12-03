@@ -20,8 +20,6 @@
 #include "TClass.h"
 #include "TVirtualPad.h"
 #include "TGeometry.h"
-#include "TRotMatrix.h"
-#include "TBrowser.h"
 #include "X3DBuffer.h"
 
 #include "TTablePadView3D.h"

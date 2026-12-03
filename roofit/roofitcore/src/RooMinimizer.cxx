@@ -562,7 +562,7 @@ int RooMinimizer::getPrintLevel()
 
 void RooMinimizer::optimizeConst(int flag)
 {
-   _fcn->setOptimizeConst(flag);
+  //   _fcn->setOptimizeConst(flag);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

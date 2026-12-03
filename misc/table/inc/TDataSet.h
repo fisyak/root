@@ -26,7 +26,6 @@
 #include "TObjArray.h"
 
 #include "TNamed.h"
-#include "TNode.h"
 #include "TMath.h"
 class TDataSetIter;
 class TBrowser;
@@ -83,7 +82,6 @@ public:
 
    TDataSet(const char *name="", TDataSet *parent=0,  Bool_t arrayFlag = kFALSE);
    TDataSet(const TDataSet &src,EDataSetPass iopt=kAll);
-   TDataSet(TNode &src);
    virtual ~TDataSet();
    virtual void         Add(TDataSet *dataset);
    virtual void         AddAt(TDataSet *dataset,Int_t idx=0);

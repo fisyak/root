@@ -4,6 +4,7 @@
 # For the licensing terms see $ROOTSYS/LICENSE.
 # For the list of contributors see $ROOTSYS/README/CREDITS.
 
+add_subdirectory(table)
 add_subdirectory(gdbPrinters)
 add_subdirectory(rmkdepend)
 add_subdirectory(win)
