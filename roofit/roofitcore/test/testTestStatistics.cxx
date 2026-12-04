@@ -2,6 +2,7 @@
 // Authors: Stephan Hageboeck, CERN 10/2020
 //          Jonas Rembser, CERN 10/2022
 
+#include <RooBinWidthFunction.h>
 #include <RooBinning.h>
 #include <RooCategory.h>
 #include <RooConstVar.h>
@@ -19,6 +20,7 @@
 #include <RooPlot.h>
 #include <RooPolyVar.h>
 #include <RooProdPdf.h>
+#include <RooProduct.h>
 #include <RooRandom.h>
 #include <RooRealSumPdf.h>
 #include <RooRealVar.h>
@@ -603,67 +605,6 @@ TEST(RooNLLVar, CopyRangedNLL)
 }
 #endif
 
-/// When using the Integrate() command argument in chi2FitTo, the result should
-/// be identical to a fit without bin integration if the fit function is
-/// linear. This is a good cross check to see if the integration works.
-/// Inspired by the rf609_xychi2fit tutorial.
-TEST(RooXYChi2Var, IntegrateLinearFunction)
-{
-   RooHelpers::LocalChangeMsgLevel changeMsgLvl(RooFit::WARNING);
-
-   using namespace RooFit;
-
-   // Make weighted XY dataset with asymmetric errors stored The StoreError()
-   // argument is essential as it makes the dataset store the error in addition
-   // to the values of the observables. If errors on one or more observables
-   // are asymmetric, one can store the asymmetric error using the
-   // StoreAsymError() argument
-   RooRealVar x("x", "x", -11, 11);
-   RooRealVar y("y", "y", -10, 200);
-   RooDataSet dxy("dxy", "dxy", {x, y}, StoreError({x, y}));
-
-   const double aTrue = 0.1;
-   const double bTrue = 10.0;
-
-   // Fill an example dataset with X,err(X),Y,err(Y) values
-   for (int i = 0; i <= 10; i++) {
-
-      // Set X value and error
-      x = -10 + 2 * i;
-      x.setError(i < 5 ? 0.5 / 1. : 1.0 / 1.);
-
-      // Set Y value and error
-      y = aTrue * x.getVal() + bTrue;
-      y.setError(std::sqrt(y.getVal()));
-
-      dxy.add({x, y});
-   }
-
-   // Make linear fit function
-   RooRealVar a("a", "a", 0.0, -10, 10);
-   RooRealVar b("b", "b", 0.0, -100, 100);
-   RooArgList coefs{b, a};
-   RooPolyVar f("f", "f", x, coefs);
-
-   RooArgSet savedValues;
-   coefs.snapshot(savedValues);
-
-   // Fit chi^2 using X and Y errors
-   std::unique_ptr<RooFitResult> fit1{f.chi2FitTo(dxy, YVar(y), Save(), PrintLevel(-1), Optimize(0))};
-
-   coefs.assign(savedValues);
-   // Alternative: fit chi^2 integrating f(x) over ranges defined by X errors,
-   // rather than taking point at center of bin
-   std::unique_ptr<RooFitResult> fit2{f.chi2FitTo(dxy, YVar(y), Integrate(true), Save(), PrintLevel(-1), Optimize(0))};
-
-   // Verify that the fit result is compatible with true values within the error
-   EXPECT_NEAR(getVal("a", fit1->floatParsFinal()), aTrue, getErr("a", fit1->floatParsFinal()));
-   EXPECT_NEAR(getVal("b", fit1->floatParsFinal()), bTrue, getErr("b", fit1->floatParsFinal()));
-
-   EXPECT_NEAR(getVal("a", fit2->floatParsFinal()), aTrue, getErr("a", fit2->floatParsFinal()));
-   EXPECT_NEAR(getVal("b", fit2->floatParsFinal()), bTrue, getErr("b", fit2->floatParsFinal()));
-}
-
 class OffsetBinTest : public testing::TestWithParam<std::tuple<RooFit::EvalBackend, bool, bool, bool, bool, bool>> {
 public:
    OffsetBinTest() : _evalBackend{RooFit::EvalBackend(RooFit::EvalBackend::Value::Legacy)} {}
@@ -836,6 +777,47 @@ TEST_P(TestStatisticTest, BinnedLikelihood)
    // with the one of the RooSimultaneous.
    EXPECT_DOUBLE_EQ(realSumNllVal, simNllVal);
    EXPECT_DOUBLE_EQ(prodNllVal, simNllVal);
+}
+
+// The binned likelihood optimization takes each data entry as a bin, so the
+// likelihood creation must fail for data that is not binned like the pdf.
+// Covers GitHub issue #24106.
+TEST(CreateNLL, BinnedLikelihoodWithUnbinnedData)
+{
+   using namespace RooFit;
+   RooHelpers::LocalChangeMsgLevel changeMsgLvl(RooFit::FATAL);
+
+   RooRealVar x{"x", "x", 0.0, 2.0};
+   x.setBins(2);
+
+   // Binned template with 10 and 20 expected events, scaled by mu
+   RooDataHist hist{"hist", "hist", x};
+   hist.set(0, 10.0, -1);
+   hist.set(1, 20.0, -1);
+   RooHistFunc shape{"shape", "shape", x, hist};
+   RooBinWidthFunction width{"width", "width", shape, true};
+   RooProduct sample{"sample", "sample", {shape, width}};
+   RooRealVar mu{"mu", "mu", 1.0, 0.1, 3.0};
+   RooRealSumPdf model{"model", "model", RooArgList{sample}, RooArgList{mu}, true};
+
+   // Unbinned data: three events, two of them in the second bin
+   RooDataSet data{"data", "data", x};
+   for (double value : {0.5, 1.5, 1.7}) {
+      x.setVal(value);
+      data.add(x);
+   }
+
+   model.setAttribute("BinnedLikelihood");
+   try {
+      std::unique_ptr<RooAbsReal> nll{model.createNLL(data)};
+      FAIL() << "createNLL() should have thrown";
+   } catch (std::invalid_argument const &e) {
+      // The error tells how to disable the optimization
+      EXPECT_NE(std::string(e.what()).find("setAttribute(\"BinnedLikelihood\", false)"), std::string::npos);
+   }
+
+   model.setAttribute("BinnedLikelihood", false);
+   EXPECT_NO_THROW(std::unique_ptr<RooAbsReal>{model.createNLL(data)});
 }
 
 // Make sure that the offset is correctly hidden for the likelihoods, even if

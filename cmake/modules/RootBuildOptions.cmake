@@ -104,8 +104,10 @@ ROOT_BUILD_OPTION(builtin_lzma OFF "Build lzma from an automatically downloaded 
 ROOT_BUILD_OPTION(builtin_mathtext ON "Build mathtext from an in-built source tarball (does not require network)")
 ROOT_BUILD_OPTION(builtin_nlohmannjson OFF "Build nlohmann/json from an automatically downloaded source tarball (requires network)")
 ROOT_BUILD_OPTION(builtin_openssl OFF "Build OpenSSL from an automatically downloaded source tarball (requires network)")
+ROOT_BUILD_OPTION(builtin_jsroot OFF "Install JSROOT to run webgui widgets (requires network)")
 ROOT_BUILD_OPTION(builtin_mathjax OFF "Install mathjax package for mathtext rendering in JSROOT (requires network)")
 ROOT_BUILD_OPTION(builtin_openui5 OFF "Install openui5 package to run webgui widgets (requires network)")
+ROOT_BUILD_OPTION(builtin_rendercore ON "Install RenderCore to run the REve event display (requires network)")
 ROOT_BUILD_OPTION(builtin_pcre OFF "Build PCRE2 from an automatically downloaded source tarball (requires network)")
 ROOT_BUILD_OPTION(builtin_png OFF "Build libpng from an automatically downloaded source tarball (requires network)")
 ROOT_BUILD_OPTION(builtin_tbb OFF "Build TBB from an automatically downloaded source tarball (requires network)")
@@ -204,6 +206,23 @@ option(_wheel_build "ROOT is being packaged as a wheel, do not install .dist-inf
 
 set(gcctoolchain "" CACHE PATH "Set path to GCC toolchain used to build llvm/clang")
 
+# The source archives of the builtin_* options are downloaded during the build,
+# into ROOT_DOWNLOAD_DIR: it is passed as DOWNLOAD_DIR to the ExternalProject_Add
+# call of each archive builtin. An archive that is already there, named as on
+# the CERN mirror (${lcgpackages}/<archive>, the first URL listed by each
+# builtin), is checked against URL_HASH and not downloaded again. This allows to
+# build ROOT without network access: point ROOT_DOWNLOAD_DIR to a directory with
+# the pre-downloaded archives, or copy them into the default location. When the
+# directory already contains archives, the internet connectivity check in
+# SearchInstalledSoftware.cmake is skipped.
+set(ROOT_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/download" CACHE PATH
+    "Directory the source archives of the builtin_* packages are downloaded to; archives already present are used as they are without downloading")
+if(NOT ROOT_DOWNLOAD_DIR)
+  message(FATAL_ERROR "ROOT_DOWNLOAD_DIR must not be empty")
+elseif(EXISTS "${ROOT_DOWNLOAD_DIR}" AND NOT IS_DIRECTORY "${ROOT_DOWNLOAD_DIR}")
+  message(FATAL_ERROR "ROOT_DOWNLOAD_DIR is not a directory: ${ROOT_DOWNLOAD_DIR}")
+endif()
+
 if(all AND minimal)
   message(FATAL_ERROR "The 'all' and 'minimal' options are mutually exclusive")
 endif()
@@ -241,7 +260,6 @@ if(all)
  set(ssl_defvalue ON)
  set(tmva_defvalue ON)
  set(tmva-cpu_defvalue ON)
- set(tmva-pymva_defvalue ON)
  set(unuran_defvalue ON)
  set(vc_defvalue ON)
  set(vmc_defvalue ON)
@@ -250,10 +268,6 @@ if(all)
  set(x11_defvalue ON)
  set(xml_defvalue ON)
  set(xrootd_defvalue ON)
- if(CMAKE_CUDA_COMPILER)
-   set(cuda_defvalue ON)
-   set(tmva-gpu_defvalue ON)
- endif()
 endif()
 
 #--- The 'builtin_all' option switches ON all the built in options but GPL-------------------------------
@@ -281,8 +295,10 @@ if(builtin_all)
   if(APPLE)
     set(builtin_openssl_defvalue ON)
   endif()
+  set(builtin_jsroot_defvalue ON)
   set(builtin_mathjax_defvalue ON)
   set(builtin_openui5_defvalue ON)
+  set(builtin_rendercore_defvalue ON)
   set(builtin_pcre_defvalue ON)
   set(builtin_png_defvalue ON)
   set(builtin_tbb_defvalue ON)

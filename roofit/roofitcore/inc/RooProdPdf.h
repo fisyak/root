@@ -112,8 +112,8 @@ public:
     RooArgList _ownedList ;
     std::vector<std::unique_ptr<RooArgSet>> _normList;
     bool _isRearranged ;
-    std::unique_ptr<RooAbsReal> _rearrangedNum{};
-    std::unique_ptr<RooAbsReal> _rearrangedDen{};
+    std::unique_ptr<RooAbsReal> _rearrangedNum;
+    std::unique_ptr<RooAbsReal> _rearrangedDen;
     // Cache management functions
     RooArgList containedArgs(Action) override ;
     void printCompactTreeHook(std::ostream&, const char *, Int_t, Int_t) override ;
@@ -208,7 +208,8 @@ namespace RooFit::Detail {
 /// normalization set.
 class RooFixedProdPdf : public RooAbsPdf {
 public:
-   RooFixedProdPdf(std::unique_ptr<RooProdPdf> &&prodPdf, RooArgSet const &normSet);
+   RooFixedProdPdf(std::unique_ptr<RooProdPdf> &&prodPdf, RooArgSet const &normSet,
+                   RooProdPdf const *cacheProdPdf = nullptr);
    RooFixedProdPdf(const RooFixedProdPdf &other, const char *name = nullptr);
 
    inline TObject *clone(const char *newname) const override { return new RooFixedProdPdf(*this, newname); }
@@ -216,6 +217,8 @@ public:
    inline bool selfNormalized() const override { return true; }
 
    inline bool canComputeBatchWithCuda() const override { return true; }
+   inline bool canOutputLogarithm() const override { return !_isRearranged; }
+   inline bool canUseLogarithmOf(RooAbsArg const &, bool outputsLogarithm) const override { return outputsLogarithm; }
 
    void doEval(RooFit::EvalContext &ctx) const override;
 

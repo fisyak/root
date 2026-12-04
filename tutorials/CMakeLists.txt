@@ -260,6 +260,7 @@ if(NOT mathmore)
   set(mathmore_veto
       math/quasirandom.C
       math/exampleMultiRoot.C
+      math/exampleFunction.py
       math/pdf/pdf009_Bessel.C
       math/LegendreAssoc.C
       math/Legendre.C
@@ -497,15 +498,6 @@ if(MSVC)
   # which is corrupting the data on Windows
   list(APPEND extra_veto analysis/tree/run_h1analysis.C)
   list(APPEND extra_veto legacy/hist040_TH2Poly_europe.C) # needs to download from the web
-endif()
-
-if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT win_broken_tests)
-  # These fits JIT-compile their formulas through cling on top of an already
-  # large Python + ROOT process and exhaust the 32-bit address space
-  # ("LLVM ERROR: out of memory", "Buffer allocation failed").
-  list(APPEND extra_veto
-       math/fit/fitConvolution.py
-       math/fit/fitNormSum.py)
 endif()
 
 if(MSVC AND NOT llvm13_broken_tests)
@@ -912,6 +904,7 @@ if(pyroot)
       hist/hist007_TH1_liveupdate_uhi.py
       hist/hist010_TH1_two_scales_uhi.py
       hist/hist015_TH1_read_and_draw_uhi.py
+      machine_learning/ml_dataloader_Higgs_Classification.py
   )
 
   file(GLOB requires_numba   RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -959,6 +952,7 @@ if(pyroot)
       hist/hist007_TH1_liveupdate_uhi.py
       hist/hist010_TH1_two_scales_uhi.py
       hist/hist015_TH1_read_and_draw_uhi.py
+      machine_learning/ml_dataloader_Higgs_Classification.py
   )
 
   file(GLOB requires_mplhep RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}

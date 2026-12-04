@@ -276,7 +276,7 @@ void printOutOfRangeWarning(RooRealVar const &var, double value, const char *ran
 void RooRealVar::setVal(double value)
 {
   double clipValue ;
-  bool isInRange = inRange(value,0,&clipValue) ;
+  bool isInRange = inRange(value, nullptr, &clipValue);
 
   if(!isInRange && !isSilentClippingEnabled()) {
       if (std::abs(clipValue - value) > std::numeric_limits<double>::epsilon()) {
@@ -461,10 +461,6 @@ void RooRealVar::removeMin(const char* name) {
 void RooRealVar::removeMax(const char* name) {
   getBinning(name).setMax(RooNumber::infinity());
 }
-void RooRealVar::removeRange(const char* name) {
-  getBinning(name).setRange(-RooNumber::infinity(),RooNumber::infinity());
-}
-
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Create a uniform binning under name 'name' for this variable.

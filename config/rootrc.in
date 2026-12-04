@@ -225,7 +225,7 @@ GeomPainter.Name:            @root_geompainter_type@
 
 # THttpServer specific settings
 # location of JavaScript ROOT sources
-#HttpServ.JSRootPath:        @jsrootdir@
+@jsroot_config@
 # Default setting for enabling or disabling JSROOT.
 # This can be toggled in the notebook using the `%jsroot on/off` command.
 Jupyter.JSRoot:               @root_jupyter_jsroot@
@@ -251,7 +251,9 @@ WebGui.ChromeVersion:      @chromemajor@
 WebGui.Edge:               @edgeexe@
 WebGui.Firefox:            @firefoxexe@
 # location of OpenUi5 applications for ROOT like canvas, eve, fitpanel, ...
-#WebGui.RootUi5Path:        @openui5dir@
+#WebGui.RootUi5Path:       @openui5dir@
+# location of OpenUi5 framework
+@openui5_config@
 
 # OpenGL options (defaults are shown)
 # Default user interaction model for 3D view manipulation assumes that user
@@ -511,8 +513,8 @@ NetXNG.QueryReadVParams: $(ROOT_XRD_QUERY_READV_PARAMS)
 # S3_ACCESS_KEY, S3_SECRET_KEY, S3_REGION, S3_TOKEN
 # The gEnv vars have higher priority over the these envvars.
 
-# If set to yes, use the curl TFile and RRawFile backend even if davix is available
-Curl.ReplaceDavix: no
+# If set to no, use the Davix TFile and RRawFile backend even if curl is available
+Curl.ReplaceDavix: yes
 
 # Example of custom setting for the Rint application (root.exe).
 # This overrides the default specified above for a generic application.

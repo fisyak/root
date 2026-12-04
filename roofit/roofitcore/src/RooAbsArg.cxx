@@ -74,6 +74,7 @@ for single nodes.
 #include <RooArgSet.h>
 #include <RooConstVar.h>
 #include <RooExpensiveObjectCache.h>
+#include <RooFit/Evaluator.h>
 #include <RooHelpers.h>
 #include "RooFitImplHelpers.h"
 #include <RooListProxy.h>
@@ -168,6 +169,12 @@ RooAbsArg::RooAbsArg(const RooAbsArg &other, const char *name)
 
 RooAbsArg::~RooAbsArg()
 {
+   // If a RooFit::Evaluator still holds a data token for this arg, tell it that
+   // the arg is gone so that it doesn't reset the token in its destructor.
+   if (_evaluator) {
+      _evaluator->unregisterNode(*this);
+   }
+
    // Notify all servers that they no longer need to serve us
    while (!_serverList.empty()) {
       removeServer(*_serverList.containedObjects().back(), true);
@@ -1680,14 +1687,16 @@ void RooAbsArg::printCompactTree(std::ostream &os, const char *indent, const cha
       os << indent << this;
       if (client) {
          os << "/";
-         if (isValueServer(*client))
+         if (isValueServer(*client)) {
             os << "V";
-         else
+         } else {
             os << "-";
-         if (isShapeServer(*client))
+         }
+         if (isShapeServer(*client)) {
             os << "S";
-         else
+         } else {
             os << "-";
+         }
       }
       os << " ";
 
@@ -2164,17 +2173,22 @@ RooAbsArg::compileForNormSet(RooArgSet const &normSet, RooFit::Detail::CompileCo
 }
 
 /// Sets the token for retrieving results in the BatchMode. For internal use only.
-void RooAbsArg::setDataToken(std::size_t index)
+/// If an `evaluator` is passed, it is the RooFit::Evaluator that resets the
+/// token in its destructor, and this arg will notify it if it gets deleted
+/// before the Evaluator.
+void RooAbsArg::setDataToken(std::size_t index, RooFit::Evaluator *evaluator)
 {
-   if (_dataToken == index) {
-      return;
+   if (_dataToken != index) {
+      if (hasDataToken()) {
+         std::stringstream errMsg;
+         errMsg << "The data token for \"" << GetName() << "\" is already set!"
+                << " Are you trying to evaluate the same object by multiple RooFit::Evaluator instances?"
+                << " This is not allowed.";
+         throw std::runtime_error(errMsg.str());
+      }
+      _dataToken = index;
    }
-   if (_dataToken != std::numeric_limits<std::size_t>::max()) {
-      std::stringstream errMsg;
-      errMsg << "The data token for \"" << GetName() << "\" is already set!"
-             << " Are you trying to evaluate the same object by multiple RooFit::Evaluator instances?"
-             << " This is not allowed.";
-      throw std::runtime_error(errMsg.str());
+   if (evaluator) {
+      _evaluator = evaluator;
    }
-   _dataToken = index;
 }

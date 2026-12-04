@@ -554,16 +554,11 @@ int RooMinimizer::getPrintLevel()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// If flag is true, perform constant term optimization on
-/// function being minimized.
-///
-/// \deprecated Will be removed in ROOT 6.42, as this functionality only affects the legacy evalution backend.
-///             The default `cpu` backend already includes this optimization unconditionally.
+/// \deprecated Has no effect anymore. Functionality was removed in ROOT 6.42,
+/// and this function is kept as an empty shell that does nothing (for API
+/// compatibility between different ROOT versions).
 
-void RooMinimizer::optimizeConst(int flag)
-{
-  //   _fcn->setOptimizeConst(flag);
-}
+void RooMinimizer::optimizeConst(int /*flag*/) {}
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Save and return a RooFitResult snapshot of current minimizer status.
@@ -971,6 +966,7 @@ bool RooMinimizer::fitFCN()
    // set also new parameter values and errors in FitConfig
    // Prepare discrete indices
    std::vector<int> maxIndices;
+   maxIndices.reserve(pdfIndices.size());
    for (auto *cat : pdfIndices)
       maxIndices.push_back(cat->size());
 
@@ -1116,13 +1112,15 @@ bool RooMinimizer::calculateMinosErrors()
    int iter = 0;
    // rerun minos for the parameters run before a new Minimum has been found
    do {
-      if (iparNewMin > 0)
+      if (iparNewMin > 0) {
          coutI(Minimization) << "RooMinimizer::calculateMinosErrors() Run again Minos for some parameters because a "
                                 "new Minimum has been found"
                              << std::endl;
+      }
       iparNewMin = 0;
       for (int i = 0; i < iparMax; ++i) {
-         double elow, eup;
+         double elow;
+         double eup;
          unsigned int index = (!ipars.empty()) ? ipars[i] : i;
          bool ret = _minimizer->GetMinosError(index, elow, eup);
          // flags case when a new minimum has been found
@@ -1212,14 +1210,14 @@ RooMinimizer::FitResult::FitResult(const ROOT::Fit::FitConfig &fconfig)
    : fStatus(-99), // use this special convention to flag it when printing result
      fCovStatus(0),
      fParams(fconfig.NPar()),
-     fErrors(fconfig.NPar())
+     fErrors(fconfig.NPar()),
+     fMinimType(fconfig.MinimizerType())
 {
    // create a Fit result from a fit config (i.e. with initial parameter values
    // and errors equal to step values
    // The model function is NULL in this case
 
    // set minimizer type and algorithm
-   fMinimType = fconfig.MinimizerType();
    // append algorithm name for minimizer that support it
    if ((fMinimType.find("Fumili") == std::string::npos) && (fMinimType.find("GSLMultiFit") == std::string::npos)) {
       if (!fconfig.MinimizerAlgoType().empty())
@@ -1255,9 +1253,9 @@ void RooMinimizer::fillResult(bool isValid)
    if (npar == 0)
       return;
 
-   if (min.X())
+   if (min.X()) {
       _result->fParams = std::vector<double>(min.X(), min.X() + npar);
-   else {
+   } else {
       // case minimizer does not provide minimum values (it failed) take from configuration
       _result->fParams.resize(npar);
       for (unsigned int i = 0; i < npar; ++i) {

@@ -14,6 +14,7 @@
 #include <TError.h>
 #include <TFile.h>
 #include <TIterator.h>
+#include <TNamed.h>
 #include <TKey.h>
 #include <TList.h>
 #include <TROOT.h>
@@ -328,6 +329,16 @@ void *RFile::GetUntyped(std::string_view path,
    return obj;
 }
 
+void RFile::Put(const TNamed &namedObj, std::string_view dirPath)
+{
+   if (strchr(namedObj.GetName(), '/')) {
+      throw ROOT::RException(R__FAIL(std::string("TNamed object '") + namedObj.GetName() +
+                                     "' given to RFile::Put cannot have '/' in its name!"));
+   }
+   std::string completePath = (dirPath.empty() ? "" : std::string(dirPath) + '/') + namedObj.GetName();
+   Put(completePath, namedObj, namedObj.GetTitle());
+}
+
 void RFile::PutUntyped(std::string_view pathSV, const std::type_info &type, const void *obj, std::uint32_t flags,
                        std::string_view title)
 {
@@ -396,7 +407,7 @@ void RFile::PutUntyped(std::string_view pathSV, const std::type_info &type, cons
    const char *objName = tokens[tokens.size() - 1].c_str();
    assert(dynamic_cast<TDirectoryFile *>(dir));
    int success =
-      static_cast<TDirectoryFile *>(dir)->WriteObjectAny(obj, std::string(title).c_str(), cls, objName, writeOpts);
+      static_cast<TDirectoryFile *>(dir)->WriteObjectAny(obj, cls, {objName, std::string(title).c_str()}, writeOpts);
 
    if (!success) {
       throw ROOT::RException(R__FAIL(std::string("Failed to write ") + path + " to file"));
@@ -431,6 +442,7 @@ ROOT::RFileKeyIterable::RIterator::RIterator(TIterator *iter, Pattern_t pattern,
 
 ROOT::RFileKeyIterable::RIterator ROOT::RFileKeyIterable::begin() const
 {
+   R__ASSERT(fFile);
    return {fFile->GetListOfKeys()->MakeIterator(), fPattern, fFlags};
 }
 
@@ -542,6 +554,9 @@ void RFile::Print(std::ostream &out) const
 
 size_t RFile::Flush()
 {
+   if (!fFile)
+      throw ROOT::RException(R__FAIL("File has been closed"));
+
    return fFile->Write();
 }
 
@@ -572,6 +587,25 @@ std::optional<ROOT::RKeyInfo> RFile::GetKeyInfo(std::string_view path) const
 
    RKeyInfo keyInfo(*key);
    return keyInfo;
+}
+
+ROOT::RFileHeader ROOT::RFile::GetFileHeader() const
+{
+   if (!fFile)
+      throw ROOT::RException(R__FAIL("File has been closed"));
+
+   ROOT::RFileHeader header;
+   header.fVersion = fFile->GetVersion();
+   header.fBEGIN = fFile->GetBEGIN();
+   header.fEND = fFile->GetEND();
+   header.fSeekFree = fFile->GetSeekFree();
+   header.fNBytesFree = fFile->GetNbytesFree();
+   header.fUnits = fFile->GetUnits();
+   header.fCompression = fFile->GetCompressionSettings();
+   header.fSeekInfo = fFile->GetSeekInfo();
+   header.fNBytesInfo = fFile->GetNbytesInfo();
+
+   return header;
 }
 
 void *ROOT::Internal::RFile_GetObjectFromKey(RFile &file, const RKeyInfo &key)
