@@ -76,6 +76,9 @@ ROOT_STANDARD_LIBRARY_PACKAGE(Table
     RIO
     MathCore
     Geom
+    TGeometry
+  LIBRARIES
+    Geom
 )
 
 ROOT_ADD_TEST_SUBDIRECTORY(test)
