@@ -436,9 +436,6 @@ add_subdirectory (montecarlo)
 if(geom)
   add_subdirectory (geom)
 endif()
-if(NOT WIN32)
-  add_subdirectory (rootx)
-endif()
 add_subdirectory (misc)
 add_subdirectory (main)
 add_subdirectory (bindings)
@@ -720,6 +717,9 @@ if(testing)
   endif()
 endif()
 
+#---List the archives the build will download (with forbid_downloads, fail instead)--------------
+ROOT_CHECK_DOWNLOADS()
+
 if(LLVM_LINKER_IS_MOLD)
   execute_process(
     COMMAND mold --version
@@ -755,21 +755,6 @@ if(asan)
   endfunction()
   sanitize_all_targets(${CMAKE_CURRENT_SOURCE_DIR})
 endif()
-
-#---Printout all download URLs----------------------------------------------------------------------------------
-get_property(projlist GLOBAL PROPERTY ROOT_EXTERNAL_PROJECTS)
-if(projlist)
-  message(STATUS "Following packages will be downloaded to ${ROOT_DOWNLOAD_DIR} directory")
-  foreach(proj ${projlist})
-    ExternalProject_Get_Property(${proj} URL)
-    if(URL)
-      list(GET URL 0 url1)
-      message("       ${url1}")
-    endif()
-  endforeach()
-  message("")
-endif()
-
 
 cmake_host_system_information(RESULT PROCESSOR QUERY PROCESSOR_DESCRIPTION)
 
