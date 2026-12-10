@@ -358,17 +358,7 @@ else()
 endif()
 
 #---Check for nlohmann/json.hpp---------------------------------------------------------
-if(NOT builtin_nlohmannjson)
-  # ROOTEve wants to know if it comes with json_fwd.hpp:
-  if(TARGET nlohmann_json::nlohmann_json)
-    get_target_property(inc_dirs nlohmann_json::nlohmann_json INTERFACE_INCLUDE_DIRECTORIES)
-    foreach(dir ${inc_dirs})
-      if(EXISTS "${dir}/nlohmann/json_fwd.hpp")
-        target_compile_definitions(nlohmann_json::nlohmann_json INTERFACE NLOHMANN_JSON_PROVIDES_FWD_HPP)
-      endif()
-    endforeach()
-  endif()
-else()
+if(builtin_nlohmannjson)
   add_subdirectory(builtins/nlohmann)
 endif()
 
@@ -488,17 +478,25 @@ message(STATUS "Looking for Python")
 # On macOS, prefer user-provided Pythons.
 set(Python3_FIND_FRAMEWORK LAST)
 
+# FindPython only accepts interpreters whose ABI matches Python3_FIND_ABI, a
+# list of four flags: pydebug, pymalloc, unicode and gil_disabled. On POSIX the
+# default is ANY;ANY;ANY;OFF, so a free-threaded interpreter is skipped even
+# when it comes first in PATH or is the active virtual environment. Allow
+# gil_disabled too (the flag exists since CMake 3.30). The regular interpreter
+# is still tried first within the same location.
+# See https://cmake.org/cmake/help/latest/module/FindPython.html#hints
+if(NOT DEFINED Python3_FIND_ABI AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.30)
+  set(Python3_FIND_ABI "ANY" "ANY" "ANY" "ANY")
+endif()
+
 # Even if we don't build PyROOT, one still need python executable to run some scripts
 list(APPEND python_components Interpreter)
-if(pyroot AND NOT (tpython OR tmva-pymva))
+if(pyroot AND NOT tpython)
   # We have to only look for the Python development module in order to be able to build ROOT with a pip backend
   # In particular, it is forbidden to link against libPython.so, see https://peps.python.org/pep-0513/#libpythonx-y-so-1
   list(APPEND python_components Development.Module)
-elseif(tpython OR tmva-pymva)
+elseif(tpython)
   list(APPEND python_components Development)
-endif()
-if(tmva-pymva)
-  list(APPEND python_components NumPy)
 endif()
 find_package(Python3 3.11 COMPONENTS ${python_components})
 
@@ -1052,16 +1050,9 @@ if(tmva)
   else()
     set(tmva-cudnn OFF CACHE BOOL "Disabled because 'tmva-gpu' unavailable (${tmva-cudnn_description})" FORCE)
   endif()
-  if(tmva-pymva)
-    if(NOT Python3_NumPy_FOUND OR NOT Python3_Development_FOUND)
-      message(SEND_ERROR "TMVA: numpy python package or Python development package not found and tmva-pymva component required"
-                          " (python executable: ${Python3_EXECUTABLE})")
-    endif()
-  endif()
 else()
   set(tmva-gpu   OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-gpu_description})"   FORCE)
   set(tmva-cudnn OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-cudnn_description})"  FORCE)
-  set(tmva-pymva OFF CACHE BOOL "Disabled because 'tmva' is disabled (${tmva-pymva_description})" FORCE)
 endif(tmva)
 
 #---Check for PyROOT---------------------------------------------------------------------
@@ -1096,16 +1087,6 @@ if(tpython)
 
 endif()
 
-#---Check for MPI---------------------------------------------------------------------
-if (mpi)
-  message(STATUS "Looking for MPI")
-  find_package(MPI)
-  if(NOT MPI_FOUND)
-    message(SEND_ERROR "MPI not found. Ensure that the installation of MPI is in the CMAKE_PREFIX_PATH."
-      " Example: CMAKE_PREFIX_PATH=<MPI_install_path> (e.g. \"/usr/local/mpich\"). Or disable option 'mpi'")
-  endif()
-endif()
-
 #---Check for googletest---------------------------------------------------------------
 if (testing OR testsupport)
   if (builtin_gtest)
@@ -1128,17 +1109,39 @@ if (testing OR testsupport)
       message(SEND_ERROR "Missing installation of GTest subcomponent ${LIBNAME}")
     endif()
   endforeach()
-  # Starting from cmake 3.23, the GTest targets will have stable names.
-  # ROOT was updated to use those, but for older CMake versions, we have to declare the aliases:
-  foreach(LIBNAME gtest_main gmock_main gtest gmock)
-    if(NOT TARGET GTest::${LIBNAME} AND TARGET ${LIBNAME})
-      add_library(GTest::${LIBNAME} ALIAS ${LIBNAME})
-    endif()
-  endforeach()
 endif()
 
 #------------------------------------------------------------------------------------
+if(qt6canv)
+  list(APPEND qtlibs Widgets)
+endif()
+if(webgui AND qt6web)
+  list(APPEND qtlibs WebEngineCore WebEngineWidgets)
+endif()
 
+if(qtlibs)
+  find_package(Qt6 COMPONENTS Core ${qtlibs} CONFIG)
+  if(NOT Qt6_FOUND)
+    message(SEND_ERROR "qt6canv and qt6web requires Qt6 with ${qtlibs}, either install Qt6 or disable feature(s)")
+    list(APPEND HOTFIX_BUILD_FLAGS -Dqt6canv=OFF -Dqt6web=OFF)
+  endif()
+endif()
+
+#------------------------------------------------------------------------------------
+if(gtk4canv)
+  if(NOT PKG_CONFIG_FOUND)
+    find_package(PkgConfig)
+  endif()
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(GTKMM REQUIRED IMPORTED_TARGET gtkmm-4.0)
+  endif()
+  if(NOT GTKMM_FOUND)
+    message(SEND_ERROR "Could NOT find gtkmm-4.0 components, either install it or disable gtk4canv option")
+    list(APPEND HOTFIX_BUILD_FLAGS -Dgtk4canv=OFF)
+  endif()
+endif()
+
+#------------------------------------------------------------------------------------
 if(builtin_jsroot)
   ROOT_CHECK_CONNECTION("builtin_jsroot=OFF")
   if (NO_CONNECTION)
@@ -1148,13 +1151,14 @@ if(builtin_jsroot)
   add_subdirectory(builtins/jsroot)
   set(JSROOT_CUSTOM_LOCATION "")
 elseif(http OR webgui)
-  message(WARNING "Without builtin_jsroot option http and webgui components are not working offline")
+  message(SEND_ERROR "Without builtin_jsroot option http and webgui components are not working offline and in batch mode")
+  list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_jsroot=ON)
   set(JSROOT_CUSTOM_LOCATION "https://root.cern/js/7.12.0/")
 endif()
 
 
 #------------------------------------------------------------------------------------
-if(http AND builtin_jsroot)
+if((http OR webgui) AND builtin_jsroot)
   if(builtin_mathjax)
     ROOT_CHECK_CONNECTION("builtin_mathjax=OFF")
     if (NO_CONNECTION)
@@ -1163,7 +1167,8 @@ if(http AND builtin_jsroot)
     endif()
     add_subdirectory(builtins/mathjax)
   else()
-    message(WARNING "Without builtin_mathjax option TMathText rendering will not work in jsroot")
+    message(SEND_ERROR "Without builtin_mathjax option TMathText rendering will not work")
+    list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_mathjax=ON)
   endif()
 endif()
 
@@ -1178,7 +1183,8 @@ if(webgui)
     add_subdirectory(builtins/openui5)
     set(OPENUI5_CUSTOM_LOCATION "")
   else()
-    message(WARNING "Without builtin_openui5 option webgui components will not work offline")
+    message(SEND_ERROR "Without builtin_openui5 option webgui components will not work offline")
+    list(APPEND HOTFIX_BUILD_FLAGS -Dbuiltin_openui5=ON)
     set(OPENUI5_CUSTOM_LOCATION "https://sdk.openui5.org/1.152.0/")
   endif()
 endif()

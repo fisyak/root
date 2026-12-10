@@ -37,6 +37,34 @@ ROOT_OBJECT_LIBRARY(MetaCling
   TClingValue.cxx
 )
 
+set (METACLING_HEADERS
+  ClingRAII.h
+  TClingBaseClassInfo.h
+  TClingCallbacks.h
+  TClingCallFunc.h
+  TClingClassInfo.h
+  TClingDataMemberInfo.h
+  TClingDeclInfo.h
+  TClingDiagnostics.h
+  TCling.h
+  TClingMemberIter.h
+  TClingMethodArgInfo.h
+  TClingMethodInfo.h
+  TClingRdictModuleFileExtension.h
+  TClingTypedefInfo.h
+  TClingTypeInfo.h
+  TClingValue.h
+)
+
+target_sources(MetaCling
+PRIVATE
+  FILE_SET private_header_files
+  TYPE HEADERS
+  BASE_DIRS ./
+  FILES
+    ${METACLING_HEADERS}
+)
+
 # This directory contains files that include llvm, which can give warnings.
 if(NOT MSVC)
   target_compile_options(MetaCling PRIVATE -Wno-error)
@@ -259,6 +287,14 @@ if(MSVC)
         ___std_find_trivial_2@12
         ___std_find_trivial_4@12
         ___std_find_trivial_8@16
+      )
+    elseif(MSVC_VERSION GREATER_EQUAL 1940)
+      # The JIT looks these up under their stdcall-decorated name
+      set(cling_exports ${cling_exports}
+        __std_find_trivial_1@12=___std_find_trivial_1@12
+        __std_find_trivial_2@12=___std_find_trivial_2@12
+        __std_find_trivial_4@12=___std_find_trivial_4@12
+        __std_find_trivial_8@16=___std_find_trivial_8@16
       )
     endif()
     if(MSVC_VERSION LESS 1914)

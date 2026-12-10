@@ -451,7 +451,17 @@ void codegenImpl(RooConstraintSum &arg, CodegenContext &ctx)
 template <class RooArg_t>
 void functorCodegenImpl(RooArg_t &arg, RooArgList const &variables, CodegenContext &ctx)
 {
-   if (!arg.function()->HasGradient()) {
+   constexpr bool is1D =
+      std::is_same_v<RooArg_t, RooFunctor1DBinding> || std::is_same_v<RooArg_t, RooFunctor1DPdfBinding>;
+   using GradFunc_t =
+      std::conditional_t<is1D, ROOT::Math::IGradientFunctionOneDim, ROOT::Math::IGradientFunctionMultiDim>;
+
+   // The generated code calls the gradient interface, so it needs the address of that subobject. The bindings only
+   // store a pointer to the function interface, which is a virtual base of the gradient interface: the two addresses
+   // differ in general, for example with the MSVC ABI, which places virtual bases at the end of the object. Only a
+   // dynamic_cast can get from one to the other.
+   auto *gradFunc = arg.function()->HasGradient() ? dynamic_cast<GradFunc_t const *>(arg.function()) : nullptr;
+   if (!gradFunc) {
       std::stringstream errorMsg;
       errorMsg << "Functor wrapped by \"" << arg.GetName() << "\" doesn't provide a gradient function."
                << " RooFit codegen is therefore not supported.";
@@ -459,7 +469,7 @@ void functorCodegenImpl(RooArg_t &arg, RooArgList const &variables, CodegenConte
       throw std::runtime_error(errorMsg.str());
    }
 
-   std::string funcAddrStr = TString::Format("0x%zx", reinterpret_cast<std::size_t>(arg.function())).Data();
+   std::string funcAddrStr = TString::Format("0x%zx", reinterpret_cast<std::size_t>(gradFunc)).Data();
    std::string wrapperName = "roo_functor_" + funcAddrStr;
 
    static std::unordered_set<std::string> wrapperNames;
@@ -471,12 +481,7 @@ void functorCodegenImpl(RooArg_t &arg, RooArgList const &variables, CodegenConte
       std::string pullbackName = wrapperName + "_pullback";
       std::string nStr = std::to_string(std::size(variables));
 
-      std::string type;
-      if constexpr (std::is_same_v<RooArg_t, RooFunctor1DBinding> || std::is_same_v<RooArg_t, RooFunctor1DPdfBinding>) {
-         type = "::ROOT::Math::IGradientFunctionOneDim";
-      } else {
-         type = "::ROOT::Math::IGradientFunctionMultiDim";
-      }
+      std::string type = is1D ? "::ROOT::Math::IGradientFunctionOneDim" : "::ROOT::Math::IGradientFunctionMultiDim";
 
       std::string funcAddrCasted = "reinterpret_cast<" + type + " const *>(" + funcAddrStr + ")";
 
@@ -747,6 +752,14 @@ std::string codegenLogImpl(RooGaussian &arg, CodegenContext &ctx)
    return ctx.buildCall(mathFunc("logGaussian"), arg.getX(), arg.getMean(), arg.getSigma());
 }
 
+// Support for the deprecated RooParamHistFunc, to be removed in ROOT 6.46
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#else
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 void codegenImpl(RooParamHistFunc &arg, CodegenContext &ctx)
 {
    std::string const &idx = arg.dataHist().calculateTreeIndexForCodeSquash(ctx, arg.xList());
@@ -762,6 +775,11 @@ void codegenImpl(RooParamHistFunc &arg, CodegenContext &ctx)
    }
    ctx.addResult(&arg, result.str());
 }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#else
+#pragma GCC diagnostic pop
+#endif
 
 void codegenImpl(RooPoisson &arg, CodegenContext &ctx)
 {

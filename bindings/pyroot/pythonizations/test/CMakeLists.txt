@@ -18,13 +18,9 @@ ROOT_ADD_PYUNITTEST(pyroot_root_no_implicit_cppyy root_no_implicit_cppyy.py)
 # General pythonizations
 ROOT_ADD_PYUNITTEST(pyroot_pyz_pretty_printing pretty_printing.py)
 ROOT_ADD_PYUNITTEST(pyroot_pyz_array_interface array_interface.py PYTHON_DEPS numpy)
-ROOT_ADD_PYUNITTEST(uhi_plotting uhi_plotting.py GENERIC PYTHON_DEPS uhi numpy)
-ROOT_ADD_PYUNITTEST(uhi_indexing uhi_indexing.py GENERIC PYTHON_DEPS uhi numpy)
-ROOT_ADD_PYUNITTEST(uhi_serialization_json uhi_serialization_json.py GENERIC PYTHON_DEPS uhi numpy)
-if(Python3_VERSION VERSION_GREATER_EQUAL 3.9)
-    # Enable uhi testing helper for Python 3.9+
-    ROOT_ADD_PYUNITTEST(uhi_test_suite uhi_test_suite.py GENERIC PYTHON_DEPS uhi numpy)
-endif()
+
+# UHI tests
+add_subdirectory(uhi)
 
 # STL containers pythonizations (std::vector and std::set)
 ROOT_ADD_PYUNITTEST(pyroot_pyz_stl stl.py)
@@ -91,9 +87,7 @@ ROOT_ADD_PYUNITTEST(pyroot_pyz_misc misc_pyz.py)
 
 # RVec and subclasses pythonizations
 ROOT_ADD_PYUNITTEST(pyroot_pyz_rvec rvec.py)
-if(NOT MSVC OR win_broken_tests)
-    ROOT_ADD_PYUNITTEST(pyroot_pyz_rvec_asrvec rvec_asrvec.py PYTHON_DEPS numpy)
-endif()
+ROOT_ADD_PYUNITTEST(pyroot_pyz_rvec_asrvec rvec_asrvec.py PYTHON_DEPS numpy)
 
 # RDataFrame and subclasses pythonizations
 if (dataframe)
@@ -117,14 +111,12 @@ if(roofit)
 endif()
 
 if (dataframe)
-    if(NOT MSVC OR win_broken_tests)
-        # Test wrapping Python callables for use in C++ using numba
-        ROOT_ADD_PYUNITTEST(pyroot_numbadeclare numbadeclare.py PYTHON_DEPS numba)
-        ROOT_ADD_PYUNITTEST(pyroot_rdf_filter_pyz rdf_filter_pyz.py PYTHON_DEPS numba)
-        ROOT_ADD_PYUNITTEST(pyroot_rdf_define_pyz rdf_define_pyz.py PYTHON_DEPS numba)
-        # std::string_view in CPyCppyy
-        ROOT_ADD_PYUNITTEST(pyroot_string_view string_view.py)
-    endif()
+    # Test wrapping Python callables for use in C++ using numba
+    ROOT_ADD_PYUNITTEST(pyroot_numbadeclare numbadeclare.py PYTHON_DEPS numba)
+    ROOT_ADD_PYUNITTEST(pyroot_rdf_filter_pyz rdf_filter_pyz.py PYTHON_DEPS numba)
+    ROOT_ADD_PYUNITTEST(pyroot_rdf_define_pyz rdf_define_pyz.py PYTHON_DEPS numba)
+    # std::string_view in CPyCppyy
+    ROOT_ADD_PYUNITTEST(pyroot_string_view string_view.py)
 endif()
 
 # Tests with memory usage
@@ -132,7 +124,7 @@ ROOT_ADD_PYUNITTEST(pyroot_memory memory.py)
 
 # ML dataloader tests
 if (dataframe)
-  ROOT_ADD_PYUNITTEST(ml_dataloader ml_dataloader.py PYTHON_DEPS numpy tensorflow torch)
+  add_subdirectory(rdataloader)
 endif()
 
 ROOT_ADD_PYUNITTEST(regression_18441 regression_18441.py)
@@ -143,9 +135,4 @@ ROOT_ADD_PYUNITTEST(package_metadata package_metadata.py)
 
 ROOT_ADD_PYUNITTEST(regression_23728 regression_23728.py)
 
-if(NOT MSVC OR CMAKE_SIZEOF_VOID_P EQUAL 8 OR win_broken_tests)
-    # Test the conversion and low level views of interpreter-defined C++ arrays to NumPy
-    # We do not run this test on Windows x86 due to an interpreter issue with arrays:
-    # https://github.com/root-project/root/issues/9809
-    ROOT_ADD_PYUNITTEST(pyroot_array_numpy_views array_conversions.py PYTHON_DEPS numpy)
-endif()
+ROOT_ADD_PYUNITTEST(pyroot_array_numpy_views array_conversions.py PYTHON_DEPS numpy)

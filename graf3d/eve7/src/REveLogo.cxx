@@ -17,7 +17,7 @@
 
 #include "TSystem.h"
 
-#include <nlohmann/json.hpp>
+#include <ROOT/REveJson.hxx>
 
 using namespace ROOT::Experimental;
 using ROOT::Experimental::Internal::REveAssetDir;
@@ -125,7 +125,7 @@ bool REveLogo::AddImageDir(std::string_view dir)
 ////////////////////////////////////////////////////////////////////////////////
 /// Stream the file, source, position, size, opacity and resizability.
 
-Int_t REveLogo::WriteCoreJson(nlohmann::json &j, Int_t rnr_offset)
+Int_t REveLogo::WriteCoreJson(REveJson &j, Int_t rnr_offset)
 {
    Int_t ret = REveElement::WriteCoreJson(j, rnr_offset);
 
@@ -141,11 +141,10 @@ Int_t REveLogo::WriteCoreJson(nlohmann::json &j, Int_t rnr_offset)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Name the client factory makeLogo. No geometry is sent.
+/// Name the client maker, makeLogo. The render data has no entries: the
+/// client loads the image named in the core JSON.
 
 void REveLogo::BuildRenderData()
 {
    fRenderData = std::make_unique<REveRenderData>("makeLogo");
-   REveElement::BuildRenderData();
-   fRenderData->PushV(0.f, 0.f, 0.f); // keep the buffer non-empty
 }

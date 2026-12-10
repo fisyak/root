@@ -44,8 +44,6 @@
 #include <algorithm>
 #include <atomic>
 
-//#define G__OLDEXPAND
-
 #include <unistd.h>
 #include <cstdlib>
 #include <sys/types.h>
@@ -455,32 +453,6 @@ static const char *GetExePath()
    return exepath;
 }
 
-#if defined(HAVE_DLADDR) && !defined(R__MACOSX)
-////////////////////////////////////////////////////////////////////////////////
-
-static void SetRootSys()
-{
-#ifdef ROOTPREFIX
-   if (gSystem->Getenv("ROOTIGNOREPREFIX")) {
-#endif
-   void *addr = (void *)SetRootSys;
-   Dl_info info;
-   if (dladdr(addr, &info) && info.dli_fname && info.dli_fname[0]) {
-      char respath[kMAXPATHLEN];
-      if (!realpath(info.dli_fname, respath)) {
-         if (!gSystem->Getenv("ROOTSYS"))
-            ::SysError("TUnixSystem::SetRootSys", "error getting realpath of libCore, please set ROOTSYS in the shell");
-      } else {
-         TString rs = gSystem->GetDirName(respath);
-         gSystem->Setenv("ROOTSYS", gSystem->GetDirName(rs.Data()).Data());
-      }
-   }
-#ifdef ROOTPREFIX
-   }
-#endif
-}
-#endif
-
 #if defined(R__MACOSX)
 static TString gLinkedDylibs;
 
@@ -503,24 +475,6 @@ static void DylibAdded(const struct mach_header *mh, intptr_t /* vmaddr_slide */
 
    TRegexp sovers = "libCore\\.[0-9]+\\.*[0-9]*\\.*[0-9]*\\.so";
    TRegexp dyvers = "libCore\\.[0-9]+\\.*[0-9]*\\.*[0-9]*\\.dylib";
-
-#ifdef ROOTPREFIX
-   if (gSystem->Getenv("ROOTIGNOREPREFIX")) {
-#endif
-   if (lib.EndsWith("libCore.dylib") || lib.EndsWith("libCore.so") ||
-       lib.Index(sovers) != kNPOS    || lib.Index(dyvers) != kNPOS) {
-      char respath[kMAXPATHLEN];
-      if (!realpath(lib, respath)) {
-         if (!gSystem->Getenv("ROOTSYS"))
-            ::SysError("TUnixSystem::DylibAdded", "error getting realpath of libCore, please set ROOTSYS in the shell");
-      } else {
-         TString rs = gSystem->GetDirName(respath);
-         gSystem->Setenv("ROOTSYS", gSystem->GetDirName(rs.Data()).Data());
-      }
-   }
-#ifdef ROOTPREFIX
-   }
-#endif
 
    // when libSystem.B.dylib is loaded we have finished loading all dylibs
    // explicitly linked against the executable. Additional dylibs
@@ -607,15 +561,9 @@ Bool_t TUnixSystem::Init()
    UnixSignal(kSigUser2,                 SigHandler);
 
 #if defined(R__MACOSX)
-   // trap loading of all dylibs to register dylib name,
-   // sets also ROOTSYS if built without ROOTPREFIX
+   // trap loading of all dylibs to register dylib name
    _dyld_register_func_for_add_image(DylibAdded);
-#elif defined(HAVE_DLADDR)
-   SetRootSys();
 #endif
-
-   // This is a fallback in case TROOT::GetRootSys() can't determine ROOTSYS
-   gRootDir = ROOT::FoundationUtils::GetFallbackRootSys().c_str();
 
    return kFALSE;
 }
@@ -1690,15 +1638,9 @@ int TUnixSystem::Unlink(const char *name)
 
 // expand the metacharacters as in the shell
 
-const char
-#ifdef G__OLDEXPAND
-   kShellEscape     = '\\',
-   *kShellStuff     = "(){}<>\"'",
-#endif
-   *kShellMeta      = "~*[]{}?$";
+const char *kShellMeta = "~*[]{}?$";
 
 
-#ifndef G__OLDEXPAND
 ////////////////////////////////////////////////////////////////////////////////
 /// Expand a pathname getting rid of special shell characters like ~.$, etc.
 /// For Unix/Win32 compatibility use $(XXX) instead of $XXX when using
@@ -1728,99 +1670,7 @@ expand:
 
    return ExpandFileName(path);
 }
-#endif
 
-#ifdef G__OLDEXPAND
-////////////////////////////////////////////////////////////////////////////////
-/// Expand a pathname getting rid of special shell characters like ~.$, etc.
-/// For Unix/Win32 compatibility use $(XXX) instead of $XXX when using
-/// environment variables in a pathname. If compatibility is not an issue
-/// you can use on Unix directly $XXX. Returns kFALSE in case of success
-/// or kTRUE in case of error.
-
-Bool_t TUnixSystem::ExpandPathName(TString &patbuf0)
-{
-   const char *patbuf = (const char *)patbuf0;
-   const char *hd, *p;
-   //   char   cmd[kMAXPATHLEN],
-   char stuffedPat[kMAXPATHLEN], name[70];
-   char  *q;
-   FILE  *pf;
-   int    ch;
-
-   // skip leading blanks
-   while (*patbuf == ' ')
-      patbuf++;
-
-   // any shell meta characters ?
-   for (p = patbuf; *p; p++)
-      if (strchr(kShellMeta, *p))
-         goto needshell;
-
-   return kFALSE;
-
-needshell:
-   // replace $(XXX) by $XXX
-   patbuf0.ReplaceAll("$(","$");
-   patbuf0.ReplaceAll(")","");
-
-   // escape shell quote characters
-   EscChar(patbuf, stuffedPat, sizeof(stuffedPat), (char*)kShellStuff, kShellEscape);
-
-   TString cmd("echo ");
-
-   // emulate csh -> popen executes sh
-   if (stuffedPat[0] == '~') {
-      if (stuffedPat[1] != '\0' && stuffedPat[1] != '/') {
-         // extract user name
-         for (p = &stuffedPat[1], q = name; *p && *p !='/';)
-            *q++ = *p++;
-         *q = '\0';
-         hd = UnixHomedirectory(name);
-         if (!hd)
-            cmd += stuffedPat;
-         else {
-            cmd += hd;
-            cmd += p;
-         }
-      } else {
-         hd = UnixHomedirectory(nullptr);
-         if (!hd) {
-            GetLastErrorString() = GetError();
-            return kTRUE;
-         }
-         cmd += hd;
-         cmd += &stuffedPat[1];
-      }
-   } else
-      cmd += stuffedPat;
-
-   if ((pf = ::popen(cmd.Data(), "r")) == 0) {
-      GetLastErrorString() = GetError();
-      return kTRUE;
-   }
-
-   // read first argument
-   patbuf0 = "";
-   for (ch = fgetc(pf); ch != EOF && ch != ' ' && ch != '\n'; ch = fgetc(pf)) {
-      patbuf0.Append(ch);
-   }
-
-   // skip rest of pipe
-   while (ch != EOF) {
-      ch = fgetc(pf);
-      if (ch == ' ' || ch == '\t') {
-         GetLastErrorString() = "expression ambigous";
-         ::pclose(pf);
-         return kTRUE;
-      }
-   }
-
-   ::pclose(pf);
-
-   return kFALSE;
-}
-#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Expand a pathname getting rid of special shell characaters like ~.$, etc.

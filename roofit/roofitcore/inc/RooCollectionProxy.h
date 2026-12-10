@@ -185,7 +185,7 @@ private:
    bool _defShapeServer = false;
 
    bool
-   changePointer(const RooAbsCollection &newServerSet, bool nameChange = false, bool factoryInitMode = false) override;
+   changePointer(const RooAbsCollection &newServerList, bool nameChange = false, bool factoryInitMode = false) override;
 
    bool changePointer(std::unordered_map<RooAbsArg *, RooAbsArg *> const &replacements) override;
 
@@ -366,5 +366,10 @@ void RooCollectionProxy<RooCollection_t>::print(std::ostream &os, bool addConten
 }
 
 using RooSetProxy = RooCollectionProxy<RooArgSet>;
+// Instantiated in RooAbsProxy.cxx, so client code doesn't emit its own copy. Not in dictionaries: they
+// specialize the ClassDef members, which can't follow this declaration.
+#ifndef G__DICTIONARY
+extern template class RooCollectionProxy<RooArgSet>;
+#endif
 
 #endif

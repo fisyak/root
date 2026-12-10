@@ -198,26 +198,24 @@ set(BASE_SOURCES
   src/TVirtualX.cxx
 )
 
-set(RELATIVE_BASE_INC_HEADERS ${BASE_HEADERS})
-list(TRANSFORM RELATIVE_BASE_INC_HEADERS PREPEND inc/)
+set(RELATIVE_INC_HEADERS ${BASE_HEADERS})
+list(TRANSFORM RELATIVE_INC_HEADERS PREPEND inc/)
 
 # only here complete list of headers can be propogated to parent cmake file
 set_property(TARGET Core APPEND PROPERTY DICT_HEADERS ${BASE_HEADERS})
 
-target_sources(Core PRIVATE ${BASE_SOURCES})
-
-if(NOT CMAKE_VERSION VERSION_LESS "3.23.0") # https://discourse.cmake.org/t/file-set-xyz-is-listed-in-interface-file-sets-of-w-but-has-not-been-exported/9131/3
-  target_sources(
-      Core
-      PRIVATE
-      FILE_SET private_header_files
-      TYPE HEADERS
-      BASE_DIRS inc/ src/
-      FILES
-          ${RELATIVE_BASE_INC_HEADERS}
-          src/TListOfTypes.h
-  )
-endif()
+target_sources(Core
+PRIVATE
+  ${BASE_SOURCES}
+PRIVATE
+  FILE_SET private_header_files
+  TYPE HEADERS
+  BASE_DIRS inc/ src/
+  FILES
+    ${RELATIVE_INC_HEADERS}
+    inc/LinkDef.h
+    src/TListOfTypes.h
+)
 
 target_include_directories(Core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/inc>
@@ -227,6 +225,9 @@ target_include_directories(Core PRIVATE ${CMAKE_SOURCE_DIR}/core/utils/inc)
 if(ROOT_NEED_STDCXXFS)
     target_link_libraries(Core PRIVATE stdc++fs)
 endif()
+
+# https://gitlab.kitware.com/cmake/cmake/-/work_items/18910
+target_compile_definitions(Core PRIVATE ROOT_CXX_STANDARD_OPTION=\"${CMAKE_CXX${CMAKE_CXX_STANDARD}_STANDARD_COMPILE_OPTION}\")
 
 # This code about the LIB_CORE_NAME define is important for TROOT::GetSharedLibDir()
 # On Linux, dl_iterate_phdr reports loaded libraries by their SONAME
@@ -240,21 +241,63 @@ else()
 endif()
 
 # Absolue CMAKE_INSTALL_<dir> paths are discouraged in CMake, but some
-# packagers use them anyway. So we support it.
-if(IS_ABSOLUTE ${CMAKE_INSTALL_INCLUDEDIR})
-  set(install_lib_to_include "${CMAKE_INSTALL_INCLUDEDIR}")
-else()
-  if(IS_ABSOLUTE ${CMAKE_INSTALL_LIBDIR})
-    set(libdir "${CMAKE_INSTALL_LIBDIR}")
-  else()
-    set(libdir "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}")
+# packagers use them anyway. So we support it, as long as they are inside of
+# the install prefix: the directories are found at run time relative to the
+# library directory, so that the installation can be moved. A directory
+# outside of the prefix would not move along.
+
+function(require_install_dir_in_prefix install_dir_absolute)
+  cmake_path(IS_PREFIX CMAKE_INSTALL_PREFIX "${install_dir_absolute}" NORMALIZE _in_prefix)
+  if(NOT _in_prefix)
+    message(FATAL_ERROR "The install directory \"${install_dir_absolute}\" is outside of CMAKE_INSTALL_PREFIX "
+                        "(\"${CMAKE_INSTALL_PREFIX}\"). This is not supported, because ROOT finds its directories "
+                        "relative to the location of its libraries. Please choose a directory inside of the prefix.")
   endif()
-  file(RELATIVE_PATH install_lib_to_include "${libdir}" "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_INCLUDEDIR}")
-  unset(libdir)
+endfunction()
+
+function(install_path_from_libdir out_var install_dir)
+  if(IS_ABSOLUTE "${install_dir}")
+    set(install_dir_absolute "${install_dir}")
+  else()
+    set(install_dir_absolute "${CMAKE_INSTALL_PREFIX}/${install_dir}")
+  endif()
+  require_install_dir_in_prefix("${install_dir_absolute}")
+  file(RELATIVE_PATH _rel "${libdir}" "${install_dir_absolute}")
+  set("${out_var}" "${_rel}" PARENT_SCOPE)
+endfunction()
+
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+  set(libdir "${CMAKE_INSTALL_LIBDIR}")
+else()
+  set(libdir "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}")
 endif()
+require_install_dir_in_prefix("${libdir}")
+
+install_path_from_libdir(install_lib_to_bin        "${CMAKE_INSTALL_BINDIR}")
+install_path_from_libdir(install_lib_to_data       "${CMAKE_INSTALL_DATADIR}")
+install_path_from_libdir(install_lib_to_docs       "${CMAKE_INSTALL_DOCDIR}")
+install_path_from_libdir(install_lib_to_etc        "${CMAKE_INSTALL_SYSCONFDIR}")
+install_path_from_libdir(install_lib_to_fonts      "${CMAKE_INSTALL_FONTDIR}")
+install_path_from_libdir(install_lib_to_icons      "${CMAKE_INSTALL_ICONDIR}")
+install_path_from_libdir(install_lib_to_include    "${CMAKE_INSTALL_INCLUDEDIR}")
+install_path_from_libdir(install_lib_to_macros     "${CMAKE_INSTALL_MACRODIR}")
+install_path_from_libdir(install_lib_to_rootsys    "${CMAKE_INSTALL_PREFIX}")
+install_path_from_libdir(install_lib_to_src        "${CMAKE_INSTALL_SRCDIR}")
+install_path_from_libdir(install_lib_to_tutorials  "${CMAKE_INSTALL_TUTDIR}")
+
+unset(libdir)
 
 target_compile_options(Core PRIVATE -DLIB_CORE_NAME=${full_core_filename}
+                                    -DINSTALL_LIB_TO_BIN="${install_lib_to_bin}"
+                                    -DINSTALL_LIB_TO_DATA="${install_lib_to_data}"
+                                    -DINSTALL_LIB_TO_DOCS="${install_lib_to_docs}"
+                                    -DINSTALL_LIB_TO_ETC="${install_lib_to_etc}"
+                                    -DINSTALL_LIB_TO_FONTS="${install_lib_to_fonts}"
+                                    -DINSTALL_LIB_TO_ICONS="${install_lib_to_icons}"
                                     -DINSTALL_LIB_TO_INCLUDE="${install_lib_to_include}"
+                                    -DINSTALL_LIB_TO_MACROS="${install_lib_to_macros}"
+                                    -DINSTALL_LIB_TO_ROOTSYS="${install_lib_to_rootsys}"
+                                    -DINSTALL_LIB_TO_TUTORIALS="${install_lib_to_tutorials}"
 )
 add_dependencies(Core ensure_build_tree_marker)
 

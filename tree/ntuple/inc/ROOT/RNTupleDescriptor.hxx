@@ -78,7 +78,7 @@ std::vector<ROOT::Internal::RNTupleClusterBoundaries> GetClusterBoundaries(const
 // clang-format on
 class RNTupleAttrSetDescriptor final {
    friend class Internal::RNTupleAttrSetDescriptorBuilder;
-   
+
    std::uint16_t fSchemaVersionMajor = 0;
    std::uint16_t fSchemaVersionMinor = 0;
    std::uint32_t fAnchorLength = 0; ///< uncompressed size of the linked anchor
@@ -233,9 +233,9 @@ private:
    std::int64_t fFirstElementIndex = 0U;
    /// Optional value range (used e.g. by quantized real fields)
    std::unique_ptr<RValueRange> fValueRange;
-   /// A field can be serialized into several columns, which are numbered from zero to $n$
+   /// A field can be serialized into several columns, which are numbered from zero to \f$n\f$
    std::uint32_t fIndex = 0;
-   /// A field may use multiple column representations, which are numbered from zero to $m$.
+   /// A field may use multiple column representations, which are numbered from zero to \f$m\f$.
    /// Every representation has the same number of columns.
    std::uint16_t fRepresentationIndex = 0;
    /// The size in bits of elements of this column. Most columns have the size fixed by their type
@@ -1545,6 +1545,7 @@ public:
          fColumn.fValueRange = std::make_unique<RColumnDescriptor::RValueRange>(*valueRange);
       return *this;
    }
+   ROOT::DescriptorId_t GetPhysicalColumnId() const { return fColumn.fPhysicalColumnId; }
    ROOT::DescriptorId_t GetFieldId() const { return fColumn.fFieldId; }
    ROOT::DescriptorId_t GetRepresentationIndex() const { return fColumn.fRepresentationIndex; }
    /// Attempt to make a column descriptor. This may fail if the column
@@ -1656,6 +1657,7 @@ public:
       fField.fIsSoACollection = val;
       return *this;
    }
+   ROOT::DescriptorId_t GetFieldId() const { return fField.fFieldId; }
    ROOT::DescriptorId_t GetParentId() const { return fField.fParentId; }
    /// Attempt to make a field descriptor. This may fail if the dangling field
    /// was not given enough information to make a proper descriptor.
@@ -1837,6 +1839,7 @@ public:
    /// * Fields have valid parents
    /// * Number of columns is constant across column representations
    RResult<void> EnsureValidDescriptor() const;
+   RNTupleDescriptor &GetDescriptor() { return fDescriptor; }
    const RNTupleDescriptor &GetDescriptor() const { return fDescriptor; }
    RStringPool &GetStringPool() { return *fDescriptor.fStringPool; }
    RNTupleDescriptor MoveDescriptor();

@@ -17,10 +17,12 @@
 //                                                                      //
 //////////////////////////////////////////////////////////////////////////
 
+#include "TROOT.h" // for ROOT::Internal::GetResourceDirs()
 #include "TRint.h"
 #include "RConfigure.h"
 
 #include <cstdio>
+#include <cstdlib>
 #ifdef _MSC_VER
 #include <process.h>
 #define execv _execv
@@ -41,14 +43,7 @@ void handle_notebook_option(int argc, char **argv)
    }
    if (notebook > 0) {
       // Build command
-#ifdef ROOTBINDIR
-      if (std::getenv("ROOTIGNOREPREFIX"))
-#endif
-         snprintf(arg0, sizeof(arg0), "%s/bin/%s", std::getenv("ROOTSYS"), ROOTNBBINARY);
-#ifdef ROOTBINDIR
-      else
-         snprintf(arg0, sizeof(arg0), "%s/%s", ROOTBINDIR, ROOTNBBINARY);
-#endif
+      snprintf(arg0, sizeof(arg0), "%s/%s", TROOT::GetBinDir().Data(), ROOTNBBINARY);
 
       int numnbargs = 1 + (argc - notebook);
 

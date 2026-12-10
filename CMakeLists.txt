@@ -4,14 +4,8 @@
 # For the licensing terms see $ROOTSYS/LICENSE.
 # For the list of contributors see $ROOTSYS/README/CREDITS.
 
-cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
-if("${CMAKE_VERSION}" VERSION_LESS "3.26.0")
-  message(WARNING
-    "Your CMake version is ${CMAKE_VERSION}. Starting with ROOT 6.44, the "
-    "minimum version of CMake required to build ROOT will become 3.26.0, and "
-    "using an older CMake will raise an error. After ROOT 6.44, the CMake version "
-    "may rise to 3.31.0 if an upgrade to LLVM 24 or later is performed.")
-elseif("${CMAKE_VERSION}" VERSION_LESS "3.31.0")
+cmake_minimum_required(VERSION 3.26 FATAL_ERROR)
+if("${CMAKE_VERSION}" VERSION_LESS "3.31.0")
   message(STATUS
     "Your CMake version is ${CMAKE_VERSION}. After ROOT 6.44, the "
     "minimum version of CMake required to build ROOT may become 3.31.0 if "
@@ -43,11 +37,10 @@ foreach(directoryName IN ITEMS ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${CMAKE_I
   endif()
 endforeach()
 
-set(policy_new CMP0072 CMP0076 CMP0077 CMP0079
-    CMP0116 # Ninja generators transform DEPFILEs from add_custom_command()
-    CMP0135 # Timestamps of downloaded archives are set to time of extraction
+set(policy_new
     CMP0144 # <PACKAGENAME>_ROOT (converted to upper case) can be used to search for dependencies
     CMP0156 CMP0179 #deduplicate static libraries when linker supports it
+    CMP0177 # install() DESTINATION paths are normalized
     CMP0218 # no special handling for `CMAKE_WARN_DEPRECATED` and `CMAKE_ERROR_DEPRECATED` variables
 )
 foreach(policy ${policy_new})
@@ -252,10 +245,10 @@ if(ccache)
 
   if(EXISTS ${CCACHE_COMMAND})
     message(STATUS "Found ccache: ${CCACHE_COMMAND}")
-    set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE ${CCACHE_COMMAND})
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${CCACHE_COMMAND})
+    set(CMAKE_C_COMPILER_LAUNCHER ${CCACHE_COMMAND})
   else()
-    message(STATUS "Could NOT find ccache")
-    set(ccache OFF CACHE BOOL "Use ccache (disabled since ccache was not found)" FORCE)
+    message(WARNING "Could NOT find ccache (but ccache=${ccache})")
   endif()
 endif()
 
@@ -530,7 +523,7 @@ else()
       ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/unix/makepchinput.py
       ${CMAKE_SOURCE_DIR} . ${pyroot_legacy} ${__cling_pch}
     COMMAND
-      ${CMAKE_COMMAND} -E env ROOTIGNOREPREFIX=1 ${Python3_EXECUTABLE}
+      ${Python3_EXECUTABLE}
       ${CMAKE_SOURCE_DIR}/etc/dictpch/makepch.py etc/allDict.cxx.pch
       ${__allIncludes} -I${CMAKE_BINARY_DIR}/include -I${CMAKE_SOURCE_DIR}/core
     DEPENDS
@@ -563,10 +556,10 @@ if(runtime_cxxmodules)
   get_property(modules_idx_deps GLOBAL PROPERTY modules_idx_deps_property)
   if(WIN32)
     set(modules_idx_cmd COMMAND ${CMAKE_COMMAND} -E env PATH="${library_output_dir}\\\;%PATH%"
-                                ROOTIGNOREPREFIX=1 ROOT_HIST=0 $<TARGET_FILE:root.exe> -l -q -b)
+                                ROOT_HIST=0 $<TARGET_FILE:root.exe> -l -q -b)
   else()
     set(modules_idx_cmd COMMAND ROOT_INCLUDE_PATH=${DEFAULT_ROOT_INCLUDE_PATH}
-                                ROOTIGNOREPREFIX=1 ROOT_HIST=0 $<TARGET_FILE:root.exe> -l -q -b)
+                                ROOT_HIST=0 $<TARGET_FILE:root.exe> -l -q -b)
   endif()
   add_custom_command(OUTPUT ${library_output_dir}/modules.idx
                      COMMAND ${CMAKE_COMMAND} -E remove -f modules.idx modules.timestamp
@@ -592,7 +585,6 @@ if(NOT CMAKE_CROSSCOMPILING)
                     COMMAND
                       ${CMAKE_COMMAND} -E env
                       ROOT_INCLUDE_PATH=${DEFAULT_ROOT_INCLUDE_PATH}
-                      ROOTIGNOREPREFIX=1
                       ROOT_HIST=0
                       $<TARGET_FILE:root.exe> -q -b -n
                         -e ".L ${CMAKE_SOURCE_DIR}/tutorials/hsimple.C"
@@ -683,17 +675,11 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_INSTALL_PREFIX)
     DESTINATION ${CMAKE_INSTALL_CMAKEDIR})
 endif()
 
-#---Add configuration files for kernel and jupyter----------------------------------------------
-# Make sure the Jupyter ROOT C++ kernel runs with the same Python version as ROOT
+#---Add configuration files for jupyter---------------------------------------------------------
 set(root_jupyter_dir notebook)
 set(root_jupyter_config jupyter_notebook_config.py)
 configure_file(etc/${root_jupyter_dir}/${root_jupyter_config}.in etc/${root_jupyter_dir}/${root_jupyter_config})
 install(FILES ${CMAKE_BINARY_DIR}/etc/${root_jupyter_dir}/${root_jupyter_config} DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/${root_jupyter_dir})
-
-set(root_kernel_dir  ${root_jupyter_dir}/kernels/root)
-set(root_kernel_file kernel.json)
-configure_file(etc/${root_kernel_dir}/${root_kernel_file}.in etc/${root_kernel_dir}/${root_kernel_file})
-install(FILES ${CMAKE_BINARY_DIR}/etc/${root_kernel_dir}/${root_kernel_file} DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/${root_kernel_dir})
 
 #---install clad header files-------------------------------------------------------------------
 if(clad)
@@ -770,6 +756,21 @@ if(asan)
   sanitize_all_targets(${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
+#---Printout all download URLs----------------------------------------------------------------------------------
+get_property(projlist GLOBAL PROPERTY ROOT_EXTERNAL_PROJECTS)
+if(projlist)
+  message(STATUS "Following packages will be downloaded to ${ROOT_DOWNLOAD_DIR} directory")
+  foreach(proj ${projlist})
+    ExternalProject_Get_Property(${proj} URL)
+    if(URL)
+      list(GET URL 0 url1)
+      message("       ${url1}")
+    endif()
+  endforeach()
+  message("")
+endif()
+
+
 cmake_host_system_information(RESULT PROCESSOR QUERY PROCESSOR_DESCRIPTION)
 
 message(STATUS "ROOT Configuration \n
@@ -779,7 +780,7 @@ ROOT Architecture: ${ROOT_ARCHITECTURE}
 Processor:         ${PROCESSOR} (${CMAKE_SYSTEM_PROCESSOR})
 Build type:        ${CMAKE_BUILD_TYPE}
 Install path:      ${CMAKE_INSTALL_PREFIX}
-Compiler:          ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}
+Compiler:          ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} (Launcher: '${CMAKE_CXX_COMPILER_LAUNCHER}')
 C++ standard:      ${CMAKE_CXX_STANDARD}
 Compiler flags:")
 if(MSVC AND NOT CMAKE_GENERATOR MATCHES Ninja)

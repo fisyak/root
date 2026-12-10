@@ -142,9 +142,8 @@ std::unique_ptr<ChangeOperModeRAII> setOperModesDirty(RooAbsReal &function)
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Construct MINUIT interface to given function. Function can be anything,
-/// but is typically a -log(likelihood) implemented by RooNLLVar or a chi^2
-/// (implemented by RooChi2Var). Other frequent use cases are a RooAddition
-/// of a RooNLLVar plus a penalty or constraint term. This class propagates
+/// but is typically a -log(likelihood) or a chi^2 as returned by
+/// RooAbsPdf::createNLL() or RooAbsReal::createChi2(). This class propagates
 /// all RooFit information (floating parameters, their values and errors)
 /// to MINUIT before each MINUIT call and propagates all MINUIT information
 /// back to the RooFit object at the end of each call (updated parameter
@@ -743,12 +742,12 @@ RooPlot *RooMinimizer::contour(RooRealVar &var1, RooRealVar &var2, double n1, do
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Add parameters in metadata field to process timer
+/// Mark the start of the minimization in the timing trace, together with the
+/// names of the floating parameters.
 
 void RooMinimizer::addParamsToProcessTimer()
 {
 #ifdef ROOFIT_MULTIPROCESS
-   // parameter indices for use in timing heat matrix
    std::vector<std::string> parameter_names;
    for (RooAbsArg *parameter : _fcn->floatParams()) {
       parameter_names.push_back(parameter->GetName());
@@ -756,7 +755,7 @@ void RooMinimizer::addParamsToProcessTimer()
          coutI(Minimization) << "parameter name: " << parameter_names.back() << std::endl;
       }
    }
-   RooFit::MultiProcess::ProcessTimer::add_metadata(parameter_names);
+   RooFit::MultiProcess::ProcessTimer::add_marker("minimize", parameter_names);
 #else
    coutI(Minimization) << "Not adding parameters to processtimer because multiprocessing is not enabled." << std::endl;
 #endif

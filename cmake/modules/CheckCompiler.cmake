@@ -136,15 +136,14 @@ if(${CMAKE_SYSTEM_NAME} MATCHES "Linux")
                     ERROR_QUIET
                     )
     if(${RANLIB_RESULT} EQUAL 0)
-      set(CMAKE_C_ARCHIVE_CREATE "<CMAKE_AR> Dqc <TARGET> <LINK_FLAGS> <OBJECTS>"
-          CACHE STRING "archive create command")
+      # Normal variables, unlike in LLVM: CMake's defaults would shadow cache entries (CMP0126).
+      set(CMAKE_C_ARCHIVE_CREATE "<CMAKE_AR> Dqc <TARGET> <LINK_FLAGS> <OBJECTS>")
       set(CMAKE_C_ARCHIVE_APPEND "<CMAKE_AR> Dq  <TARGET> <LINK_FLAGS> <OBJECTS>")
-      set(CMAKE_C_ARCHIVE_FINISH "<CMAKE_RANLIB> -D <TARGET>" CACHE STRING "ranlib command")
+      set(CMAKE_C_ARCHIVE_FINISH "<CMAKE_RANLIB> -D <TARGET>")
 
-      set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> Dqc <TARGET> <LINK_FLAGS> <OBJECTS>"
-          CACHE STRING "archive create command")
+      set(CMAKE_CXX_ARCHIVE_CREATE "<CMAKE_AR> Dqc <TARGET> <LINK_FLAGS> <OBJECTS>")
       set(CMAKE_CXX_ARCHIVE_APPEND "<CMAKE_AR> Dq  <TARGET> <LINK_FLAGS> <OBJECTS>")
-      set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> -D <TARGET>" CACHE STRING "ranlib command")
+      set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> -D <TARGET>")
     endif()
     file(REMOVE ${CMAKE_BINARY_DIR}/t.a)
   endif()
@@ -186,14 +185,14 @@ endif()
 # but note that compilers might denote partial implementations of new standards (e.g. c++1z)
 # with other non-standard values.
 if (${CXX_STANDARD_STRING} STRGREATER "202002L")
-   set(CXX_STANDARD_STRING 23 CACHE STRING "")
+   set(CXX_STANDARD_STRING 23)
 elseif (${CXX_STANDARD_STRING} STRGREATER "201703L")
-   set(CXX_STANDARD_STRING 20 CACHE STRING "")
+   set(CXX_STANDARD_STRING 20)
 elseif(${CXX_STANDARD_STRING} STRGREATER "201402L")
-   set(CXX_STANDARD_STRING 17 CACHE STRING "")
+   set(CXX_STANDARD_STRING 17)
 else()
    # We stick to C++17 as a minimum value
-   set(CXX_STANDARD_STRING 17 CACHE STRING "")
+   set(CXX_STANDARD_STRING 17)
 endif()
 set(CMAKE_CXX_STANDARD ${CXX_STANDARD_STRING} CACHE STRING "")
 set(CMAKE_CXX_STANDARD_REQUIRED TRUE)
@@ -258,6 +257,19 @@ if(gcctoolchain)
   endif()
 endif()
 
-if(gnuinstall)
-  set(R__HAVE_CONFIG 1)
+#---Check if the std::vector implementation is using three pointers or one pointer and two integers
+message(STATUS "Checking std::vector layout")
+try_run(RUN_CHECK_LIBCPP_VECTOR_RESULT COMPILE_CHECK_LIBCPP_VECTOR_RESULT
+      ${CMAKE_BINARY_DIR}
+      SOURCES "${CMAKE_SOURCE_DIR}/cmake/modules/check_libcpp_vector.cpp"
+      COMPILE_OUTPUT_VARIABLE COMPILE_CHECK_LIBCPP_VECTOR_OUTPUT)
+
+if(NOT COMPILE_CHECK_LIBCPP_VECTOR_RESULT)
+   message(FATAL_ERROR "Failed to compile vector layout check, "
+           "likely an issue with the compiler installation: ${COMPILE_CHECK_LIBCPP_VECTOR_OUTPUT}")
+endif()
+
+if(NOT RUN_CHECK_LIBCPP_VECTOR_RESULT EQUAL 0)
+  message(FATAL_ERROR "Size-based std::vector layout is unsupported; "
+          "run result='${RUN_CHECK_LIBCPP_VECTOR_RESULT}' (1 = size based; 2 = unknown layout, contact root-project).")
 endif()

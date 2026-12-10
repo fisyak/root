@@ -46,7 +46,6 @@
 
 using ROOT::Internal::RClusterDescriptorBuilder;
 using ROOT::Internal::RClusterGroupDescriptorBuilder;
-using ROOT::Internal::RColumn;
 using ROOT::Internal::RColumnDescriptorBuilder;
 using ROOT::Internal::RColumnElementBase;
 using ROOT::Internal::RExtraTypeInfoDescriptorBuilder;
@@ -62,49 +61,6 @@ using ROOT::Experimental::Detail::RNTupleAtomicTimer;
 using ROOT::Experimental::Detail::RNTupleCalcPerf;
 using ROOT::Experimental::Detail::RNTupleMetrics;
 using ROOT::Experimental::Detail::RNTupleTickCounter;
-
-ROOT::Internal::RPageStorage::RPageStorage(std::string_view name)
-   : fMetrics(""), fPageAllocator(std::make_unique<ROOT::Internal::RPageAllocatorHeap>()), fNTupleName(name)
-{
-}
-
-ROOT::Internal::RPageStorage::~RPageStorage() {}
-
-void ROOT::Internal::RPageStorage::RSealedPage::ChecksumIfEnabled()
-{
-   if (!fHasChecksum)
-      return;
-
-   auto charBuf = reinterpret_cast<const unsigned char *>(fBuffer);
-   auto checksumBuf = const_cast<unsigned char *>(charBuf) + GetDataSize();
-   std::uint64_t xxhash3;
-   RNTupleSerializer::SerializeXxHash3(charBuf, GetDataSize(), xxhash3, checksumBuf);
-}
-
-ROOT::RResult<void> ROOT::Internal::RPageStorage::RSealedPage::VerifyChecksumIfEnabled() const
-{
-   if (!fHasChecksum)
-      return RResult<void>::Success();
-
-   auto success = RNTupleSerializer::VerifyXxHash3(reinterpret_cast<const unsigned char *>(fBuffer), GetDataSize());
-   if (!success)
-      return R__FAIL("page checksum verification failed, data corruption detected");
-   return RResult<void>::Success();
-}
-
-ROOT::RResult<std::uint64_t> ROOT::Internal::RPageStorage::RSealedPage::GetChecksum() const
-{
-   if (!fHasChecksum)
-      return R__FAIL("invalid attempt to extract non-existing page checksum");
-
-   assert(fBufferSize >= kNBytesPageChecksum);
-   std::uint64_t checksum;
-   RNTupleSerializer::DeserializeUInt64(
-      reinterpret_cast<const unsigned char *>(fBuffer) + fBufferSize - kNBytesPageChecksum, checksum);
-   return checksum;
-}
-
-//------------------------------------------------------------------------------
 
 void ROOT::Internal::RPageSource::RActivePhysicalColumns::Insert(ROOT::DescriptorId_t physicalColumnId,
                                                                  RColumnElementBase::RIdentifier elementId)
@@ -164,10 +120,11 @@ bool ROOT::Internal::RPageSource::REntryRange::IntersectsWith(const ROOT::RClust
 }
 
 ROOT::Internal::RPageSource::RPageSource(std::string_view name, const ROOT::RNTupleReadOptions &options)
-   : RPageStorage(name),
-     fClusterPool(*this, ROOT::Internal::RNTupleReadOptionsManip::GetClusterBunchSize(options)),
+   : fClusterPool(*this, ROOT::Internal::RNTupleReadOptionsManip::GetClusterBunchSize(options)),
      fPagePool(*this),
-     fOptions(options)
+     fNTupleName(name),
+     fOptions(options),
+     fMetrics("")
 {
 }
 
@@ -202,20 +159,20 @@ ROOT::Internal::RPageSource::Create(std::string_view ntupleName, std::string_vie
    return std::make_unique<ROOT::Internal::RPageSourceFile>(ntupleName, location, options);
 }
 
-ROOT::Internal::RPageStorage::ColumnHandle_t
-ROOT::Internal::RPageSource::AddColumn(ROOT::DescriptorId_t fieldId, RColumn &column)
+ROOT::DescriptorId_t ROOT::Internal::RPageSource::AddColumn(DescriptorId_t fieldId, std::uint32_t columnIndex,
+                                                            std::uint16_t representationIndex,
+                                                            const RColumnElementBase::RIdentifier &elementIdentifier)
 {
-   R__ASSERT(fieldId != ROOT::kInvalidDescriptorId);
-   auto physicalId =
-      GetSharedDescriptorGuard()->FindPhysicalColumnId(fieldId, column.GetIndex(), column.GetRepresentationIndex());
+   auto physicalId = GetSharedDescriptorGuard()->FindPhysicalColumnId(fieldId, columnIndex, representationIndex);
    R__ASSERT(physicalId != ROOT::kInvalidDescriptorId);
-   fActivePhysicalColumns.Insert(physicalId, column.GetElement()->GetIdentifier());
-   return ColumnHandle_t{physicalId, &column};
+   fActivePhysicalColumns.Insert(physicalId, elementIdentifier);
+   return physicalId;
 }
 
-void ROOT::Internal::RPageSource::DropColumn(ColumnHandle_t columnHandle)
+void ROOT::Internal::RPageSource::DropColumn(DescriptorId_t physicalColumnId,
+                                             const RColumnElementBase::RIdentifier &elementIdentifier)
 {
-   fActivePhysicalColumns.Erase(columnHandle.fPhysicalId, columnHandle.fColumn->GetElement()->GetIdentifier());
+   fActivePhysicalColumns.Erase(physicalColumnId, elementIdentifier);
 }
 
 void ROOT::Internal::RPageSource::SetEntryRange(const REntryRange &range)
@@ -268,6 +225,9 @@ void ROOT::Internal::RPageSource::LoadAllPageLists()
    for (const auto &cgDesc : descGuard->GetClusterGroupIterable()) {
       LoadPageList(cgDesc.GetId(), descGuard);
    }
+   // By clearing the access sequence with all page lists loaded, we make EnsureClusterDetails() always take the
+   // fast path that doesn't try further maintaining the list.
+   fClusterGroupAccessSequence.clear();
 }
 
 void ROOT::Internal::RPageSource::LoadPageList(DescriptorId_t clusterGroupId, const RExclDescriptorGuard &exclGuard)
@@ -303,18 +263,58 @@ ROOT::Internal::RPageSource::RAnyDescriptorGuard
 ROOT::Internal::RPageSource::EnsureClusterDetails(DescriptorId_t cgId, RAnyDescriptorGuard descGuard)
 {
    assert(descGuard.IsValid());
-   if ((cgId == kInvalidDescriptorId) || descGuard->GetClusterGroupDescriptor(cgId).HasClusterDetails())
+   if (cgId == kInvalidDescriptorId)
       return descGuard;
+
+   // After LoadAllPages(), itrSeq == fClusterGroupAccessSequence.begin() == fClusterGroupAccessSequence.end()
+   auto itrSeq = std::find(fClusterGroupAccessSequence.begin(), fClusterGroupAccessSequence.end(), cgId);
+
+   if (descGuard->GetClusterGroupDescriptor(cgId).HasClusterDetails() &&
+       (itrSeq == fClusterGroupAccessSequence.begin())) {
+      return descGuard;
+   }
 
    descGuard.Release();
 
    auto exclGuard = GetExclDescriptorGuard();
 
+   itrSeq = std::find(fClusterGroupAccessSequence.begin(), fClusterGroupAccessSequence.end(), cgId);
+
    if (exclGuard->GetClusterGroupDescriptor(cgId).HasClusterDetails()) {
-      // unlikely, but between releasing the shared guard and acquiring the exclusive guard, the cluster details
-      // may have appeared
+      // Either between releasing the shared guard and acquiring the exclusive guard the cluster group details appeared
+      // or the cluster group details were present initially but we need to update the access sequence.
+      assert(itrSeq != fClusterGroupAccessSequence.end());
+      fClusterGroupAccessSequence.erase(itrSeq);
+      fClusterGroupAccessSequence.push_front(cgId);
       return exclGuard;
    }
+
+   assert(itrSeq == fClusterGroupAccessSequence.end());
+   const auto nClusterGroups = fClusterGroupAccessSequence.size();
+   const auto clusterGroupBudget = Internal::RNTupleReadOptionsManip::GetClusterGroupBudget(fOptions);
+   assert(clusterGroupBudget > 0);
+   if ((nClusterGroups >= clusterGroupBudget) && (nClusterGroups > fPinnedClusterGroups.size())) {
+      // Remove as many cluster group details as necessary to allow for adding one more and still staying within
+      // the budget. Take into account, however, that pinned cluster groups cannot be removed.
+      auto nRemove = std::min(nClusterGroups - fPinnedClusterGroups.size(), nClusterGroups - clusterGroupBudget + 1);
+      // We iterate from the back to the front of the list, in reverse order of last access (i.e.: starting from the
+      // least recently used), and we skip pinned cluster groups.
+      for (auto lru = fClusterGroupAccessSequence.rbegin(); nRemove > 0;) {
+         if (fPinnedClusterGroups.count(*lru) > 0) {
+            ++lru;
+            continue;
+         }
+         exclGuard->DropClusterGroupDetails(*lru);
+         // The forward iterator corresponding to the reverse iterator lru is prev(lru.base).
+         // After removal, next points to the element following the removed one. All other iterators are invalid.
+         auto next = fClusterGroupAccessSequence.erase(std::prev(lru.base()));
+         // make_reverse_iterator brings lru back to the element before the removed one
+         lru = std::make_reverse_iterator(next);
+         nRemove--;
+      };
+      assert(fClusterGroupAccessSequence.size() > 0);
+   }
+   fClusterGroupAccessSequence.push_front(cgId);
 
    LoadPageList(cgId, exclGuard);
 
@@ -351,6 +351,21 @@ ROOT::NTupleSize_t ROOT::Internal::RPageSource::GetNElements(ROOT::DescriptorId_
 
    const auto &columnRange = cd.GetColumnRange(physicalColumnId);
    return columnRange.GetFirstElementIndex() + columnRange.GetNElements();
+}
+
+void ROOT::Internal::RPageSource::PinCluster(ROOT::DescriptorId_t clusterId)
+{
+   fPinnedClusters.insert(clusterId);
+   ++fPinnedClusterGroups[FindClusterGroupId(clusterId)];
+}
+
+void ROOT::Internal::RPageSource::UnpinCluster(ROOT::DescriptorId_t clusterId)
+{
+   fPinnedClusters.erase(clusterId);
+   auto itr = fPinnedClusterGroups.find(FindClusterGroupId(clusterId));
+   assert(itr != fPinnedClusterGroups.end() && itr->second > 0);
+   if (--itr->second == 0)
+      fPinnedClusterGroups.erase(itr);
 }
 
 ROOT::Internal::RPageSource::RAnyDescriptorGuard
@@ -429,6 +444,72 @@ ROOT::Internal::RPageSource::FindClusterId(ROOT::NTupleSize_t entryIdx, ROOT::De
    return descGuard;
 }
 
+namespace {
+
+// Searches the index of a column in a certain cluster group. If the column index is found, returns the list
+// of cluster IDs in that group. Otherwise, increment or decrement the given clusterGroupId to indicate to which
+// side of the cluster groups the search should continue.
+const std::vector<ROOT::DescriptorId_t> *
+SearchInClusterGroup(ROOT::DescriptorId_t physicalColumnId, ROOT::NTupleSize_t index,
+                     ROOT::DescriptorId_t &clusterGroupId, ROOT::Internal::RPageSource::RAnyDescriptorGuard &descGuard)
+{
+   const auto &clusterIds = descGuard->GetClusterGroupDescriptor(clusterGroupId).GetClusterIds();
+   R__ASSERT(!clusterIds.empty());
+
+   const auto &firstColumnRange = descGuard->GetClusterDescriptor(clusterIds.front()).GetColumnRange(physicalColumnId);
+   if (firstColumnRange.GetFirstElementIndex() > index) {
+      // Look into previous cluster groups
+      R__ASSERT(clusterGroupId > 0);
+      clusterGroupId--;
+      return nullptr;
+   }
+
+   const auto &lastColumnRange = descGuard->GetClusterDescriptor(clusterIds.back()).GetColumnRange(physicalColumnId);
+   if ((lastColumnRange.GetFirstElementIndex() + lastColumnRange.GetNElements()) <= index) {
+      // Look into the following cluster groups (if applicable)
+      if (++clusterGroupId == descGuard->GetNClusterGroups())
+         clusterGroupId = ROOT::kInvalidDescriptorId;
+      return nullptr;
+   }
+
+   return &clusterIds;
+}
+
+// Binary search in the sorted list clusterIdList. The caller has to ensure that the index of the given column
+// is in fact in the list of provided cluster IDs.
+ROOT::DescriptorId_t FindClusterIdInList(ROOT::DescriptorId_t physicalColumnId, ROOT::NTupleSize_t index,
+                                         const std::vector<ROOT::DescriptorId_t> &clusterIds,
+                                         ROOT::Internal::RPageSource::RAnyDescriptorGuard &descGuard)
+{
+   std::size_t clusterLeft = 0;
+   std::size_t clusterRight = clusterIds.size() - 1;
+   while (clusterLeft <= clusterRight) {
+      const std::size_t clusterMidpoint = (clusterLeft + clusterRight) / 2;
+      const auto clusterId = clusterIds[clusterMidpoint];
+      const auto &columnRange = descGuard->GetClusterDescriptor(clusterId).GetColumnRange(physicalColumnId);
+
+      if (columnRange.Contains(index)) {
+         return clusterId;
+      }
+
+      if (columnRange.GetFirstElementIndex() > index) {
+         R__ASSERT(clusterMidpoint > 0);
+         clusterRight = clusterMidpoint - 1;
+         continue;
+      }
+
+      if (columnRange.GetFirstElementIndex() + columnRange.GetNElements() <= index) {
+         clusterLeft = clusterMidpoint + 1;
+         continue;
+      }
+   }
+
+   R__ASSERT(false);
+   return ROOT::kInvalidDescriptorId;
+}
+
+} // anonymous namespace
+
 ROOT::Internal::RPageSource::RAnyDescriptorGuard
 ROOT::Internal::RPageSource::FindClusterId(DescriptorId_t physicalColumnId, NTupleSize_t index, DescriptorId_t &cid)
 {
@@ -438,7 +519,73 @@ ROOT::Internal::RPageSource::FindClusterId(DescriptorId_t physicalColumnId, NTup
    if (descGuard->GetNClusterGroups() == 0)
       return descGuard;
 
+   // Shortcuts: most cases do not require a full binary search in the list of cluster groups.
+
+   // Case 1: look around the last used cluster
+   const std::vector<DescriptorId_t> *clusterIds = nullptr;
+   const DescriptorId_t cgGuess =
+      ((index == 0) || (fLastUsedCluster == kInvalidDescriptorId)) ? 0 : FindClusterGroupId(fLastUsedCluster);
+   DescriptorId_t cgHint = cgGuess;
+   // Try twice: if the column index is not found in the cluster group of the last used cluster, cgHint will point
+   // to the adjacent cluster group either preceeding or following the cluster group and we'll try again.
+   for (int i = 0; i < 2; ++i) {
+      descGuard = EnsureClusterDetails(cgHint, std::move(descGuard));
+      if ((clusterIds = SearchInClusterGroup(physicalColumnId, index, cgHint, descGuard))) {
+         cid = FindClusterIdInList(physicalColumnId, index, *clusterIds, descGuard);
+         return descGuard;
+      }
+      if (cgHint == kInvalidDescriptorId)
+         return descGuard;
+   }
+   assert(cgHint != cgGuess);
+
+   // Case 2: look into the pinned cluster groups
+   // We expect only few pinned cluster groups, so we do a linear search with pruning
+   const bool isRightSided = cgHint > cgGuess; // whether to look to the right or to the left of cgHint (cgGuess)
+   for (auto [cgPinned, _] : fPinnedClusterGroups) {
+      if (isRightSided && (cgPinned < cgHint)) {
+         // Skip the left side of pinned cluster groups if we already know the column index cannot be here
+         continue;
+      } else if (!isRightSided && (cgPinned > cgHint)) {
+         // Prune the search on the right side of pinned cluster groups
+         break;
+      }
+
+      descGuard = EnsureClusterDetails(cgPinned, std::move(descGuard));
+      cgHint = cgPinned;
+      if ((clusterIds = SearchInClusterGroup(physicalColumnId, index, cgHint, descGuard))) {
+         cid = FindClusterIdInList(physicalColumnId, index, *clusterIds, descGuard);
+         return descGuard;
+      }
+
+      if (cgHint < cgPinned) {
+         // No point in moving further to the right of the pinned cluster groups
+         break;
+      }
+   }
+
+   // Case 3: top-level columns can use the entry-based search
+   const auto &columnDesc = descGuard->GetColumnDescriptor(physicalColumnId);
+   if (columnDesc.GetIndex() == 0) {
+      // Start search with the parent field of the current column
+      auto fieldId = descGuard->GetFieldDescriptor(columnDesc.GetFieldId()).GetParentId();
+      while (fieldId != descGuard->GetFieldZeroId()) {
+         const auto &fieldDesc = descGuard->GetFieldDescriptor(fieldId);
+         if ((fieldDesc.GetStructure() != ENTupleStructure::kPlain) &&
+             (fieldDesc.GetStructure() != ENTupleStructure::kRecord)) {
+            break;
+         }
+         fieldId = fieldDesc.GetParentId();
+      }
+      if (fieldId == descGuard->GetFieldZeroId()) {
+         descGuard.Release();
+         return FindClusterId(index, cid);
+      }
+   }
+
    // Binary search in the cluster group list, followed by a binary search in the clusters of that cluster group
+   // We could use the information from the shortcut search to restrict the left and right borders further.
+   // Left out for simplicity.
 
    std::size_t cgLeft = 0;
    std::size_t cgRight = descGuard->GetNClusterGroups() - 1;
@@ -446,52 +593,23 @@ ROOT::Internal::RPageSource::FindClusterId(DescriptorId_t physicalColumnId, NTup
       const std::size_t cgMidpoint = (cgLeft + cgRight) / 2;
       descGuard = EnsureClusterDetails(cgMidpoint, std::move(descGuard));
 
-      const auto cgIter = descGuard->GetClusterGroupIterable().begin();
-      const auto &clusterIds = (cgIter + cgMidpoint)->GetClusterIds();
-      R__ASSERT(!clusterIds.empty());
+      cgHint = cgMidpoint;
+      clusterIds = SearchInClusterGroup(physicalColumnId, index, cgHint, descGuard);
 
-      const auto &firstColumnRange =
-         descGuard->GetClusterDescriptor(clusterIds.front()).GetColumnRange(physicalColumnId);
-      if (firstColumnRange.GetFirstElementIndex() > index) {
-         // Look into the lower half of cluster groups
-         R__ASSERT(cgMidpoint > 0);
-         cgRight = cgMidpoint - 1;
-         continue;
+      if (clusterIds) {
+         cid = FindClusterIdInList(physicalColumnId, index, *clusterIds, descGuard);
+         break;
       }
 
-      const auto &lastColumnRange = descGuard->GetClusterDescriptor(clusterIds.back()).GetColumnRange(physicalColumnId);
-      if ((lastColumnRange.GetFirstElementIndex() + lastColumnRange.GetNElements()) <= index) {
+      if (cgHint == ROOT::kInvalidDescriptorId) {
+         break;
+      } else if (cgHint < cgMidpoint) {
+         // Look into the lower half of cluster groups
+         cgRight = cgMidpoint - 1;
+      } else {
          // Look into the upper half of cluster groups
          cgLeft = cgMidpoint + 1;
-         continue;
       }
-
-      // Binary search in the current cluster group; since we already checked the element range boundaries,
-      // the element must be in that cluster group.
-      std::size_t clusterLeft = 0;
-      std::size_t clusterRight = clusterIds.size() - 1;
-      while (clusterLeft <= clusterRight) {
-         const std::size_t clusterMidpoint = (clusterLeft + clusterRight) / 2;
-         const auto clusterId = clusterIds[clusterMidpoint];
-         const auto &columnRange = descGuard->GetClusterDescriptor(clusterId).GetColumnRange(physicalColumnId);
-
-         if (columnRange.Contains(index)) {
-            cid = clusterId;
-            return descGuard;
-         }
-
-         if (columnRange.GetFirstElementIndex() > index) {
-            R__ASSERT(clusterMidpoint > 0);
-            clusterRight = clusterMidpoint - 1;
-            continue;
-         }
-
-         if (columnRange.GetFirstElementIndex() + columnRange.GetNElements() <= index) {
-            clusterLeft = clusterMidpoint + 1;
-            continue;
-         }
-      }
-      R__ASSERT(false);
    }
    return descGuard;
 }
@@ -551,7 +669,8 @@ void ROOT::Internal::RPageSource::UnzipCluster(RCluster *cluster)
             RSealedPage sealedPage;
             sealedPage.SetNElements(pi.GetNElements());
             sealedPage.SetHasChecksum(pi.HasChecksum());
-            sealedPage.SetBufferSize(pi.GetLocator().GetNBytesOnStorage() + pi.HasChecksum() * kNBytesPageChecksum);
+            sealedPage.SetBufferSize(pi.GetLocator().GetNBytesOnStorage() +
+                                     pi.HasChecksum() * RSealedPage::kNBytesPageChecksum);
             sealedPage.SetBuffer(onDiskPage->GetAddress());
             R__ASSERT(onDiskPage->GetSize() == sealedPage.GetBufferSize());
 
@@ -672,7 +791,8 @@ void ROOT::Internal::RPageSource::LoadSealedPage(ROOT::DescriptorId_t physicalCo
 
    assert(pageInfo.GetLocator().GetType() != RNTupleLocator::kTypePageZero);
 
-   sealedPage.SetBufferSize(pageInfo.GetLocator().GetNBytesOnStorage() + pageInfo.HasChecksum() * kNBytesPageChecksum);
+   sealedPage.SetBufferSize(pageInfo.GetLocator().GetNBytesOnStorage() +
+                            pageInfo.HasChecksum() * RSealedPage::kNBytesPageChecksum);
    sealedPage.SetNElements(pageInfo.GetNElements());
    sealedPage.SetHasChecksum(pageInfo.HasChecksum());
 
@@ -684,46 +804,43 @@ void ROOT::Internal::RPageSource::LoadSealedPage(ROOT::DescriptorId_t physicalCo
 }
 
 ROOT::Internal::RPageRef
-ROOT::Internal::RPageSource::LoadZeroPage(ColumnHandle_t columnHandle, const RPageSummary &pageSummary)
+ROOT::Internal::RPageSource::LoadZeroPage(const RPageSummary &pageSummary, const RColumnElementBase &elem)
 {
    const auto &pageInfo = pageSummary.fPageInfo;
    assert(pageInfo.GetLocator().GetType() == RNTupleLocator::kTypePageZero);
 
-   const auto element = columnHandle.fColumn->GetElement();
-   const auto elementSize = element->GetSize();
-   const auto elementInMemoryType = element->GetIdentifier().fInMemoryType;
+   const auto elemInMemoryType = elem.GetIdentifier().fInMemoryType;
 
-   auto pageZero = fPageAllocator->NewPage(elementSize, pageInfo.GetNElements());
+   auto pageZero = fPageAllocator.NewPage(elem.GetSize(), pageInfo.GetNElements());
    pageZero.GrowUnchecked(pageInfo.GetNElements());
    std::memset(pageZero.GetBuffer(), 0, pageZero.GetNBytes());
    pageZero.SetWindow(pageSummary.fColumnOffset + pageInfo.GetFirstElementIndex(),
                       RPage::RClusterInfo(pageSummary.fClusterId, pageSummary.fColumnOffset));
-   return fPagePool.RegisterPage(std::move(pageZero), RPagePool::RKey{columnHandle.fPhysicalId, elementInMemoryType});
+   return fPagePool.RegisterPage(std::move(pageZero), RPagePool::RKey{pageSummary.fPhysicalColumnId, elemInMemoryType});
 }
 
 ROOT::Internal::RPageRef
-ROOT::Internal::RPageSource::LoadPageFromSummary(ColumnHandle_t columnHandle, const RPageSummary &pageSummary)
+ROOT::Internal::RPageSource::LoadPageFromSummary(const RPageSummary &pageSummary, const RColumnElementBase &elem)
 {
    if (pageSummary.fPageInfo.GetLocator().GetType() == RNTupleLocator::kTypeUnknown) {
       throw RException(R__FAIL("tried to read a page with an unknown locator"));
    } else if (pageSummary.fPageInfo.GetLocator().GetType() == RNTupleLocator::kTypePageZero) {
-      return LoadZeroPage(columnHandle, pageSummary);
+      return LoadZeroPage(pageSummary, elem);
    }
 
-   const auto &columnId = columnHandle.fPhysicalId;
+   const auto &columnId = pageSummary.fPhysicalColumnId;
    const auto &clusterId = pageSummary.fClusterId;
    const auto &pageInfo = pageSummary.fPageInfo;
 
-   const auto element = columnHandle.fColumn->GetElement();
-   const auto elementSize = element->GetSize();
-   const auto elementInMemoryType = element->GetIdentifier().fInMemoryType;
+   const auto elemInMemoryType = elem.GetIdentifier().fInMemoryType;
 
    UpdateLastUsedCluster(clusterId);
 
    RSealedPage sealedPage;
    sealedPage.SetNElements(pageInfo.GetNElements());
    sealedPage.SetHasChecksum(pageInfo.HasChecksum());
-   sealedPage.SetBufferSize(pageInfo.GetLocator().GetNBytesOnStorage() + pageInfo.HasChecksum() * kNBytesPageChecksum);
+   sealedPage.SetBufferSize(pageInfo.GetLocator().GetNBytesOnStorage() +
+                            pageInfo.HasChecksum() * RSealedPage::kNBytesPageChecksum);
    std::unique_ptr<unsigned char[]> directReadBuffer; // only used if cluster pool is turned off
 
    if (fOptions.GetClusterCache() == ROOT::RNTupleReadOptions::EClusterCache::kOff) {
@@ -740,7 +857,7 @@ ROOT::Internal::RPageSource::LoadPageFromSummary(ColumnHandle_t columnHandle, co
       R__ASSERT(fCurrentCluster->ContainsColumn(columnId));
 
       // The cluster pool may have unzipped the required page into the page pool
-      auto cachedPageRef = fPagePool.GetPage(ROOT::Internal::RPagePool::RKey{columnId, elementInMemoryType},
+      auto cachedPageRef = fPagePool.GetPage(ROOT::Internal::RPagePool::RKey{columnId, elemInMemoryType},
                                              RNTupleLocalIndex(clusterId, pageInfo.GetFirstElementIndex()));
       if (!cachedPageRef.Get().IsNull())
          return cachedPageRef;
@@ -754,24 +871,23 @@ ROOT::Internal::RPageSource::LoadPageFromSummary(ColumnHandle_t columnHandle, co
    ROOT::Internal::RPage newPage;
    {
       RNTupleAtomicTimer timer(fCounters->fTimeWallUnzip, fCounters->fTimeCpuUnzip);
-      newPage = UnsealPage(sealedPage, *element).Unwrap();
-      fCounters->fSzUnzip.Add(elementSize * pageInfo.GetNElements());
+      newPage = UnsealPage(sealedPage, elem).Unwrap();
+      fCounters->fSzUnzip.Add(elem.GetSize() * pageInfo.GetNElements());
    }
 
    newPage.SetWindow(pageSummary.fColumnOffset + pageInfo.GetFirstElementIndex(),
                      ROOT::Internal::RPage::RClusterInfo(clusterId, pageSummary.fColumnOffset));
    fCounters->fNPageUnsealed.Inc();
 
-   return fPagePool.RegisterPage(std::move(newPage), RPagePool::RKey{columnId, elementInMemoryType});
+   return fPagePool.RegisterPage(std::move(newPage), RPagePool::RKey{columnId, elemInMemoryType});
 }
 
-ROOT::Internal::RPageRef
-ROOT::Internal::RPageSource::LoadPage(ColumnHandle_t columnHandle, ROOT::NTupleSize_t globalIndex)
+ROOT::Internal::RPageRef ROOT::Internal::RPageSource::LoadPage(DescriptorId_t physicalColumnId,
+                                                               const RColumnElementBase &elem,
+                                                               ROOT::NTupleSize_t globalIndex)
 {
-   const auto columnId = columnHandle.fPhysicalId;
-   const auto columnElementId = columnHandle.fColumn->GetElement()->GetIdentifier();
-   auto cachedPageRef =
-      fPagePool.GetPage(ROOT::Internal::RPagePool::RKey{columnId, columnElementId.fInMemoryType}, globalIndex);
+   const ROOT::Internal::RPagePool::RKey poolKey{physicalColumnId, elem.GetIdentifier().fInMemoryType};
+   auto cachedPageRef = fPagePool.GetPage(poolKey, globalIndex);
    if (!cachedPageRef.Get().IsNull()) {
       UpdateLastUsedCluster(cachedPageRef.Get().GetClusterInfo().GetId());
       return cachedPageRef;
@@ -779,32 +895,34 @@ ROOT::Internal::RPageSource::LoadPage(ColumnHandle_t columnHandle, ROOT::NTupleS
 
    RPageSummary pageSummary;
    {
-      auto descriptorGuard = FindClusterId(columnId, globalIndex, pageSummary.fClusterId);
+      pageSummary.fPhysicalColumnId = physicalColumnId;
+      auto descriptorGuard = FindClusterId(physicalColumnId, globalIndex, pageSummary.fClusterId);
 
       if (pageSummary.fClusterId == ROOT::kInvalidDescriptorId)
          throw RException(R__FAIL("entry with index " + std::to_string(globalIndex) + " out of bounds"));
 
       const auto &clusterDescriptor = descriptorGuard->GetClusterDescriptor(pageSummary.fClusterId);
-      const auto &columnRange = clusterDescriptor.GetColumnRange(columnId);
+      const auto &columnRange = clusterDescriptor.GetColumnRange(physicalColumnId);
       if (columnRange.IsSuppressed())
          return ROOT::Internal::RPageRef();
 
       pageSummary.fColumnOffset = columnRange.GetFirstElementIndex();
       R__ASSERT(pageSummary.fColumnOffset <= globalIndex);
-      pageSummary.fPageInfo = clusterDescriptor.GetPageRange(columnId).Find(globalIndex - pageSummary.fColumnOffset);
+      pageSummary.fPageInfo =
+         clusterDescriptor.GetPageRange(physicalColumnId).Find(globalIndex - pageSummary.fColumnOffset);
    }
 
-   return LoadPageFromSummary(columnHandle, pageSummary);
+   return LoadPageFromSummary(pageSummary, elem);
 }
 
-ROOT::Internal::RPageRef
-ROOT::Internal::RPageSource::LoadPage(ColumnHandle_t columnHandle, RNTupleLocalIndex localIndex)
+ROOT::Internal::RPageRef ROOT::Internal::RPageSource::LoadPage(DescriptorId_t physicalColumnId,
+                                                               const RColumnElementBase &elem,
+                                                               RNTupleLocalIndex localIndex)
 {
    const auto clusterId = localIndex.GetClusterId();
-   const auto columnId = columnHandle.fPhysicalId;
-   const auto columnElementId = columnHandle.fColumn->GetElement()->GetIdentifier();
-   auto cachedPageRef =
-      fPagePool.GetPage(ROOT::Internal::RPagePool::RKey{columnId, columnElementId.fInMemoryType}, localIndex);
+
+   const ROOT::Internal::RPagePool::RKey poolKey{physicalColumnId, elem.GetIdentifier().fInMemoryType};
+   auto cachedPageRef = fPagePool.GetPage(poolKey, localIndex);
    if (!cachedPageRef.Get().IsNull()) {
       UpdateLastUsedCluster(clusterId);
       return cachedPageRef;
@@ -817,16 +935,17 @@ ROOT::Internal::RPageSource::LoadPage(ColumnHandle_t columnHandle, RNTupleLocalI
    {
       auto descriptorGuard = EnsureClusterDetails(FindClusterGroupId(clusterId), GetSharedDescriptorGuard());
       const auto &clusterDescriptor = descriptorGuard->GetClusterDescriptor(clusterId);
-      const auto &columnRange = clusterDescriptor.GetColumnRange(columnId);
+      const auto &columnRange = clusterDescriptor.GetColumnRange(physicalColumnId);
       if (columnRange.IsSuppressed())
          return ROOT::Internal::RPageRef();
 
+      pageSummary.fPhysicalColumnId = physicalColumnId;
       pageSummary.fClusterId = clusterId;
       pageSummary.fColumnOffset = columnRange.GetFirstElementIndex();
-      pageSummary.fPageInfo = clusterDescriptor.GetPageRange(columnId).Find(localIndex.GetIndexInCluster());
+      pageSummary.fPageInfo = clusterDescriptor.GetPageRange(physicalColumnId).Find(localIndex.GetIndexInCluster());
    }
 
-   return LoadPageFromSummary(columnHandle, pageSummary);
+   return LoadPageFromSummary(pageSummary, elem);
 }
 
 void ROOT::Internal::RPageSource::EnableDefaultMetrics(const std::string &prefix)
@@ -924,7 +1043,7 @@ void ROOT::Internal::RPageSource::EnableDefaultMetrics(const std::string &prefix
 ROOT::RResult<ROOT::Internal::RPage>
 ROOT::Internal::RPageSource::UnsealPage(const RSealedPage &sealedPage, const RColumnElementBase &element)
 {
-   return UnsealPage(sealedPage, element, *fPageAllocator);
+   return UnsealPage(sealedPage, element, fPageAllocator);
 }
 
 ROOT::RResult<ROOT::Internal::RPage> ROOT::Internal::RPageSource::UnsealPage(const RSealedPage &sealedPage,
@@ -1025,7 +1144,7 @@ bool ROOT::Internal::RWritePageMemoryManager::TryEvict(std::size_t targetAvailab
    return false;
 }
 
-bool ROOT::Internal::RWritePageMemoryManager::TryUpdate(RColumn &column, std::size_t newWritePageSize)
+bool ROOT::Internal::RWritePageMemoryManager::TryUpdate(RWriteColumn &column, std::size_t newWritePageSize)
 {
    const RColumnInfo key{&column, column.GetWritePageCapacity(), 0};
    auto itr = fColumnsSortedByPageSize.find(key);
@@ -1069,15 +1188,20 @@ bool ROOT::Internal::RWritePageMemoryManager::TryUpdate(RColumn &column, std::si
 
 //------------------------------------------------------------------------------
 
+void ROOT::Internal::CallInitImplOn(RPageSink &sink, RNTupleModel &model)
+{
+   sink.InitImpl(model);
+}
+
 ROOT::Internal::RPageSink::RPageSink(std::string_view name, const ROOT::RNTupleWriteOptions &options)
-   : RPageStorage(name), fOptions(options.Clone()), fWritePageMemoryManager(options.GetPageBufferBudget())
+   : fNTupleName(name), fOptions(options.Clone()), fWritePageMemoryManager(options.GetPageBufferBudget()), fMetrics("")
 {
    ROOT::Internal::EnsureValidNameForRNTuple(name, "RNTuple").ThrowOnError();
 }
 
 ROOT::Internal::RPageSink::~RPageSink() {}
 
-ROOT::Internal::RPageStorage::RSealedPage ROOT::Internal::RPageSink::SealPage(const RSealPageConfig &config)
+ROOT::Internal::RSealedPage ROOT::Internal::RPageSink::SealPage(const RSealPageConfig &config)
 {
    assert(config.fPage);
    assert(config.fElement);
@@ -1086,7 +1210,7 @@ ROOT::Internal::RPageStorage::RSealedPage ROOT::Internal::RPageSink::SealPage(co
    unsigned char *pageBuf = reinterpret_cast<unsigned char *>(config.fPage->GetBuffer());
    bool isAdoptedBuffer = true;
    auto nBytesPacked = config.fPage->GetNBytes();
-   auto nBytesChecksum = config.fWriteChecksum * kNBytesPageChecksum;
+   auto nBytesChecksum = config.fWriteChecksum * RSealedPage::kNBytesPageChecksum;
 
    if (!config.fElement->IsMappable()) {
       nBytesPacked = config.fElement->GetPackedSize(config.fPage->GetNElements());
@@ -1114,10 +1238,10 @@ ROOT::Internal::RPageStorage::RSealedPage ROOT::Internal::RPageSink::SealPage(co
    return sealedPage;
 }
 
-ROOT::Internal::RPageStorage::RSealedPage
+ROOT::Internal::RSealedPage
 ROOT::Internal::RPageSink::SealPage(const ROOT::Internal::RPage &page, const RColumnElementBase &element)
 {
-   const auto nBytes = page.GetNBytes() + GetWriteOptions().GetEnablePageChecksums() * kNBytesPageChecksum;
+   const auto nBytes = page.GetNBytes() + GetWriteOptions().GetEnablePageChecksums() * RSealedPage::kNBytesPageChecksum;
    if (fSealPageBuffer.size() < nBytes)
       fSealPageBuffer.resize(nBytes);
 
@@ -1132,6 +1256,70 @@ ROOT::Internal::RPageSink::SealPage(const ROOT::Internal::RPage &page, const RCo
    return SealPage(config);
 }
 
+void ROOT::Internal::RPageSink::Init(RNTupleModel &model)
+{
+   InitImpl(model);
+
+   ROOT::Internal::RNTupleModelChangeset initialChangeset{model};
+
+   auto &fieldZero = ROOT::Internal::GetFieldZeroOfModel(model);
+   initialChangeset.fAddedFields.reserve(fieldZero.GetMutableSubfields().size());
+   for (auto f : fieldZero.GetMutableSubfields())
+      initialChangeset.fAddedFields.emplace_back(f);
+
+   auto &projectedFields = ROOT::Internal::GetProjectedFieldsOfModel(model);
+   projectedFields.GetFieldZero().SetOnDiskId(0);
+   initialChangeset.fAddedProjectedFields.reserve(projectedFields.GetFieldZero().GetMutableSubfields().size());
+   for (auto f : projectedFields.GetFieldZero().GetMutableSubfields())
+      initialChangeset.fAddedProjectedFields.emplace_back(f);
+
+   UpdateSchema(initialChangeset, 0U);
+
+   CommitHeader();
+}
+
+void ROOT::Internal::RPageSink::UpdateSchema(const ROOT::Internal::RNTupleModelChangeset &changeset,
+                                             ROOT::NTupleSize_t firstEntry)
+{
+   if (fIsInitialized) {
+      for (const auto &field : changeset.fAddedFields) {
+         if (field->GetStructure() == ENTupleStructure::kStreamer) {
+            throw ROOT::RException(R__FAIL("a Model cannot be extended with Streamer fields"));
+         }
+      }
+   }
+   R__ASSERT(firstEntry >= GetNCommittedEntries());
+
+   BeginSchemaUpdate(changeset);
+
+   for (auto f : changeset.fAddedFields) {
+      // ConnectPageSink issues in turn calls to `NewColumn()/CommitColumn()`
+      ROOT::Internal::CallConnectPageSinkOnField(*f, *this, firstEntry);
+      for (auto &descendant : *f)
+         ROOT::Internal::CallConnectPageSinkOnField(descendant, *this, firstEntry);
+   }
+
+   auto addProjectedField = [&](ROOT::RFieldBase &f) {
+      auto fieldBuilder = NewField();
+      f.SetOnDiskId(fieldBuilder.GetFieldId());
+      FillDescriptorFromField(f, fieldBuilder);
+
+      const auto sourceFieldId =
+         ROOT::Internal::GetProjectedFieldsOfModel(changeset.fModel).GetSourceField(&f)->GetOnDiskId();
+
+      CommitProjectedField(sourceFieldId, fieldBuilder.MoveDescriptor().Unwrap());
+   };
+   for (auto f : changeset.fAddedProjectedFields) {
+      addProjectedField(*f);
+      for (auto &descendant : *f)
+         addProjectedField(descendant);
+   }
+
+   CommitSchemaUpdate(changeset);
+
+   fIsInitialized = true;
+}
+
 ROOT::Internal::RNTupleLink ROOT::Internal::RPageSink::CommitDataset()
 {
    for (const auto &cb : fOnDatasetCommitCallbacks)
@@ -1139,14 +1327,14 @@ ROOT::Internal::RNTupleLink ROOT::Internal::RPageSink::CommitDataset()
    return CommitDatasetImpl();
 }
 
-ROOT::Internal::RPage ROOT::Internal::RPageSink::ReservePage(ColumnHandle_t columnHandle, std::size_t nElements)
+ROOT::Internal::RPage ROOT::Internal::RPageSink::ReservePage(RWriteColumn &column, std::size_t nElements)
 {
    R__ASSERT(nElements > 0);
-   const auto elementSize = columnHandle.fColumn->GetElement()->GetSize();
+   const auto elementSize = column.GetElement()->GetSize();
    const auto nBytes = elementSize * nElements;
-   if (!fWritePageMemoryManager.TryUpdate(*columnHandle.fColumn, nBytes))
+   if (!fWritePageMemoryManager.TryUpdate(column, nBytes))
       return ROOT::Internal::RPage();
-   return fPageAllocator->NewPage(elementSize, nElements);
+   return fPageAllocator.NewPage(elementSize, nElements);
 }
 
 //------------------------------------------------------------------------------
@@ -1190,38 +1378,9 @@ ROOT::Internal::RPagePersistentSink::RPagePersistentSink(std::string_view name,
 
 ROOT::Internal::RPagePersistentSink::~RPagePersistentSink() {}
 
-ROOT::Internal::RPageStorage::ColumnHandle_t
-ROOT::Internal::RPagePersistentSink::AddColumn(ROOT::DescriptorId_t fieldId, RColumn &column)
+void ROOT::Internal::RPagePersistentSink::BeginSchemaUpdate(const ROOT::Internal::RNTupleModelChangeset &changeset)
 {
-   auto columnId = fDescriptorBuilder.GetDescriptor().GetNPhysicalColumns();
-   RColumnDescriptorBuilder columnBuilder;
-   columnBuilder.LogicalColumnId(columnId)
-      .PhysicalColumnId(columnId)
-      .FieldId(fieldId)
-      .BitsOnStorage(column.GetBitsOnStorage())
-      .ValueRange(column.GetValueRange())
-      .Type(column.GetType())
-      .Index(column.GetIndex())
-      .RepresentationIndex(column.GetRepresentationIndex())
-      .FirstElementIndex(column.GetFirstElementIndex());
-   // For late model extension, we assume that the primary column representation is the active one for the
-   // deferred range. All other representations are suppressed.
-   if (column.GetFirstElementIndex() > 0 && column.GetRepresentationIndex() > 0)
-      columnBuilder.SetSuppressedDeferred();
-   fDescriptorBuilder.AddColumn(columnBuilder.MoveDescriptor().Unwrap());
-   return ColumnHandle_t{columnId, &column};
-}
-
-void ROOT::Internal::RPagePersistentSink::UpdateSchema(const ROOT::Internal::RNTupleModelChangeset &changeset,
-                                                       ROOT::NTupleSize_t firstEntry)
-{
-   if (fIsInitialized) {
-      for (const auto &field : changeset.fAddedFields) {
-         if (field->GetStructure() == ENTupleStructure::kStreamer) {
-            throw ROOT::RException(R__FAIL("a Model cannot be extended with Streamer fields"));
-         }
-      }
-   }
+   assert(fNPhysicalColumnsInSchemaUpdate == 0);
 
    const auto &descriptor = fDescriptorBuilder.GetDescriptor();
 
@@ -1242,54 +1401,70 @@ void ROOT::Internal::RPagePersistentSink::UpdateSchema(const ROOT::Internal::RNT
       }
       fDescriptorBuilder.ShiftAliasColumns(nNewPhysicalColumns);
    }
+}
 
-   auto addField = [&](ROOT::RFieldBase &f) {
-      auto fieldId = descriptor.GetNFields();
-      fDescriptorBuilder.AddField(f, fieldId);
-      fDescriptorBuilder.AddFieldLink(f.GetParent()->GetOnDiskId(), fieldId);
-      f.SetOnDiskId(fieldId);
-      ROOT::Internal::CallConnectPageSinkOnField(f, *this, firstEntry); // issues in turn calls to `AddColumn()`
-   };
-   auto addProjectedField = [&](ROOT::RFieldBase &f) {
-      auto fieldId = descriptor.GetNFields();
-      auto sourceFieldId =
-         ROOT::Internal::GetProjectedFieldsOfModel(changeset.fModel).GetSourceField(&f)->GetOnDiskId();
-      fDescriptorBuilder.AddField(f, fieldId);
-      fDescriptorBuilder.AddFieldLink(f.GetParent()->GetOnDiskId(), fieldId);
-      fDescriptorBuilder.AddFieldProjection(sourceFieldId, fieldId);
-      f.SetOnDiskId(fieldId);
-      for (const auto &source : descriptor.GetColumnIterable(sourceFieldId)) {
-         auto targetId = descriptor.GetNLogicalColumns();
-         RColumnDescriptorBuilder columnBuilder;
-         columnBuilder.LogicalColumnId(targetId)
-            .PhysicalColumnId(source.GetLogicalId())
-            .FieldId(fieldId)
-            .BitsOnStorage(source.GetBitsOnStorage())
-            .ValueRange(source.GetValueRange())
-            .Type(source.GetType())
-            .Index(source.GetIndex())
-            .RepresentationIndex(source.GetRepresentationIndex());
-         fDescriptorBuilder.AddColumn(columnBuilder.MoveDescriptor().Unwrap());
-      }
-   };
+ROOT::Internal::RFieldDescriptorBuilder ROOT::Internal::RPagePersistentSink::NewField()
+{
+   RFieldDescriptorBuilder fieldBuilder(fDescriptorBuilder.GetStringPool());
+   fieldBuilder.FieldId(fDescriptorBuilder.GetDescriptor().GetNFields());
+   return fieldBuilder;
+}
 
-   R__ASSERT(firstEntry >= fPrevClusterNEntries);
-   const auto nColumnsBeforeUpdate = descriptor.GetNPhysicalColumns();
-   for (auto f : changeset.fAddedFields) {
-      addField(*f);
-      for (auto &descendant : *f)
-         addField(descendant);
+void ROOT::Internal::RPagePersistentSink::CommitField(RFieldDescriptor fieldDesc)
+{
+   const auto fieldId = fieldDesc.GetId();
+   const auto parentId = fieldDesc.GetParentId();
+   fDescriptorBuilder.AddField(std::move(fieldDesc));
+   fDescriptorBuilder.AddFieldLink(parentId, fieldId);
+}
+
+void ROOT::Internal::RPagePersistentSink::CommitProjectedField(DescriptorId_t sourceFieldId, RFieldDescriptor fieldDesc)
+{
+   const auto fieldId = fieldDesc.GetId();
+   const auto parentId = fieldDesc.GetParentId();
+
+   fDescriptorBuilder.AddField(std::move(fieldDesc));
+   fDescriptorBuilder.AddFieldLink(parentId, fieldId);
+   fDescriptorBuilder.AddFieldProjection(sourceFieldId, fieldId);
+
+   const auto &desc = fDescriptorBuilder.GetDescriptor();
+   for (const auto &source : desc.GetColumnIterable(sourceFieldId)) {
+      const auto targetId = desc.GetNLogicalColumns();
+      RColumnDescriptorBuilder columnBuilder;
+      columnBuilder.LogicalColumnId(targetId)
+         .PhysicalColumnId(source.GetLogicalId())
+         .FieldId(fieldId)
+         .BitsOnStorage(source.GetBitsOnStorage())
+         .ValueRange(source.GetValueRange())
+         .Type(source.GetType())
+         .Index(source.GetIndex())
+         .RepresentationIndex(source.GetRepresentationIndex());
+      fDescriptorBuilder.AddColumn(columnBuilder.MoveDescriptor().Unwrap());
    }
-   for (auto f : changeset.fAddedProjectedFields) {
-      addProjectedField(*f);
-      for (auto &descendant : *f)
-         addProjectedField(descendant);
-   }
+}
+
+ROOT::Internal::RColumnDescriptorBuilder ROOT::Internal::RPagePersistentSink::NewColumn()
+{
+   const auto columnId = fDescriptorBuilder.GetDescriptor().GetNPhysicalColumns();
+   RColumnDescriptorBuilder columnBuilder;
+   columnBuilder.LogicalColumnId(columnId).PhysicalColumnId(columnId);
+   return columnBuilder;
+}
+
+void ROOT::Internal::RPagePersistentSink::CommitColumn(RColumnDescriptor columnDesc)
+{
+   fDescriptorBuilder.AddColumn(std::move(columnDesc));
+   fNPhysicalColumnsInSchemaUpdate++;
+}
+
+void ROOT::Internal::RPagePersistentSink::CommitSchemaUpdate(const ROOT::Internal::RNTupleModelChangeset &)
+{
+   const auto &descriptor = fDescriptorBuilder.GetDescriptor();
 
    const auto nColumns = descriptor.GetNPhysicalColumns();
-   fOpenColumnRanges.reserve(fOpenColumnRanges.size() + (nColumns - nColumnsBeforeUpdate));
-   fOpenPageRanges.reserve(fOpenPageRanges.size() + (nColumns - nColumnsBeforeUpdate));
-   for (ROOT::DescriptorId_t i = nColumnsBeforeUpdate; i < nColumns; ++i) {
+   fOpenColumnRanges.reserve(fOpenColumnRanges.size() + fNPhysicalColumnsInSchemaUpdate);
+   fOpenPageRanges.reserve(fOpenPageRanges.size() + fNPhysicalColumnsInSchemaUpdate);
+   for (ROOT::DescriptorId_t i = nColumns - fNPhysicalColumnsInSchemaUpdate; i < nColumns; ++i) {
       ROOT::RClusterDescriptor::RColumnRange columnRange;
       columnRange.SetPhysicalColumnId(i);
       // We set the first element index in the current cluster to the first element that is part of a materialized page
@@ -1308,6 +1483,8 @@ void ROOT::Internal::RPagePersistentSink::UpdateSchema(const ROOT::Internal::RNT
    // header was already serialized, this has to be done manually as it is required for page list serialization.
    if (fSerializationContext.GetHeaderSize() > 0)
       fSerializationContext.MapSchema(descriptor, /*forHeaderExtension=*/true);
+
+   fNPhysicalColumnsInSchemaUpdate = 0;
 }
 
 void ROOT::Internal::RPagePersistentSink::UpdateExtraTypeInfo(const ROOT::RExtraTypeInfoDescriptor &extraTypeInfo)
@@ -1320,29 +1497,23 @@ void ROOT::Internal::RPagePersistentSink::UpdateExtraTypeInfo(const ROOT::RExtra
 
 void ROOT::Internal::RPagePersistentSink::InitImpl(ROOT::RNTupleModel &model)
 {
-   fDescriptorBuilder.SetNTuple(fNTupleName, model.GetDescription());
+   fDescriptorBuilder.SetNTuple(GetNTupleName(), model.GetDescription());
    fDescriptorBuilder.SetVersionForWriting();
-   const auto &descriptor = fDescriptorBuilder.GetDescriptor();
 
    auto &fieldZero = ROOT::Internal::GetFieldZeroOfModel(model);
-   fDescriptorBuilder.AddField(fieldZero, 0);
    fieldZero.SetOnDiskId(0);
-   auto &projectedFields = ROOT::Internal::GetProjectedFieldsOfModel(model);
-   projectedFields.GetFieldZero().SetOnDiskId(0);
+   fDescriptorBuilder.AddField(fieldZero, 0);
+   ROOT::Internal::GetProjectedFieldsOfModel(model).GetFieldZero().SetOnDiskId(0);
+}
 
-   ROOT::Internal::RNTupleModelChangeset initialChangeset{model};
-   initialChangeset.fAddedFields.reserve(fieldZero.GetMutableSubfields().size());
-   for (auto f : fieldZero.GetMutableSubfields())
-      initialChangeset.fAddedFields.emplace_back(f);
-   initialChangeset.fAddedProjectedFields.reserve(projectedFields.GetFieldZero().GetMutableSubfields().size());
-   for (auto f : projectedFields.GetFieldZero().GetMutableSubfields())
-      initialChangeset.fAddedProjectedFields.emplace_back(f);
-   UpdateSchema(initialChangeset, 0U);
+void ROOT::Internal::RPagePersistentSink::CommitHeader()
+{
+   const auto &descriptor = fDescriptorBuilder.GetDescriptor();
 
    fSerializationContext = RNTupleSerializer::SerializeHeader(nullptr, descriptor).Unwrap();
    auto buffer = MakeUninitArray<unsigned char>(fSerializationContext.GetHeaderSize());
    fSerializationContext = RNTupleSerializer::SerializeHeader(buffer.get(), descriptor).Unwrap();
-   InitImpl(buffer.get(), fSerializationContext.GetHeaderSize());
+   CommitHeaderImpl(buffer.get(), fSerializationContext.GetHeaderSize());
 
    fDescriptorBuilder.BeginHeaderExtension();
 }
@@ -1408,7 +1579,7 @@ ROOT::Internal::RPagePersistentSink::InitFromDescriptor(const ROOT::RNTupleDescr
    fSerializationContext = RNTupleSerializer::SerializeHeader(nullptr, descriptor).Unwrap();
    auto buffer = MakeUninitArray<unsigned char>(fSerializationContext.GetHeaderSize());
    fSerializationContext = RNTupleSerializer::SerializeHeader(buffer.get(), descriptor).Unwrap();
-   InitImpl(buffer.get(), fSerializationContext.GetHeaderSize());
+   CommitHeaderImpl(buffer.get(), fSerializationContext.GetHeaderSize());
 
    fDescriptorBuilder.BeginHeaderExtension();
 
@@ -1524,32 +1695,32 @@ void ROOT::Internal::RPagePersistentSink::AddAliasColumn(const ROOT::RNTupleDesc
    fDescriptorBuilder.EnsureValidDescriptor().ThrowOnError();
 }
 
-void ROOT::Internal::RPagePersistentSink::CommitSuppressedColumn(ColumnHandle_t columnHandle)
+void ROOT::Internal::RPagePersistentSink::CommitSuppressedColumn(DescriptorId_t physicalColumnId)
 {
-   fOpenColumnRanges.at(columnHandle.fPhysicalId).SetIsSuppressed(true);
+   fOpenColumnRanges.at(physicalColumnId).SetIsSuppressed(true);
 }
 
-void ROOT::Internal::RPagePersistentSink::CommitPage(ColumnHandle_t columnHandle, const ROOT::Internal::RPage &page)
+void ROOT::Internal::RPagePersistentSink::CommitPage(DescriptorId_t physicalColumnId, const RColumnElementBase &elem,
+                                                     const ROOT::Internal::RPage &page)
 {
-   fOpenColumnRanges.at(columnHandle.fPhysicalId).IncrementNElements(page.GetNElements());
+   fOpenColumnRanges.at(physicalColumnId).IncrementNElements(page.GetNElements());
 
-   auto element = columnHandle.fColumn->GetElement();
-   RPageStorage::RSealedPage sealedPage;
+   RSealedPage sealedPage;
    {
       RNTupleAtomicTimer timer(fCounters->fTimeWallZip, fCounters->fTimeCpuZip);
-      sealedPage = SealPage(page, *element);
+      sealedPage = SealPage(page, elem);
    }
    fCounters->fSzZip.Add(page.GetNBytes());
 
    ROOT::RClusterDescriptor::RPageInfo pageInfo;
    pageInfo.SetNElements(page.GetNElements());
-   pageInfo.SetLocator(CommitSealedPageImpl(columnHandle.fPhysicalId, sealedPage));
+   pageInfo.SetLocator(CommitSealedPageImpl(physicalColumnId, sealedPage));
    pageInfo.SetHasChecksum(GetWriteOptions().GetEnablePageChecksums());
-   fOpenPageRanges.at(columnHandle.fPhysicalId).GetPageInfos().emplace_back(pageInfo);
+   fOpenPageRanges.at(physicalColumnId).GetPageInfos().emplace_back(pageInfo);
 }
 
 void ROOT::Internal::RPagePersistentSink::CommitSealedPage(ROOT::DescriptorId_t physicalColumnId,
-                                                           const RPageStorage::RSealedPage &sealedPage)
+                                                           const RSealedPage &sealedPage)
 {
    fOpenColumnRanges.at(physicalColumnId).IncrementNElements(sealedPage.GetNElements());
 
@@ -1561,7 +1732,7 @@ void ROOT::Internal::RPagePersistentSink::CommitSealedPage(ROOT::DescriptorId_t 
 }
 
 std::vector<ROOT::RNTupleLocator>
-ROOT::Internal::RPagePersistentSink::CommitSealedPageVImpl(std::span<RPageStorage::RSealedPageGroup> ranges,
+ROOT::Internal::RPagePersistentSink::CommitSealedPageVImpl(std::span<RSealedPageGroup> ranges,
                                                            const std::vector<bool> &mask)
 {
    std::vector<ROOT::RNTupleLocator> locators;
@@ -1577,7 +1748,7 @@ ROOT::Internal::RPagePersistentSink::CommitSealedPageVImpl(std::span<RPageStorag
    return locators;
 }
 
-void ROOT::Internal::RPagePersistentSink::CommitSealedPageV(std::span<RPageStorage::RSealedPageGroup> ranges)
+void ROOT::Internal::RPagePersistentSink::CommitSealedPageV(std::span<RSealedPageGroup> ranges)
 {
    /// Used in the `originalPages` map
    struct RSealedPageLink {
@@ -1597,7 +1768,7 @@ void ROOT::Internal::RPagePersistentSink::CommitSealedPageV(std::span<RPageStora
       locatorIndexes.reserve(locatorIndexes.size() + rangeSize);
 
       for (auto sealedPageIt = range.fFirst; sealedPageIt != range.fLast; ++sealedPageIt) {
-         if (!fFeatures.fCanMergePages || !fOptions->GetEnableSamePageMerging()) {
+         if (!fFeatures.fCanMergePages || !GetWriteOptions().GetEnableSamePageMerging()) {
             mask.emplace_back(true);
             locatorIndexes.emplace_back(iLocator++);
             continue;
@@ -1680,11 +1851,12 @@ void ROOT::Internal::RPagePersistentSink::CommitStagedClusters(std::span<RStaged
 {
    for (const auto &cluster : clusters) {
       RClusterDescriptorBuilder clusterBuilder;
-      clusterBuilder.ClusterId(fDescriptorBuilder.GetDescriptor().GetNActiveClusters())
+      clusterBuilder.ClusterId(fPrevGroupNClusters + fDescriptorBuilder.GetDescriptor().GetNActiveClusters())
          .FirstEntryIndex(fPrevClusterNEntries)
          .NEntries(cluster.fNEntries);
       for (const auto &columnInfo : cluster.fColumnInfos) {
          const auto colId = columnInfo.fPageRange.GetPhysicalColumnId();
+         fNPagesInGroup += columnInfo.fPageRange.GetPageInfos().size();
          if (columnInfo.fIsSuppressed) {
             assert(columnInfo.fPageRange.GetPageInfos().empty());
             clusterBuilder.MarkSuppressedColumnRange(colId);
@@ -1710,6 +1882,10 @@ void ROOT::Internal::RPagePersistentSink::CommitStagedClusters(std::span<RStaged
 
       fDescriptorBuilder.AddCluster(clusterBuilder.MoveDescriptor().Unwrap());
       fPrevClusterNEntries += cluster.fNEntries;
+      const auto &writeOpts = GetWriteOptions();
+      if (fNPagesInGroup > writeOpts.GetClusterGroupPageThreshold() && writeOpts.GetClusterGroupPageThreshold() > 0) {
+         CommitClusterGroup();
+      }
    }
 }
 
@@ -1718,10 +1894,15 @@ void ROOT::Internal::RPagePersistentSink::CommitClusterGroup()
    const auto &descriptor = fDescriptorBuilder.GetDescriptor();
 
    const auto nClusters = descriptor.GetNActiveClusters();
+   if (nClusters == 0) {
+      assert(fNPagesInGroup == 0);
+      return;
+   }
+
    std::vector<ROOT::DescriptorId_t> physClusterIDs;
    physClusterIDs.reserve(nClusters);
-   for (auto i = fNextClusterInGroup; i < nClusters; ++i) {
-      physClusterIDs.emplace_back(fSerializationContext.MapClusterId(i));
+   for (ROOT::NTupleSize_t i = 0; i < nClusters; ++i) {
+      physClusterIDs.emplace_back(fSerializationContext.MapClusterId(fPrevGroupNClusters + i));
    }
 
    auto szPageList =
@@ -1733,26 +1914,24 @@ void ROOT::Internal::RPagePersistentSink::CommitClusterGroup()
    const auto locator = CommitClusterGroupImpl(bufPageList.get(), szPageList);
    RClusterGroupDescriptorBuilder cgBuilder;
    cgBuilder.ClusterGroupId(clusterGroupId).PageListLocator(locator).PageListLength(szPageList);
-   if (fNextClusterInGroup == nClusters) {
-      cgBuilder.MinEntry(0).EntrySpan(0).NClusters(0);
-   } else {
-      const auto &firstClusterDesc = descriptor.GetClusterDescriptor(fNextClusterInGroup);
-      const auto &lastClusterDesc = descriptor.GetClusterDescriptor(nClusters - 1);
-      cgBuilder.MinEntry(firstClusterDesc.GetFirstEntryIndex())
-         .EntrySpan(lastClusterDesc.GetFirstEntryIndex() + lastClusterDesc.GetNEntries() -
-                    firstClusterDesc.GetFirstEntryIndex())
-         .NClusters(nClusters - fNextClusterInGroup);
-   }
+   const auto &firstClusterDesc = descriptor.GetClusterDescriptor(fPrevGroupNClusters);
+   const auto &lastClusterDesc = descriptor.GetClusterDescriptor(fPrevGroupNClusters + nClusters - 1);
+   cgBuilder.MinEntry(firstClusterDesc.GetFirstEntryIndex())
+      .EntrySpan(lastClusterDesc.GetFirstEntryIndex() + lastClusterDesc.GetNEntries() -
+                 firstClusterDesc.GetFirstEntryIndex())
+      .NClusters(nClusters);
    std::vector<ROOT::DescriptorId_t> clusterIds;
    clusterIds.reserve(nClusters);
-   for (auto i = fNextClusterInGroup; i < nClusters; ++i) {
-      clusterIds.emplace_back(i);
+   for (ROOT::NTupleSize_t i = 0; i < nClusters; ++i) {
+      clusterIds.emplace_back(fPrevGroupNClusters + i);
    }
    cgBuilder.AddSortedClusters(clusterIds);
    fDescriptorBuilder.AddClusterGroup(cgBuilder.MoveDescriptor().Unwrap());
    fSerializationContext.MapClusterGroupId(clusterGroupId);
+   fDescriptorBuilder.GetDescriptor().DropClusterGroupDetails(clusterGroupId);
 
-   fNextClusterInGroup = nClusters;
+   fPrevGroupNClusters += nClusters;
+   fNPagesInGroup = 0;
 }
 
 void ROOT::Internal::RPagePersistentSink::CommitAttributeSet(std::string_view attrSetName,

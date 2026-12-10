@@ -19,68 +19,75 @@ else ()
   endif()
 endif()
 
+set(ROOTEVE_HEADERS
+  ROOT/REveBox.hxx
+  ROOT/REveBoxSet.hxx
+  ROOT/REveCalo.hxx
+  ROOT/REveCaloData.hxx
+  ROOT/REveCamera.hxx
+  ROOT/REveChunkManager.hxx
+  ROOT/REveClient.hxx
+  ROOT/REveCompound.hxx
+  ROOT/REveDataCollection.hxx
+  ROOT/REveDataProxyBuilderBase.hxx
+  ROOT/REveDataSimpleProxyBuilder.hxx
+  ROOT/REveDataSimpleProxyBuilderTemplate.hxx
+  ROOT/REveDataTable.hxx
+  ROOT/REveDigitSet.hxx
+  ROOT/REveElement.hxx
+  ROOT/REveEllipsoid.hxx
+  ROOT/REveFrameBox.hxx
+  ROOT/REveGeoOverlaps.hxx
+  ROOT/REveGeoPolyShape.hxx
+  ROOT/REveGeoShape.hxx
+  ROOT/REveGeoShapeExtract.hxx
+  ROOT/REveGeoTopNode.hxx
+  ROOT/REveGluTess.hxx
+  ROOT/REveJetCone.hxx
+  ROOT/REveJson.hxx
+  ROOT/REveLine.hxx
+  ROOT/REveLogo.hxx
+  ROOT/REveManager.hxx
+  ROOT/REvePathMark.hxx
+  ROOT/REvePointSet.hxx
+  ROOT/REvePolygonSetProjected.hxx
+  ROOT/REveProjectionAxis.hxx
+  ROOT/REveProjectionBases.hxx
+  ROOT/REveProjectionManager.hxx
+  ROOT/REveProjections.hxx
+  ROOT/REveRGBAPalette.hxx
+  ROOT/REveRenderData.hxx
+  ROOT/REveSMorph.hxx
+  ROOT/REveScalableStraightLineSet.hxx
+  ROOT/REveScene.hxx
+  ROOT/REveSceneInfo.hxx
+  ROOT/REveSecondarySelectable.hxx
+  ROOT/REveSelection.hxx
+  ROOT/REveShape.hxx
+  ROOT/REveStraightLineSet.hxx
+  ROOT/REveSystem.hxx
+  ROOT/REveTableInfo.hxx
+  ROOT/REveTableProxyBuilder.hxx
+  ROOT/REveText.hxx
+  ROOT/REveTrack.hxx
+  ROOT/REveTrackProjected.hxx
+  ROOT/REveTrackPropagator.hxx
+  ROOT/REveTrackSet.hxx
+  ROOT/REveTrans.hxx
+  ROOT/REveTreeTools.hxx
+  ROOT/REveTypes.hxx
+  ROOT/REveUtil.hxx
+  ROOT/REveVSD.hxx
+  ROOT/REveVSDStructs.hxx
+  ROOT/REveVector.hxx
+  ROOT/REveViewContext.hxx
+  ROOT/REveViewer.hxx
+  ROOT/REveZLinesData.hxx
+)
+
 ROOT_STANDARD_LIBRARY_PACKAGE(ROOTEve
   HEADERS
-    ROOT/REveChunkManager.hxx
-    ROOT/REveClient.hxx
-    ROOT/REveCompound.hxx
-    ROOT/REveBox.hxx
-    ROOT/REveBoxSet.hxx
-    ROOT/REveCaloData.hxx
-    ROOT/REveCalo.hxx
-    ROOT/REveDataCollection.hxx
-    ROOT/REveDataProxyBuilderBase.hxx
-    ROOT/REveDataSimpleProxyBuilder.hxx
-    ROOT/REveDataSimpleProxyBuilderTemplate.hxx
-    ROOT/REveDataTable.hxx
-    ROOT/REveDigitSet.hxx
-    ROOT/REveElement.hxx
-    ROOT/REveFrameBox.hxx
-    ROOT/REveGeoPolyShape.hxx
-    ROOT/REveGeoShapeExtract.hxx
-    ROOT/REveGeoShape.hxx
-    ROOT/REveGeoOverlaps.hxx
-    ROOT/REveGeoTopNode.hxx
-    ROOT/REveGluTess.hxx
-    ROOT/REveJetCone.hxx
-    ROOT/REveEllipsoid.hxx
-    ROOT/REveLine.hxx
-    ROOT/REveLogo.hxx
-    ROOT/REveManager.hxx
-    ROOT/REvePathMark.hxx
-    ROOT/REvePointSet.hxx
-    ROOT/REvePolygonSetProjected.hxx
-    ROOT/REveProjectionAxis.hxx
-    ROOT/REveProjectionBases.hxx
-    ROOT/REveProjectionManager.hxx
-    ROOT/REveProjections.hxx
-    ROOT/REveRenderData.hxx
-    ROOT/REveRGBAPalette.hxx
-    ROOT/REveScalableStraightLineSet.hxx
-    ROOT/REveScene.hxx
-    ROOT/REveSceneInfo.hxx
-    ROOT/REveSecondarySelectable.hxx
-    ROOT/REveSelection.hxx
-    ROOT/REveShape.hxx
-    ROOT/REveSMorph.hxx
-    ROOT/REveStraightLineSet.hxx
-    ROOT/REveSystem.hxx
-    ROOT/REveTableInfo.hxx
-    ROOT/REveTableProxyBuilder.hxx
-    ROOT/REveText.hxx
-    ROOT/REveTrack.hxx
-    ROOT/REveTrackProjected.hxx
-    ROOT/REveTrackPropagator.hxx
-    ROOT/REveTrans.hxx
-    ROOT/REveTreeTools.hxx
-    ROOT/REveTypes.hxx
-    ROOT/REveUtil.hxx
-    ROOT/REveVector.hxx
-    ROOT/REveViewer.hxx
-    ROOT/REveCamera.hxx
-    ROOT/REveViewContext.hxx
-    ROOT/REveVSD.hxx
-    ROOT/REveVSDStructs.hxx
+    ${ROOTEVE_HEADERS}
   SOURCES
     src/REveAssetDir.cxx
     src/REveChunkManager.cxx
@@ -103,6 +110,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(ROOTEve
     src/REveGeoTopNode.cxx
     src/REveGluTess.cxx
     src/REveJetCone.cxx
+    src/REveJson.cxx
     src/REveEllipsoid.cxx
     src/REveLine.cxx
     src/REveLogo.cxx
@@ -130,6 +138,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(ROOTEve
     src/REveTrack.cxx
     src/REveTrackProjected.cxx
     src/REveTrackPropagator.cxx
+    src/REveTrackSet.cxx
     src/REveTrans.cxx
     src/REveTreeTools.cxx
     src/REveTypes.cxx
@@ -139,6 +148,7 @@ ROOT_STANDARD_LIBRARY_PACKAGE(ROOTEve
     src/REveCamera.cxx
     src/REveVSD.cxx
     src/REveVSDStructs.cxx
+    src/REveZLinesData.cxx
   DEPENDENCIES
     Core
     Geom
@@ -154,7 +164,25 @@ ROOT_STANDARD_LIBRARY_PACKAGE(ROOTEve
   ${EXTRA_DICT_OPTS}
 )
 
-target_link_libraries(ROOTEve PUBLIC nlohmann_json::nlohmann_json)
+set(RELATIVE_INC_HEADERS ${ROOTEVE_HEADERS})
+list(TRANSFORM RELATIVE_INC_HEADERS PREPEND inc/)
+target_sources(ROOTEve
+  PRIVATE
+    FILE_SET private_header_files
+    TYPE HEADERS
+    BASE_DIRS inc/
+    FILES
+    ${RELATIVE_INC_HEADERS}
+    inc/LinkDef.h
+  )
+
+# REveJson writes floats and doubles with std::to_chars where the standard
+# library has it for them: GCC 11 and later, libc++ for macOS 13.3 and later.
+CHECK_CXX_SOURCE_COMPILES("#include <charconv>
+int main() { char buf[32]; std::to_chars(buf, buf + 32, 1.5f); std::to_chars(buf, buf + 32, 1.5); return 0; }" found_float_to_chars)
+if(found_float_to_chars)
+  target_compile_definitions(ROOTEve PRIVATE R__REVE_HAS_FLOAT_TO_CHARS)
+endif()
 
 if (APPLE AND NOT builtin_glu)
   set_source_files_properties(src/REveGluTess.cxx PROPERTIES COMPILE_DEFINITIONS "GL_SILENCE_DEPRECATION")

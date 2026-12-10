@@ -93,9 +93,6 @@ if(MSVC AND NOT win_broken_tests)
   list(APPEND dataframe_veto analysis/dataframe/df037_TTreeEventMatching.py)
   # The RooFit SBI tutorials fail on Windows for unknown reasons
   list(APPEND roofit_veto roofit/roofit/rf617_simulation_based_inference_multidimensional.py)
-  # Fails on Windows x86 with IncrementalExecutor::executeFunction:
-  # symbol '__std_find_trivial_4@12' unresolved while linking [cling interface function]!
-  list(APPEND roofit_veto roofit/roofit/rf619_discrete_profiling.C)
   # The tmva100_DataPreparation.py fails on Windows with the following error:
   # CMake Error at C:/ROOT-CI/build/RootTestDriver.cmake:232 (message):
   #   error code: -529697949
@@ -137,7 +134,6 @@ if (NOT dataframe)
     list(APPEND dataframe_veto machine_learning/tmva*.C)
     list(APPEND dataframe_veto machine_learning/TMVA_SOFIE_RDataFrame*.C)
     list(APPEND dataframe_veto machine_learning/TMVA_SOFIE_RDataFrame*.py)
-    list(APPEND dataframe_veto machine_learning/TMVA_SOFIE_Inference.py)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_NumPy.py)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_TensorFlow.py)
     list(APPEND dataframe_veto machine_learning/ml_dataloader_PyTorch.py)
@@ -198,13 +194,6 @@ if(NOT roofit)
   set(roofit_veto roofit/roofit/*.C roofit/roofit/*.py
                   roofit/roostats/*.C roofit/roostats/*.py
                   roofit/histfactory/*.C roofit/histfactory/*.py)
-else()
-  if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT llvm13_broken_tests)
-    # The following tutorials are failing with this error:
-    # IncrementalExecutor::executeFunction: symbol '__std_find_trivial_4@12' unresolved while linking [cling interface function]!
-    # on Windows 32 bit and Visual Studio v17.8
-    list(APPEND roofit_veto roofit/roofit/rf614_binned_fit_problems.C)
-  endif()
 endif()
 
 if(NOT unuran)
@@ -222,10 +211,6 @@ endif()
 
 if(NOT unfold)
   list(APPEND xml_veto analysis/unfold/*.C)
-endif()
-
-if(NOT mpi)
-  set(mpi_veto io/testTMPIFile.C)
 endif()
 
 if(NOT xrootd)
@@ -369,44 +354,14 @@ else()
 
 
   if (NOT BLAS_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN_Application.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.C)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RSofieReader.C)
-  endif()
-  # The safetensors weight files used by this tutorial are little-endian only
-  if (CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Models.py)
   endif()
   # These SOFIE tutorials take the ONNX HiggsModel trained with PyTorch as input
   if (NOT ROOT_TORCH_FOUND OR NOT ROOT_ONNX_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.py)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Models.py)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_PyTorch_HiggsModel.py)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame_JIT.C)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RSofieReader.C)
     list(APPEND tmva_veto machine_learning/TMVA_SOFIE_RDataFrame.py)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_Inference.py)
-  endif()
-  #veto this tutorial since it is added directly
-  list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN_Parser.py)
-  # The GNN tutorials define their model with PyTorch and export it to ONNX
-  if (NOT ROOT_TORCH_FOUND OR NOT ROOT_ONNX_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN.py)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_GNN_Application.C)
-  endif()
-  if (NOT ROOT_ONNX_FOUND)
-    list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.C)
-  else()
-    #generate ONNX file needed for the tutorial
-    execute_process(
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tmva/sofie/test/generate_input_models.py
-              --no-references --outdir ${CMAKE_BINARY_DIR}/tutorials/machine_learning Linear_16
-      RESULT_VARIABLE _sofie_onnx_gen_status)
-    if (NOT _sofie_onnx_gen_status EQUAL 0)
-      message(WARNING "Could not generate Linear_16.onnx: the TMVA_SOFIE_ONNX.C tutorial will be disabled.")
-      list(APPEND tmva_veto machine_learning/TMVA_SOFIE_ONNX.C)
-    endif()
   endif()
 
 endif()
@@ -501,24 +456,7 @@ if(MSVC)
 endif()
 
 if(MSVC AND NOT llvm13_broken_tests)
-  list(APPEND extra_veto
-       math/exampleFunction.py
-       analysis/dataframe/df002_dataModel.C
-       analysis/dataframe/df016_vecOps.C
-       analysis/dataframe/df017_vecOpsHEP.C
-       analysis/dataframe/df002_dataModel.py
-       analysis/dataframe/df016_vecOps.py
-       analysis/dataframe/df017_vecOpsHEP.py
-       analysis/dataframe/df032_RDFFromNumpy.py
-       analysis/dataframe/df035_RDFFromPandas.py
-       analysis/unfold/testUnfold7c.C)
-  if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-    list(APPEND extra_veto
-         analysis/dataframe/df007_snapshot.C
-         visualisation/graphics/earth.C
-         visualisation/graphs/gr015_smooth.C
-         io/ntuple/ntpl001_staff.C)
-  endif()
+  list(APPEND extra_veto math/exampleFunction.py)
 endif()
 
 set(all_veto hsimple.C
@@ -569,15 +507,6 @@ list(LENGTH tutorials nTotal)
 list(REMOVE_ITEM tutorials ${tutorials_veto})
 list(LENGTH tutorials nAfterVeto)
 message(STATUS "${nAfterVeto}/${nTotal} C++ tutorials have been activated.")
-
-
-if(mpi)
-  set (temp_list ${tutorials})
-  list(FILTER tutorials INCLUDE REGEX "MPI")
-  set(mpi_tutorials ${tutorials})
-  set(tutorials ${temp_list})
-  list(REMOVE_ITEM tutorials ${mpi_tutorials})
-endif()
 
 #---Special return code------------------------------------------------
 set(returncode_1 math/fit/fit2a.C
@@ -649,8 +578,6 @@ set (machine_learning-pytorch-RegressionPyTorch-depends tutorial-machine_learnin
 set (machine_learning-pytorch-ApplicationRegressionPyTorch-depends tutorial-machine_learning-pytorch-RegressionPyTorch-py)
 set (machine_learning-TMVA_SOFIE_RDataFrame-depends tutorial-machine_learning-TMVA_SOFIE_PyTorch_HiggsModel-py)
 set (machine_learning-TMVA_SOFIE_RDataFrame_JIT-depends tutorial-machine_learning-TMVA_SOFIE_RDataFrame)
-set (machine_learning-TMVA_SOFIE_RSofieReader-depends tutorial-machine_learning-TMVA_SOFIE_RDataFrame_JIT)
-set (machine_learning-TMVA_SOFIE_Inference-depends tutorial-machine_learning-TMVA_SOFIE_RSofieReader)
 set (machine_learning-keras-RegressionKeras-depends tutorial-machine_learning-pytorch-RegressionPyTorch-py)
 set (machine_learning-keras-ClassificationKeras-depends tutorial-machine_learning-pytorch-ClassificationPyTorch-py)
 set (machine_learning-keras-ApplicationRegressionKeras-depends tutorial-machine_learning-keras-RegressionKeras-py)
@@ -671,13 +598,6 @@ set (multithreaded_all_cores
 set (multithreaded
      ${multithreaded_all_cores}
      analysis/parallel/mp_processSelector.C
-     machine_learning/TMVAMulticlass.C
-     machine_learning/TMVA_CNN_Classification.C
-     machine_learning/TMVA_Higgs_Classification.C
-     machine_learning/TMVA_RNN_Classification.C
-     machine_learning/TMVA_CNN_Classification.py
-     machine_learning/TMVA_Higgs_Classification.py
-     machine_learning/TMVA_RNN_Classification.py
      machine_learning/ml_dataloader_TensorFlow.py
      )
 file(GLOB multithreaded_all_cores RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} ${multithreaded_all_cores})
@@ -691,13 +611,6 @@ ROOT_ADD_TEST(tutorial-hsimple COMMAND ${ROOT_root_CMD} -b -n -q ${CMAKE_CURRENT
 if(geom)
   ROOT_ADD_TEST(tutorial-legacy-g3d-geometry COMMAND ${ROOT_root_CMD} -b -n -q ${CMAKE_CURRENT_SOURCE_DIR}/legacy/g3d/geometry.C
                 FAILREGEX "Error in" "error:" "warning: Failed to call" LABELS tutorial ENVIRONMENT ${TUTORIAL_ENV})
-endif()
-# define Python GNN parsing tutorial needed to run before
-if (ROOT_TORCH_FOUND AND ROOT_ONNX_FOUND)
-  ROOT_ADD_TEST(tutorial-machine_learning-TMVA_SOFIE_GNN_Parser COMMAND ${Python3_EXECUTABLE}
-  ${CMAKE_CURRENT_SOURCE_DIR}/machine_learning/TMVA_SOFIE_GNN_Parser.py
-  PASSRC 0 FAILREGEX "Error in" ": error:" LABELS tutorial ENVIRONMENT ${TUTORIAL_ENV})
-  set (machine_learning-TMVA_SOFIE_GNN_Application-depends tutorial-machine_learning-TMVA_SOFIE_GNN_Parser)
 endif()
 
 #---Loop over all tutorials and define the corresponding test---------
@@ -740,26 +653,6 @@ foreach(t ${tutorials})
   if(${t} IN_LIST multithreaded)
     set_tests_properties(tutorial-${tname} PROPERTIES PROCESSORS ${NProcessors})
   endif()
-endforeach()
-
-#---Loop over all MPI tutorials and define the corresponding test---------
-foreach(t ${mpi_tutorials})
-  list(FIND returncode_1 ${t} index)
-  if(index EQUAL -1)
-    set(rc 0)
-  else()
-    set(rc 255)
-  endif()
-  string(REPLACE ".C" "" tname ${t})
-  string(REPLACE "/" "-" tname ${tname})
-
-  ROOT_ADD_TEST(tutorial-${tname}
-    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 ${ROOT_root_CMD} -b -q ${CMAKE_CURRENT_SOURCE_DIR}/${t}${${tname}-aclic}
-                PASSRC ${rc} FAILREGEX "Error in <" ": error:" "segmentation violation" "FROM HESSE     STATUS=FAILED" "warning: Failed to call"
-                LABELS tutorial
-                DEPENDS tutorial-hsimple ${${tname}-depends}
-                ENVIRONMENT ${TUTORIAL_ENV}
-                TIMEOUT 1200) # 20m
 endforeach()
 
 #---Python tutorials-----------------------------------------------------
@@ -821,18 +714,6 @@ if(pyroot)
   # Disable tutorial showing connection to the HTCondor service at CERN
   list(APPEND pyveto analysis/dataframe/distrdf004_dask_lxbatch.py)
 
-  if(NOT tmva-pymva)
-    file(GLOB tmva_veto_py RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} machine_learning/keras/*.py)
-    list(APPEND pyveto ${tmva_veto_py})
-  endif()
-
-  if(NOT tmva-pymva)
-    file(GLOB tmva_veto_py RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} machine_learning/pytorch/*.py)
-    list(APPEND pyveto ${tmva_veto_py})
-  endif()
-  # disable PyTorch model file used by TMVA_CNN_Classification.C
-  list(APPEND pyveto machine_learning/PyTorch_Generate_CNN_Model.py)
-
   if(NOT geom)
     list(APPEND pyveto geom/geometry.py)
   endif()
@@ -861,8 +742,6 @@ if(pyroot)
   set(roofit-roofit-rf104_classfactory-depends tutorial-roofit-roofit-rf104_classfactory)
   set(roofit-roofit-rf512_wsfactory_oper-depends tutorial-roofit-roofit-rf512_wsfactory_oper)
   set(machine_learning-TMVA_Higgs_Classification-depends tutorial-machine_learning-TMVA_Higgs_Classification)
-  set(machine_learning-TMVA_CNN_Classification-depends tutorial-machine_learning-TMVA_CNN_Classification)
-  set(machine_learning-TMVA_RNN_Classification-depends tutorial-machine_learning-TMVA_RNN_Classification)
   set(roofit-roostats-CreateExampleFile-depends tutorial-roofit-roostats-CreateExampleFile)
 
   #----------------------------------------------------------------------
@@ -924,7 +803,6 @@ if(pyroot)
       machine_learning/ml_dataloader_PyTorch.py
       machine_learning/ml_dataloader_resampling.py
       machine_learning/ml_dataloader_Higgs_Classification.py
-      machine_learning/TMVA_SOFIE_Models.py
       machine_learning/TMVA_SOFIE_PyTorch_HiggsModel.py
   )
   file(GLOB requires_xgboost RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -942,9 +820,6 @@ if(pyroot)
   )
   file(GLOB requires_tensorflow RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
       machine_learning/ml_dataloader_TensorFlow.py
-      machine_learning/TMVA_CNN_Classification.py
-      machine_learning/TMVA_RNN_Classification.py
-      machine_learning/TMVA_Higgs_Classification.py
   )
 
   file(GLOB requires_matplotlib RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
