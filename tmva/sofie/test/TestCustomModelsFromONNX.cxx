@@ -646,6 +646,45 @@ TEST(ONNX, ArgMax_NegAxis_SelectLast)
    expectEqual(output, correct_output);
 }
 
+TEST(ONNX, ArgMin)
+{
+   // default attributes: axis=0, keepdims=1, select_last_index=0 (includes ties picking first index)
+   SofieReference ref = readReference("ArgMin");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<int64_t>, "ArgMin", ref.f32("input0"));
+
+   expectEqual(output, ref.i64("output0"));
+}
+
+TEST(ONNX, ArgMin_Axis1_NoKeepdims)
+{
+   SofieReference ref = readReference("ArgMin_Axis1_NoKeepdims");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<int64_t>, "ArgMin_Axis1_NoKeepdims", ref.f32("input0"));
+
+   expectEqual(output, ref.i64("output0"));
+}
+
+TEST(ONNX, ArgMin_Rank3_Axis1)
+{
+   // rank-3 reduction over the middle axis (both outer and inner sizes > 1)
+   SofieReference ref = readReference("ArgMin_Rank3_Axis1");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<int64_t>, "ArgMin_Rank3_Axis1", ref.f32("input0"));
+
+   expectEqual(output, ref.i64("output0"));
+}
+
+TEST(ONNX, ArgMin_NegAxis_SelectLast)
+{
+   // axis=-1 with ties: select_last_index=1 picks the last minimum
+   SofieReference ref = readReference("ArgMin_NegAxis_SelectLast");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<int64_t>, "ArgMin_NegAxis_SelectLast", ref.f32("input0"));
+
+   expectEqual(output, ref.i64("output0"));
+}
+
 TEST(ONNX, PRelu)
 {
    SofieReference ref = readReference("PRelu");
@@ -1864,6 +1903,15 @@ TEST(ONNX, Softplus)
       }
    }
 }
+
+TEST(ONNX, Mish)
+{
+   SofieReference ref = readReference("Mish");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<float>, "Mish", ref.f32("input0"));
+
+   expectNear(output, ref.f32("output0"), DEFAULT_TOLERANCE);
+}
 // tests of Einsum operator
 TEST(ONNX, Einsum_matmul)
 {
@@ -2387,6 +2435,25 @@ TEST(ONNX, RangeCleanName)
    ASSERT_INCLUDE_AND_RUN_SESSION_ARGS(std::vector<float>, "RangeCleanName", "\"\", 5", start, limit, delta);
 
    expectNear(output, correct_output, DEFAULT_TOLERANCE);
+}
+
+// A Gemm bias that is broadcast to the output is still scaled by beta.
+TEST(ONNX, GemmBroadcastBiasBeta)
+{
+   SofieReference ref = readReference("GemmBroadcastBiasBeta");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<float>, "GemmBroadcastBiasBeta", ref.f32("input0"));
+
+   expectNear(output, ref.f32("output0"), DEFAULT_TOLERANCE);
+}
+
+TEST(ONNX, GemmBroadcastColumnBiasBeta)
+{
+   SofieReference ref = readReference("GemmBroadcastColumnBiasBeta");
+
+   ASSERT_INCLUDE_AND_RUN(std::vector<float>, "GemmBroadcastColumnBiasBeta", ref.f32("input0"));
+
+   expectNear(output, ref.f32("output0"), DEFAULT_TOLERANCE);
 }
 
 // A Gemm bias that already has the shape of the output needs no broadcasting,

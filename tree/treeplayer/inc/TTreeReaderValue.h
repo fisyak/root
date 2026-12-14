@@ -131,29 +131,59 @@ protected:
 
    bool fHaveLeaf : 1;                         ///< Whether the data is in a leaf
    bool fHaveStaticClassOffsets : 1;           ///< Whether !fStaticClassOffsets.empty()
-   EReadStatus fReadStatus : 2;                ///< Read status of this data access
-   ESetupStatus fSetupStatus = kSetupNotSetup; ///< Setup status of this data access
-   TString fBranchName;                        ///< Name of the branch to read data from.
-   TString fLeafName;
-   TTreeReader *fTreeReader;               ///< Tree reader we belong to
-   TDictionary *fDict;                     ///< Type that the branch should contain
-   Detail::TBranchProxy *fProxy = nullptr; ///< Proxy for this branch, owned by TTreeReader
-   TLeaf *fLeaf = nullptr;
-   std::vector<Long64_t> fStaticClassOffsets;
-   typedef EReadStatus (TTreeReaderValueBase::*Read_t)();
-   Read_t fProxyReadFunc = &TTreeReaderValueBase::ProxyReadDefaultImpl; ///<! Pointer to the Read implementation to use.
    /**
     * If true, the reader will not do any type-checking against the actual
     * type held by the branch. Useful to just check if the current entry can
     * be read or not without caring about its value.
     * \note Only used by TTreeReaderOpaqueValue.
     */
-   bool fOpaqueRead{false};
+   bool fOpaqueRead : 1;
+   /// Whether this TTreeReaderValueBase can safely read objects of the proxied type into external memory buffers.
+   ///
+   /// Currently, true by default and false only if the proxied branch is a TBranchObject stored in unsplit mode. In
+   /// such case, the branch could contain values of completely different types at every entry, rendering the bulk
+   /// reading cumbersome.
+   bool fSupportsBulkReading : 1;
+   EReadStatus fReadStatus : 2;                ///< Read status of this data access
+   ESetupStatus fSetupStatus = kSetupNotSetup; ///< Setup status of this data access
+   TString fBranchName;                        ///< Name of the branch to read data from.
+   TString fLeafName;
+   TTreeReader *fTreeReader;               ///< Tree reader we belong to
+
+   /// A TDictionary created based on what the user requests as the type of the content that this TTreeReaderValueBase
+   /// will read.
+   ///
+   /// For example, TTreeReaderValue<T> will create this TDictionary via TDictionary::GetDictionary(typeid(T)).
+   TDictionary *fUserRequestedDict;
+
+   /// A TDictionary corresponding to the on-file type information of the branch this TTreeReaderValueBase will read
+   /// from.
+   ///
+   /// This is retrieved in CreateProxy, after the leaf or branch has been found. This data member is used when the user
+   /// requests a certain type, but the on-file type differs and the TTreeReaderValueBase would allow reading it as the
+   /// user-requested type (captured in fUserRequestedDict). For example, this can happen when the on-file type is a
+   /// derived class and the user requests to read values as the base class. Then, if the user wants to read values
+   /// into an external memory location without type knowledge (e.g. an array of bytes), they will need this data member
+   /// to compute the correct size of the memory buffer. See also GetContentSizeImpl for usage.
+   TDictionary *fOnFileDict;
+
+   Detail::TBranchProxy *fProxy = nullptr; ///< Proxy for this branch, owned by TTreeReader
+   TLeaf *fLeaf = nullptr;
+   std::vector<Long64_t> fStaticClassOffsets;
+   typedef EReadStatus (TTreeReaderValueBase::*Read_t)();
+   Read_t fProxyReadFunc = &TTreeReaderValueBase::ProxyReadDefaultImpl; ///<! Pointer to the Read implementation to use.
 
    // FIXME: re-introduce once we have ClassDefInline!
    // ClassDefOverride(TTreeReaderValueBase, 0);//Base class for accessors to data via TTreeReader
 
    friend class ::TTreeReader;
+
+   /// Retrieve size of the in-memory type of the leaf/branch proxied by this TTreeReaderValueBase. Return zero on
+   /// failure.
+   ///
+   /// For all intents and purposes, TTreeReaderValueBase will not allow for the on-file type and the in-memory type to
+   /// differ, but the intent of this function is to return the in-memory type size.
+   virtual std::size_t GetContentSizeImpl() const;
 };
 
 /**
@@ -193,6 +223,17 @@ public:
       void *address = GetAddress(); // Needed to figure out if it's a pointer
       return fProxy->IsaPointer() ? *(void **)address : (void *)address;
    }
+
+   std::size_t GetContentSize() const { return GetContentSizeImpl(); }
+
+   std::function<void(void *)> GetDeleter();
+   void SetAddress(void *addr, void *addrOfAddr);
+
+   /// Signal whether this TTreeReaderUntypedValue can read values of the proxied branch into external memory buffers
+   ///
+   /// When wanting to read a bulk of values into an external memory buffer using the combination of GetContentSize,
+   /// GetDeleter, SetAddress, SetEntry, Get, one can first call this function to check whether that would be possible.
+   bool SupportsBulkReading() const { return fSupportsBulkReading; }
 
 protected:
    const char *GetDerivedTypeName() const final { return fElementTypeName.c_str(); }

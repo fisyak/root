@@ -256,27 +256,51 @@ Int_t TProfile3D::BufferEmpty(Int_t action)
       Reset("ICES"); // reset without deleting the functions
       fBuffer = buffer;
    }
-   if (CanExtendAllAxes() || fXaxis.GetXmax() <= fXaxis.GetXmin() || fYaxis.GetXmax() <= fYaxis.GetXmin()) {
+   const bool xbinAuto = fXaxis.GetXmax() <= fXaxis.GetXmin();
+   const bool ybinAuto = fYaxis.GetXmax() <= fYaxis.GetXmin();
+   const bool zbinAuto = fZaxis.GetXmax() <= fZaxis.GetXmin();
+   const bool anyAuto = xbinAuto || ybinAuto || zbinAuto;
+   const bool extend = CanExtendAllAxes();
+   // While an axis is automatic, fixed axes keep their limits: the buffer's range on them can be a single point.
+   // Fill extends them afterwards if the histogram can extend.
+   const bool xFromBuffer = xbinAuto || (extend && !anyAuto);
+   const bool yFromBuffer = ybinAuto || (extend && !anyAuto);
+   const bool zFromBuffer = zbinAuto || (extend && !anyAuto);
+   if (extend || anyAuto) {
       //find min, max of entries in buffer
-      Double_t xmin = fBuffer[2];
-      Double_t xmax = xmin;
-      Double_t ymin = fBuffer[3];
-      Double_t ymax = ymin;
-      Double_t zmin = fBuffer[4];
-      Double_t zmax = zmin;
-      for (Int_t i=1;i<nbentries;i++) {
-         Double_t x = fBuffer[5*i+2];
-         if (x < xmin) xmin = x;
-         if (x > xmax) xmax = x;
-         Double_t y = fBuffer[5*i+3];
-         if (y < ymin) ymin = y;
-         if (y > ymax) ymax = y;
-         Double_t z = fBuffer[5*i+4];
-         if (z < zmin) zmin = z;
-         if (z > zmax) zmax = z;
-     }
-      if (fXaxis.GetXmax() <= fXaxis.GetXmin() || fYaxis.GetXmax() <= fYaxis.GetXmin() || fZaxis.GetXmax() <= fZaxis.GetXmin()) {
-         THLimitsFinder::GetLimitsFinder()->FindGoodLimitsXYZ(this, xmin, xmax, ymin, ymax, zmin, zmax);
+      Double_t xmin = xFromBuffer ? fBuffer[2] : fXaxis.GetXmin();
+      Double_t xmax = xFromBuffer ? xmin : fXaxis.GetXmax();
+      Double_t ymin = yFromBuffer ? fBuffer[3] : fYaxis.GetXmin();
+      Double_t ymax = yFromBuffer ? ymin : fYaxis.GetXmax();
+      Double_t zmin = zFromBuffer ? fBuffer[4] : fZaxis.GetXmin();
+      Double_t zmax = zFromBuffer ? zmin : fZaxis.GetXmax();
+      for (Int_t i = 1; i < nbentries; i++) {
+         if (xFromBuffer) {
+            Double_t x = fBuffer[5 * i + 2];
+            if (x < xmin)
+               xmin = x;
+            if (x > xmax)
+               xmax = x;
+         }
+         if (yFromBuffer) {
+            Double_t y = fBuffer[5 * i + 3];
+            if (y < ymin)
+               ymin = y;
+            if (y > ymax)
+               ymax = y;
+         }
+         if (zFromBuffer) {
+            Double_t z = fBuffer[5 * i + 4];
+            if (z < zmin)
+               zmin = z;
+            if (z > zmax)
+               zmax = z;
+         }
+      }
+      if (anyAuto) {
+         THLimitsFinder::GetLimitsFinder()->FindGoodLimitsXYZ(
+            this, xmin, xmax, ymin, ymax, zmin, zmax, xbinAuto ? 0 : fXaxis.GetNbins(),
+            ybinAuto ? 0 : fYaxis.GetNbins(), zbinAuto ? 0 : fZaxis.GetNbins());
       } else {
          fBuffer = nullptr;
          Int_t keep = fBufferSize; fBufferSize = 0;
@@ -449,9 +473,10 @@ Bool_t TProfile3D::Divide(const TH1 *h1)
    }
 
 // Reset statistics
-   fEntries = fTsumw   = fTsumw2 = fTsumwx = fTsumwx2 = 0;
+   fEntries = fTsumw = fTsumw2 = fTsumwx = fTsumwx2 = fTsumwy = fTsumwy2 = fTsumwxy = fTsumwz = fTsumwz2 = fTsumwxz =
+      fTsumwyz = fTsumwt = fTsumwt2 = 0;
 
-// Loop on bins (including underflows/overflows)
+   // Loop on bins (including underflows/overflows)
    Int_t bin,binx,biny,binz;
    Double_t *cu1 = p1->GetW();
    Double_t *er1 = p1->GetW2();
@@ -478,8 +503,8 @@ Bool_t TProfile3D::Divide(const TH1 *h1)
             fTsumwy  += u*y;
             fTsumwy2 += u*y*y;
             fTsumwxy += u*x*y;
-            fTsumwz  += u;
-            fTsumwz2 += u*z;
+            fTsumwz += u * z;
+            fTsumwz2 += u * z * z;
             fTsumwxz += u*x*z;
             fTsumwyz += u*y*z;
             fTsumwt  += u;
@@ -553,9 +578,10 @@ Bool_t TProfile3D::Divide(const TH1 *h1, const TH1 *h2, Double_t c1, Double_t c2
    }
 
 // Reset statistics
-   fEntries = fTsumw   = fTsumw2 = fTsumwx = fTsumwx2 = 0;
+   fEntries = fTsumw = fTsumw2 = fTsumwx = fTsumwx2 = fTsumwy = fTsumwy2 = fTsumwxy = fTsumwz = fTsumwz2 = fTsumwxz =
+      fTsumwyz = fTsumwt = fTsumwt2 = 0;
 
-// Loop on bins (including underflows/overflows)
+   // Loop on bins (including underflows/overflows)
    Int_t bin,binx,biny,binz;
    Double_t *cu1 = p1->GetW();
    Double_t *cu2 = p2->GetW();
@@ -578,7 +604,7 @@ Bool_t TProfile3D::Divide(const TH1 *h1, const TH1 *h2, Double_t c1, Double_t c2
             u = TMath::Abs(w);
             x = fXaxis.GetBinCenter(binx);
             y = fYaxis.GetBinCenter(biny);
-            z = fZaxis.GetBinCenter(biny);
+            z = fZaxis.GetBinCenter(binz);
             fEntries++;
             fTsumw   += u;
             fTsumw2  += u*u;
@@ -814,7 +840,8 @@ void TProfile3D::GetStats(Double_t *stats) const
    if (fBuffer) ((TProfile3D*)this)->BufferEmpty();
 
    // Loop on bins
-   if ( (fTsumw == 0 /* && fEntries > 0 */) || fXaxis.TestBit(TAxis::kAxisRange) || fYaxis.TestBit(TAxis::kAxisRange)) {
+   if ((fTsumw == 0 /* && fEntries > 0 */) || fXaxis.TestBit(TAxis::kAxisRange) || fYaxis.TestBit(TAxis::kAxisRange) ||
+       fZaxis.TestBit(TAxis::kAxisRange)) {
 
       // check for labels axis . In that case corresponding statistics do not make sense and it is set to zero
       Bool_t labelXaxis = ((const_cast<TAxis &>(fXaxis)).GetLabels() && fXaxis.CanExtend());
@@ -826,11 +853,38 @@ void TProfile3D::GetStats(Double_t *stats) const
       Double_t x,y,z;
       for (bin=0;bin<kNstat;bin++) stats[bin] = 0;
       if (!fBinEntries.fArray) return;
-      for (binz=fZaxis.GetFirst();binz<=fZaxis.GetLast();binz++) {
+      Int_t firstBinX = fXaxis.GetFirst();
+      Int_t lastBinX = fXaxis.GetLast();
+      Int_t firstBinY = fYaxis.GetFirst();
+      Int_t lastBinY = fYaxis.GetLast();
+      Int_t firstBinZ = fZaxis.GetFirst();
+      Int_t lastBinZ = fZaxis.GetLast();
+      // Include flow bins only on axes without an explicit range.
+      if (GetStatOverflowsBehaviour()) {
+         if (!fXaxis.TestBit(TAxis::kAxisRange)) {
+            if (firstBinX == 1)
+               firstBinX = 0;
+            if (lastBinX == fXaxis.GetNbins())
+               lastBinX += 1;
+         }
+         if (!fYaxis.TestBit(TAxis::kAxisRange)) {
+            if (firstBinY == 1)
+               firstBinY = 0;
+            if (lastBinY == fYaxis.GetNbins())
+               lastBinY += 1;
+         }
+         if (!fZaxis.TestBit(TAxis::kAxisRange)) {
+            if (firstBinZ == 1)
+               firstBinZ = 0;
+            if (lastBinZ == fZaxis.GetNbins())
+               lastBinZ += 1;
+         }
+      }
+      for (binz = firstBinZ; binz <= lastBinZ; binz++) {
          z = (!labelZaxis) ? fZaxis.GetBinCenter(binz) : 0;
-         for (biny=fYaxis.GetFirst();biny<=fYaxis.GetLast();biny++) {
+         for (biny = firstBinY; biny <= lastBinY; biny++) {
             y = (!labelYaxis) ? fYaxis.GetBinCenter(biny) : 0;
-            for (binx=fXaxis.GetFirst();binx<=fXaxis.GetLast();binx++) {
+            for (binx = firstBinX; binx <= lastBinX; binx++) {
                bin = GetBin(binx,biny,binz);
                w         = fBinEntries.fArray[bin];
                w2        = (fBinSumw2.fN ? fBinSumw2.fArray[bin] : w );
