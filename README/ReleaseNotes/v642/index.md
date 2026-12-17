@@ -359,6 +359,23 @@ The parameter indices in this interface always refer to the function's own full 
   mode only.
 * Python callables passed to `Define` and `Filter` now run in the Python interpreter, and Numba compilation is opt-in,
   see [Pure Python callables in RDataFrame](#pure-python-callables-in-rdataframe).
+* `AsNumpy` now allows reading columns of type `char`. They are read internally as `ROOT::Vec<unsigned char>` and exposed
+  to the user as a numpy array with `dtype=numpy.uint8`. A warning is raised in such scenarios to let the user know of
+  the conversion taking place.
+* Integration with the new histogram package is continuing:
+  * `VariationsFor` now also supports retrieving variations of new ROOT histograms created with `Hist`.
+  * `Hist` now supports filling a histogram from column(s) containing collection types. The sizes of all containers must
+    match, while scalars are broadcasted. As an extension, this works recursively, so nested vectors are handled one
+    level at a time.
+  * A new experimental method `Profile` has been added to RDataFrame to fill a `ROOT::Experimental::RProfile`.
+* The `RNTupleProcessor` integration in RDataFrame has begun, with a new experimental `RDataSource` for processing of
+  arbitrary RNTuple combinations. The functionality can be accessed by first creating an `RNTupleProcessor`, and then
+  passing it to `ROOT::Experimental::RDF::FromRNTupleProcessor` to create the RDataFrame. At the moment this
+  functionality is restricted to local single-thread processing.
+* The scheduling of multithreaded RNTuple processing has been reworked based on TBB splittable ranges, delegating to
+  the scheduling engine the responsibility to optimise the task processing and split tasks that may be running for too
+  long (e.g. some files may contain many more entries than others). In scenarios with extremely imbalanced file sizes,
+  the new approach may result in a speedup of several factors.
 
 ## Trees
 
@@ -812,3 +829,22 @@ More than 210 items in ROOT's trackers have been addressed in this release:
 * [[ROOT-10589](https://its.cern.ch/jira/browse/10589)] - Exception silently caught by Jupyter ROOT kernel
 * [[ROOT-10707](https://its.cern.ch/jira/browse/10707)] - cling ptr check suppression vs decl extraction broken
 * [[ROOT-10825](https://its.cern.ch/jira/browse/10825)] - RooHistPdf gets crazy in presence of negative weights while it is supposed to manage them and ignore them
+
+## Release 6.42.02
+
+Published on December 16, 2026
+
+### Items addressed in this release
+
+This release features a few fixes, accumulated since the first release of this STS series.
+
+The list of issues addressed for this release is the following:
+
+* [[9215](https://github.com/root-project/root/issues/9215)] - TFile::MakeProject "nocompile" option does not prevent compilation
+* [[18489](https://github.com/root-project/root/issues/18489)] - Reading every library in LD_LIBRARY_PATH when using EDM4hep on Python
+* [[21606](https://github.com/root-project/root/issues/21606)] - [Python] Macro compilation fails on macOS due to libffi-trampolines.dylib linking restriction
+* [[24083](https://github.com/root-project/root/issues/24083)] - TClass inadvertently looks up a std::pair with 3 template arguments
+* [[24373](https://github.com/root-project/root/issues/24373)] - [math][minuit2] Out-of-bounds read in MnPrint::Impl at Trace verbosity (standalone build)
+* [[24442](https://github.com/root-project/root/issues/24442)] - [pythia8] Do not expose Pythia8 headers in TPythia8.h
+* [[24461](https://github.com/root-project/root/issues/24461)] - Pip installed root version 6.42 seems to not find C++ standard include files?
+* [[24480](https://github.com/root-project/root/issues/24480)] - [RF] RooHistPdf CPU evaluation uses linear interpolation for orders 3 and above
