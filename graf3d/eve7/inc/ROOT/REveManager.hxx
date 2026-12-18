@@ -22,6 +22,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -32,6 +33,7 @@
 class TMap;
 class TExMap;
 class TGeoManager;
+class TMethod;
 class TMethodCall;
 
 namespace ROOT {
@@ -89,6 +91,8 @@ public:
    /// A method invocation request: call fMir, "Method(args)", on the element
    /// fElementId of class fClass. A client sends it as a JSON object with these
    /// member names as keys, which WindowData() reads with TBufferJSON::FromJSON().
+   /// An entry with fCall is a call that server code queued with
+   /// ScheduleCallAsMIR(); it has no call string.
    class MIR {
    public:
       MIR() = default;
@@ -101,6 +105,7 @@ public:
       ElementId_t fElementId{0};
       std::string fClass;
       unsigned fConnId{0}; //! the connection it came from, set by the server
+      std::function<void()> fCall; //! the call queued by ScheduleCallAsMIR()
    };
 
    struct Logger {
@@ -160,21 +165,26 @@ protected:
    // MIR execution
    std::thread       fMIRExecThread;
    ServerState       fServerState;
-   std::unordered_map<std::string, std::shared_ptr<TMethodCall> > fMethCallMap;
+   /// The TMethodCall of "class::method" and the TMethod it calls.
+   std::unordered_map<std::string, std::pair<std::shared_ptr<TMethodCall>, TMethod *>> fMethCallMap;
 
    Logger            fLogger;
    REveServerStatus  fServerStatus;
 
    // restricted functionality for public use
    bool              fHttpPublic{false};
+   std::string fFileDialogFixedDir; ///< Directory a client's file dialog is held to; empty for none.
 
    void WindowConnect(unsigned connid);
    void StreamToNewConnection(unsigned connid);
    void WindowData(unsigned connid, const std::string &arg);
    void WindowDisconnect(unsigned connid);
 
+   void QueueMIR(std::shared_ptr<MIR> mir);
    void MIRExecThread();
    void ExecuteMIR(std::shared_ptr<MIR> mir);
+   static bool IsMIRAutomaticSetter(TMethod &meth);
+   static bool GetMIRRange(TMethod &meth, double &lo, double &hi);
 
    void StreamSceneChangesToJson();
    void SendMotionChanges();
@@ -277,6 +287,7 @@ public:
    void SetClientVersion(const std::string& version);
 
    void ScheduleMIR(const std::string &cmd, ElementId_t i, const std::string& ctype, unsigned connid);
+   void ScheduleCallAsMIR(std::function<void()> call);
 
    static REveManager* Create();
    static void         Terminate();
@@ -306,6 +317,9 @@ public:
 
    bool GetHttpPublic() { return fHttpPublic;}
    void SetHttpPublic(bool);
+
+   const std::string &GetFileDialogFixedDir() const { return fFileDialogFixedDir; }
+   void SetFileDialogFixedDir(const std::string &dir);
 };
 
 R__EXTERN REveManager* gEve;

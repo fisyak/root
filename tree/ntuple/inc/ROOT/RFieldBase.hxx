@@ -209,7 +209,7 @@ public:
    ///               |      --> ConnectedToSource ---> [*]
    ///               |                             |
    ///               -------------------------------
-   enum class EState {
+   enum class EState : std::uint8_t {
       kUnconnected,
       kConnectedToSink,
       kConnectedToSource
@@ -267,21 +267,18 @@ private:
    const std::string *fTypeAlias = nullptr;
    /// Free text set by the user
    const std::string *fDescription = nullptr;
+   /// When the columns are connected to a page source or page sink, the field represents a field id in the
+   /// corresponding RNTuple descriptor. This on-disk ID is set when conneting to a page sink or source.
+   ROOT::DescriptorId_t fOnDiskId = ROOT::kInvalidDescriptorId;
    /// The role of this field in the data model structure
-   ROOT::ENTupleStructure fStructure;
-   /// For fixed sized arrays, the array length
-   std::size_t fNRepetitions;
+   ROOT::ENTupleStructure fStructure = ROOT::ENTupleStructure::kUnknown;
    /// A field qualifies as simple if it is mappable (which implies it has a single principal column),
    /// and it is not an artificial field
-   bool fIsSimple;
+   bool fIsSimple = false;
    /// A field that is not backed on disk but computed, e.g. a default-constructed missing field or
    /// a field whose data is created by I/O customization rules. Subfields of artificial fields are
    /// artificial, too.
    bool fIsArtificial = false;
-   /// When the columns are connected to a page source or page sink, the field represents a field id in the
-   /// corresponding RNTuple descriptor. This on-disk ID is set in RPageSink::Create() for writing and by
-   /// RFieldDescriptor::CreateField() when recreating a field / model from the stored descriptor.
-   ROOT::DescriptorId_t fOnDiskId = ROOT::kInvalidDescriptorId;
    /// Changed by ConnectTo[Sink,Source], reset by Clone()
    EState fState = EState::kUnconnected;
 
@@ -344,7 +341,7 @@ protected:
    /// Collections and classes own subfields
    std::vector<std::unique_ptr<RFieldBase>> fSubfields;
    /// Subfields point to their mother field
-   RFieldBase *fParent;
+   RFieldBase *fParent = nullptr;
    /// All fields that have columns have a distinct main column. E.g., for simple fields (`float`, `int`, ...), the
    /// principal column corresponds to the field type. For collection fields except fixed-sized arrays,
    /// the main column is the offset field.  Class fields have no column of their own.
@@ -352,26 +349,35 @@ protected:
    /// the first column.
    /// When writing, points to the first column index of the currently active (not suppressed) column representation.
    ROOT::Internal::RColumn *fPrincipalColumn = nullptr;
-   /// Some fields have a second column in its column representation. In this case, `fAuxiliaryColumn` points into
-   /// `fAvailableColumns` to the column that immediately follows the column `fPrincipalColumn` points to.
-   ROOT::Internal::RColumn *fAuxiliaryColumn = nullptr;
    /// The columns are connected either to a sink or to a source (not to both); they are owned by the field.
    /// Contains all columns of all representations in order of representation and column index.
    std::vector<std::unique_ptr<ROOT::Internal::RColumn>> fAvailableColumns;
-   /// Properties of the type that allow for optimizations of collections of that type
-   std::uint32_t fTraits = 0;
+   /// Pointers into the static vector returned by RColumnRepresentations::GetSerializationTypes() when
+   /// SetColumnRepresentatives() is called. Otherwise (if empty) GetColumnRepresentatives() returns a vector
+   /// with a single element, the default representation.  Always empty for artificial fields.
+   std::vector<std::reference_wrapper<const ColumnRepresentation_t>> fColumnRepresentatives;
    /// C++ type version cached from the descriptor after a call to ConnectPageSource()
    std::uint32_t fOnDiskTypeVersion = kInvalidTypeVersion;
    /// TClass checksum cached from the descriptor after a call to ConnectPageSource(). Only set
    /// for classes with dictionaries.
    std::uint32_t fOnDiskTypeChecksum = 0;
-   /// Pointers into the static vector returned by RColumnRepresentations::GetSerializationTypes() when
-   /// SetColumnRepresentatives() is called. Otherwise (if empty) GetColumnRepresentatives() returns a vector
-   /// with a single element, the default representation.  Always empty for artificial fields.
-   std::vector<std::reference_wrapper<const ColumnRepresentation_t>> fColumnRepresentatives;
+   /// Properties of the type that allow for optimizations of collections of that type
+   std::uint32_t fTraits = 0;
 
    /// Factory method for the field's type. The caller owns the returned pointer
    void *CreateObjectRawPtr() const;
+
+   // This must only be used in fields that actually have an auxiliary column (currently: string and streamer fields),
+   // and only after the field has been connected to a page sink / source.
+   // Note that GenerateColumns() for these fields ensures that both the primary and the auxiliary column are in the
+   // set of available columns.
+   ROOT::Internal::RColumn *GetAuxiliaryColumn()
+   {
+      // We use assert() instead of R__ASSERT because this is used on the read/write hot code path
+      assert(fPrincipalColumn);
+      assert(fAvailableColumns.size() > 2u * fPrincipalColumn->GetRepresentationIndex() + 1u);
+      return fAvailableColumns[2 * fPrincipalColumn->GetRepresentationIndex() + 1].get();
+   }
 
    /// Helpers for generating columns. We use the fact that most fields have the same C++/memory types
    /// for all their column representations.
@@ -396,13 +402,9 @@ protected:
       }
 
       // Initially, the first two columns become the active column representation
+      static_assert(ColumnIndexT < 2);
       if (representationIndex == 0 && !fPrincipalColumn) {
          fPrincipalColumn = column;
-      } else if (representationIndex == 0 && !fAuxiliaryColumn) {
-         fAuxiliaryColumn = column;
-      } else {
-         // We currently have no fields with more than 2 columns in its column representation
-         R__ASSERT(representationIndex > 0);
       }
 
       if constexpr (sizeof...(TailTs))
@@ -616,8 +618,7 @@ public:
 
    /// The constructor creates the underlying column objects and connects them to either a sink or a source.
    /// If `isSimple` is `true`, the trait `kTraitMappable` is automatically set on construction.
-   RFieldBase(std::string_view name, std::string_view type, ROOT::ENTupleStructure structure, bool isSimple,
-              std::size_t nRepetitions = 0);
+   RFieldBase(std::string_view name, std::string_view type, ROOT::ENTupleStructure structure, bool isSimple);
    RFieldBase(const RFieldBase &) = delete;
    RFieldBase(RFieldBase &&) = default;
    RFieldBase &operator=(const RFieldBase &) = delete;
@@ -676,13 +677,15 @@ public:
       return false;
    }
 
+   /// Fixed-size arrays return a non-zero value (the array length)
+   virtual std::size_t GetNRepetitions() const { return 0; }
+
    const std::string &GetFieldName() const { return *fFieldName; }
    /// Returns the field name and parent field names separated by dots (`grandparent.parent.child`)
    std::string GetQualifiedFieldName() const;
    const std::string &GetTypeName() const { return *fTypeName; }
    const std::string &GetTypeAlias() const { return *fTypeAlias; }
    ROOT::ENTupleStructure GetStructure() const { return fStructure; }
-   std::size_t GetNRepetitions() const { return fNRepetitions; }
    const RFieldBase *GetParent() const { return fParent; }
    std::vector<RFieldBase *> GetMutableSubfields();
    std::vector<const RFieldBase *> GetConstSubfields() const;
@@ -1017,10 +1020,6 @@ struct RFieldRepresentationModifier {
       R__ASSERT(N >= 1 && N <= 2);
       R__ASSERT(field.fPrincipalColumn);
       field.fPrincipalColumn = field.fAvailableColumns[newRepresentationIdx * N].get();
-      if (field.fAuxiliaryColumn) {
-         R__ASSERT(N == 2);
-         field.fAuxiliaryColumn = field.fAvailableColumns[newRepresentationIdx * N + 1].get();
-      }
    }
 };
 } // namespace Internal

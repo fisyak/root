@@ -23,17 +23,19 @@ string(REPLACE "-Werror " "" ROOT_EXTERNAL_CXX_FLAGS "${CMAKE_CXX_FLAGS} ")
 #--- Search for packages that are absolutely necessary--------------------------
 
 #----------------------------------------------------------------------------
-# ROOT_FIND_REQUIRED_DEP(PACKAGE_NAME BUILTIN_CONFIG_OPTION [MIN_REQUIRED_VERSION])
+# ROOT_FIND_REQUIRED_DEP(PACKAGE_NAME BUILTIN_CONFIG_OPTION [MIN_REQUIRED_VERSION [FIND_PACKAGE_ARGS...]])
 # Search for a required dependency, unless it's meant to be a built-in.
+# Arguments after MIN_REQUIRED_VERSION (e.g. CONFIG) are passed to find_package.
 # A list of all missing required packages will be printed in case they could
 # not be found as well as a hotfix to turn builtins ON.
 macro(ROOT_FIND_REQUIRED_DEP PACKAGE_NAME BUILTIN_CONFIG_OPTION)
   if(NOT ${BUILTIN_CONFIG_OPTION})
     set(MIN_REQUIRED_VERSION "")
-    if (${ARGC} GREATER 2) # ARGC: extra arguments + named ones
-      set(MIN_REQUIRED_VERSION ${ARGV2}) # ARGV0 and ARGV1 are named required args
+    set(_root_find_dep_args ${ARGN})
+    if(_root_find_dep_args)
+      list(POP_FRONT _root_find_dep_args MIN_REQUIRED_VERSION)
     endif()
-    find_package(${PACKAGE_NAME} ${MIN_REQUIRED_VERSION})
+    find_package(${PACKAGE_NAME} ${MIN_REQUIRED_VERSION} ${_root_find_dep_args})
     if(NOT ${PACKAGE_NAME}_FOUND)
       message(SEND_ERROR "The required package ${PACKAGE_NAME} was not found. "
       "Please install it in the system (preferred), set the corresponding CMake search variable, "
@@ -175,12 +177,31 @@ if(xrootd AND NOT builtin_xrootd AND builtin_openssl)
   list(APPEND HOTFIX_BUILD_FLAGS '-Dxrootd=OFF')
 endif()
 if(imt)
-  ROOT_FIND_REQUIRED_DEP(TBB builtin_tbb 2020)
+  set(ROOT_TBB_FROM_CONFIG FALSE)
+  if(NOT builtin_tbb)
+    find_package(TBB 2020 CONFIG QUIET)
+    if(TBB_FOUND)
+      set(ROOT_TBB_FROM_CONFIG TRUE)
+    else()
+      # Fallback only for TBB 2020 installations without TBBConfig.cmake.
+      message(STATUS "TBB's CMake config (TBBConfig.cmake) not found, falling back to ROOT's FindTBB.cmake")
+      set(_root_saved_module_path ${CMAKE_MODULE_PATH})
+      list(PREPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/modules/fallback)
+      ROOT_FIND_REQUIRED_DEP(TBB builtin_tbb 2020 MODULE)
+      set(CMAKE_MODULE_PATH ${_root_saved_module_path})
+      unset(_root_saved_module_path)
+    endif()
+  endif()
   # Check that the found TBB does not use captured exceptions. If the header
   # <tbb/tbb_config.h> does not exist, assume that we have oneTBB newer than
   # version 2021, which does not have captured exceptions anyway.
-  if(TBB_FOUND AND EXISTS "${TBB_INCLUDE_DIRS}/tbb/tbb_config.h")
-    set(CMAKE_REQUIRED_INCLUDES "${TBB_INCLUDE_DIRS}")
+  set(_tbb_config_h)
+  if(TARGET TBB::tbb)
+    get_target_property(_tbb_include_dirs TBB::tbb INTERFACE_INCLUDE_DIRECTORIES)
+    find_file(_tbb_config_h tbb/tbb_config.h PATHS ${_tbb_include_dirs} NO_DEFAULT_PATH NO_CACHE)
+  endif()
+  if(_tbb_config_h)
+    set(CMAKE_REQUIRED_INCLUDES "${_tbb_include_dirs}")
     check_cxx_source_compiles("
 #include <tbb/tbb_config.h>
 #if TBB_USE_CAPTURED_EXCEPTION == 1
@@ -801,11 +822,10 @@ if (daos)
 endif()
 
 #---Check for TBB---------------------------------------------------------------------
-if(imt AND NOT builtin_tbb)
+if(imt AND NOT builtin_tbb AND TARGET TBB::tbb)
+  target_compile_definitions(TBB::tbb INTERFACE TBB_SUPPRESS_DEPRECATED_MESSAGES=1)
   if(MSVC)
-    set(TBB_CXXFLAGS "-D__TBB_NO_IMPLICIT_LINKAGE=1 -DTBB_SUPPRESS_DEPRECATED_MESSAGES=1")
-  else()
-    set(TBB_CXXFLAGS "-DTBB_SUPPRESS_DEPRECATED_MESSAGES=1")
+    target_compile_definitions(TBB::tbb INTERFACE __TBB_NO_IMPLICIT_LINKAGE=1)
   endif()
 endif()
 

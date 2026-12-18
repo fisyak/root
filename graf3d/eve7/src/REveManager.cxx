@@ -38,8 +38,6 @@
 #include "TColor.h"
 #include "TPRegexp.h"
 #include "TClass.h"
-#include "TMethod.h"
-#include "TMethodCall.h"
 #include "THttpServer.h"
 #include "TTimer.h"
 #include "TApplication.h"
@@ -48,13 +46,13 @@
 #include "REveAssetDir.hxx"
 
 #include <algorithm>
+#include <charconv>
 #include <exception>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <iostream>
-#include <regex>
 #include <system_error>
 #include <thread>
 
@@ -101,6 +99,51 @@ size_t CurrentThreadStackSize()
 #else
    return 0;
 #endif
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Rewrite a client's "FILEDIALOG:" message so that the dialog shows the
+/// directory `dir` and cannot change it. Returns an empty string when the
+/// message does not parse as RFileDialog::Embed() expects.
+
+std::string FixFileDialogMessage(const std::string &msg, const std::string &dir)
+{
+   // The message is the prefix "FILEDIALOG:" and a JSON array: kind, file name,
+   // channel id, then the options and the filters. The JSON parser throws on
+   // malformed text.
+   std::unique_ptr<std::vector<std::string>> arr;
+   try {
+      arr = TBufferJSON::FromJSON<std::vector<std::string>>(msg.substr(11));
+   } catch (const std::exception &) {
+      return "";
+   }
+   if (!arr || arr->size() < 3)
+      return "";
+
+   // The client's path options are removed wherever they are, so none of them
+   // can follow the ones inserted below.
+   for (std::size_t i = 3; i < arr->size();) {
+      const std::string &a = (*arr)[i];
+      if (a == "__canChangePath__" || a == "__cannotChangePath__")
+         arr->erase(arr->begin() + i);
+      else if (a == "__workingPath__")
+         arr->erase(arr->begin() + i, arr->begin() + std::min(i + 2, arr->size()));
+      else
+         ++i;
+   }
+
+   // The dialog starts in the directory of the file name and stays there when
+   // the working path does not exist, so the file name moves into `dir`.
+   std::string &fname = (*arr)[1];
+   auto separ = fname.find_last_of("/\\");
+   if (separ != std::string::npos)
+      fname.erase(0, separ + 1);
+   fname = (dir == "/" ? dir : dir + "/") + fname;
+
+   std::vector<std::string> opts{"__cannotChangePath__", "__workingPath__", dir};
+   arr->insert(arr->begin() + 3, opts.begin(), opts.end());
+
+   return "FILEDIALOG:" + std::string(TBufferJSON::ToJSON(arr.get()).Data());
 }
 
 } // namespace
@@ -159,13 +202,10 @@ REveManager::REveManager()
    fSelectionList->SetChildClass(TClass::GetClass<REveSelection>());
    fSelectionList->IncDenyDestroy();
    fWorld->AddElement(fSelectionList);
-   fSelection = new REveSelection("Global Selection", "", kRed, kViolet);
-   fSelection->SetIsMaster(true);
+   fSelection = new REveSelection("Global Selection", "", kRed, kViolet, REveSelection::kRoleSelection);
    fSelection->IncDenyDestroy();
    fSelectionList->AddElement(fSelection);
-   fHighlight = new REveSelection("Global Highlight", "", kGreen, kCyan);
-   fHighlight->SetIsMaster(true);
-   fHighlight->SetIsHighlight(true);
+   fHighlight = new REveSelection("Global Highlight", "", kGreen, kCyan, REveSelection::kRoleHighlight);
    fHighlight->IncDenyDestroy();
    fSelectionList->AddElement(fHighlight);
 
@@ -1034,18 +1074,33 @@ void REveManager::WindowData(unsigned connid, const std::string &arg)
       if (fHttpPublic)
       {
            R__LOG_INFO(REveLog()) << "REveManager::WindowData, file dialog is not allowed in restriced public mode";
-      }
-      else
-      {
-          ROOT::RWebWindow::EmbedFileDialog(fWebWindow, connid, arg);
+      } else if (!fFileDialogFixedDir.empty()) {
+         auto fixed = FixFileDialogMessage(arg, fFileDialogFixedDir);
+         if (fixed.empty())
+            R__LOG_ERROR(REveLog()) << "REveManager::WindowData, file dialog message does not parse, dialog refused";
+         else
+            ROOT::RWebWindow::EmbedFileDialog(fWebWindow, connid, fixed);
+      } else {
+         ROOT::RWebWindow::EmbedFileDialog(fWebWindow, connid, arg);
       }
       return;
    }
    else if (arg.compare(0, 11, "SETCHANNEL:") == 0) {
-      std::string s = arg.substr(11);
-      auto p = s.find(",");
-      int eveid = std::stoi(s.substr(0, p));
-      int chid = std::stoi(s.substr(p+1));
+      // "SETCHANNEL:<element id>,<channel id>", sent by the geometry table. The ids are read
+      // with std::from_chars, which does not throw: an exception from std::stoi would leave
+      // the window's data handler. A message that is not two whole integers is dropped.
+      std::string_view s(arg);
+      s.remove_prefix(11);
+      auto read_int = [](std::string_view t, int &v) {
+         auto r = std::from_chars(t.data(), t.data() + t.size(), v);
+         return !t.empty() && r.ec == std::errc() && r.ptr == t.data() + t.size();
+      };
+      auto p = s.find(',');
+      int eveid = 0, chid = 0;
+      if (p == std::string_view::npos || !read_int(s.substr(0, p), eveid) || !read_int(s.substr(p + 1), chid)) {
+         R__LOG_ERROR(REveLog()) << "REveManager::WindowData, malformed SETCHANNEL message dropped";
+         return;
+      }
 
       REveElement* n = FindElementById(eveid);
       auto nn = dynamic_cast<REveGeoTopNodeData*>(n);
@@ -1054,8 +1109,9 @@ void REveManager::WindowData(unsigned connid, const std::string &arg)
       return;
    }
 
-   // A message that is not a MIR is reported and dropped. FromJSON() throws on
-   // malformed text and on a missing key, and returns nullptr on a wrong _typename.
+   // A message that is not a MIR is reported and dropped. FromJSON() throws on a
+   // missing key and on a value of a wrong type, and returns nullptr on malformed
+   // text and on a wrong _typename.
    std::unique_ptr<MIR> mir;
    try {
       mir = TBufferJSON::FromJSON<MIR>(arg);
@@ -1077,90 +1133,39 @@ void REveManager::WindowData(unsigned connid, const std::string &arg)
 //____________________________________________________________________
 void REveManager::ScheduleMIR(const std::string &cmd, ElementId_t id, const std::string& ctype, unsigned connid)
 {
+   QueueMIR(std::make_shared<MIR>(cmd, id, ctype, connid));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Run `call` on the MIR thread in a change cycle: in the order of arrival
+/// with the MIRs of the clients, while the scenes accept changes, which are
+/// then streamed to the clients. Only code in the server process can queue
+/// such a call, so the call runs without the checks of a client's MIR, also in
+/// public mode, and without the interpreter lock that a MIR holds. An
+/// exception from the call is logged.
+
+void REveManager::ScheduleCallAsMIR(std::function<void()> call)
+{
+   auto mir = std::make_shared<MIR>();
+   mir->fCall = std::move(call);
+   QueueMIR(std::move(mir));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Append a MIR or a call to the queue of the MIR thread and wake the thread.
+
+void REveManager::QueueMIR(std::shared_ptr<MIR> mir)
+{
    std::unique_lock<std::mutex> lock(fServerState.fMutex);
    fServerStatus.fTLastMir = std::time(nullptr);
-   fMIRqueue.push(std::make_shared<MIR>(cmd, id, ctype, connid));
+   fMIRqueue.push(std::move(mir));
 
    if (fMIRqueue.size() > 5)
-      std::cout  << "Warning, REveManager::ScheduleMIR(). queue size " << fMIRqueue.size() << std::endl;
+      std::cout << "Warning, REveManager::QueueMIR(). queue size " << fMIRqueue.size() << std::endl;
 
    if (fServerState.fVal == ServerState::Waiting)
       fServerState.fCV.notify_all();
 }
-
-//
-//____________________________________________________________________
-void REveManager::ExecuteMIR(std::shared_ptr<MIR> mir)
-{
-   static const REveException eh(""); // Empty -- all errors go to R__LOG
-
-   //if (gDebug > 0)
-   ::Info("REveManager::ExecuteCommand", "MIR cmd %s", mir->fMir.c_str());
-
-   std::string tag = mir->fClass + "::<to-be-determined>";
-
-   try {
-      REveElement *el = FindElementById(mir->fElementId);
-      if (!el)
-         throw eh + "Element with id " + mir->fElementId + " not found";
-
-      static const std::regex cmd_re("^(\\w[\\w\\d]*)\\(\\s*(.*)\\s*\\)\\s*;?\\s*$", std::regex::optimize);
-      std::smatch m;
-      std::regex_search(mir->fMir, m, cmd_re);
-      if (m.size() != 3)
-         throw eh + "Command string parse error: '" + mir->fMir + "'.";
-
-      static const TClass *elem_cls = TClass::GetClass<REX::REveElement>();
-
-      TClass *call_cls = TClass::GetClass(mir->fClass.c_str());
-      if ( ! call_cls)
-         throw eh + "Class '" + mir->fClass + "' not found.";
-
-      void *el_casted = call_cls->DynamicCast(elem_cls, el, false);
-      if ( ! el_casted)
-         throw eh + "Dynamic cast from REveElement to '" + mir->fClass + "' failed.";
-
-      tag = mir->fClass + "::" + m.str(1);
-
-      std::shared_ptr<TMethodCall> mc;
-      auto mmi = fMethCallMap.find(tag);
-      if (mmi != fMethCallMap.end())
-      {
-         mc = mmi->second;
-      }
-      else
-      {
-         const TMethod *meth = call_cls->GetMethodAllAny(m.str(1).c_str());
-         if ( ! meth)
-            throw eh + "Can not find TMethod matching '" + m.str(1) + "'.";
-         mc = std::make_shared<TMethodCall>(meth);
-         fMethCallMap.insert(std::make_pair(tag, mc));
-      }
-
-      REveElement::SetMirContext(el);
-
-      R__LOCKGUARD_CLING(gInterpreterMutex);
-      mc->Execute(el_casted, m.str(2).c_str());
-
-      if (REveElement::stlMirError) {
-         R__LOG_ERROR(REveLog()) << eh << "error executing " << tag << ":" << REveElement::stlMirErrorString << " (code " << REveElement::stlMirError << ").";
-      }
-      REveElement::ClearMirContext();
-
-      // Alternative implementation through Cling. "Leaks" 200 kB per call.
-      // This might be needed for function calls that involve data-types TMethodCall
-      // can not handle.
-      // std::stringstream cmd;
-      // cmd << "((" << mir->fClass << "*)" << std::hex << std::showbase << (size_t)el << ")->" << mir->fMir << ";";
-      // std::cout << cmd.str() << std::endl;
-      // gROOT->ProcessLine(cmd.str().c_str());
-   } catch (std::exception &e) {
-      R__LOG_ERROR(REveLog()) << "caught exception executing " << tag << ": " << e.what();
-   } catch (...) {
-      R__LOG_ERROR(REveLog()) << "caught unknown execption.";
-   }
-}
-
 // Write scene change into scenes's internal json member
 void REveManager::StreamSceneChangesToJson()
 {
@@ -1596,4 +1601,23 @@ void REveManager::SetHttpPublic(bool x)
 {
    R__LOG_INFO(REveLog()) << "Set public mode to " << x <<".";
    fHttpPublic = x;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+/// Fix the directory of the file dialog that a client opens. The dialog shows
+/// `dir` and cannot change to another directory; the client's own path options
+/// are dropped. RFileDialog then refuses a selection outside of `dir`.
+/// A relative `dir` is taken from the current working directory. An empty `dir`
+/// lets the client choose, as without this call.
+
+void REveManager::SetFileDialogFixedDir(const std::string &dir)
+{
+   std::string d = dir;
+   if (!d.empty() && !gSystem->IsAbsoluteFileName(d.c_str()))
+      d = std::string(gSystem->WorkingDirectory()) + "/" + d;
+   while (d.size() > 1 && d.back() == '/')
+      d.pop_back();
+
+   R__LOG_INFO(REveLog()) << "Set the file dialog's fixed directory to '" << d << "'.";
+   fFileDialogFixedDir = d;
 }

@@ -90,7 +90,7 @@ __rooglobal__ void computeBMixDecay(Batches &batches)
 
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       batches.output[i] =
-         coef0[i] * (1.0 - tagFlav[i] * delMistag[0]) + coef1[i] * (mixState[i] * (1.0 - 2.0 * mistag[0]));
+         coef0[i] * (1.0 - tagFlav[i] * delMistag[i]) + coef1[i] * (mixState[i] * (1.0 - 2.0 * mistag[i]));
    }
 }
 
@@ -384,6 +384,9 @@ __rooglobal__ void computeGamma(Batches &batches)
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       if (X[i] == M[i]) {
          batches.output[i] = int(G[i] == 1.0) / B[i];
+      } else if (X[i] < M[i]) {
+         // Outside of the support, the pdf is zero like in RooGamma::evaluate().
+         batches.output[i] = 0.0;
       } else if (G._isVector) {
          batches.output[i] = -std::lgamma(G[i]);
       } else {
@@ -392,7 +395,7 @@ __rooglobal__ void computeGamma(Batches &batches)
    }
 
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-      if (X[i] != M[i]) {
+      if (!(X[i] <= M[i])) {
          const double invBeta = 1 / B[i];
          double arg = (X[i] - M[i]) * invBeta;
          batches.output[i] -= arg;
@@ -604,6 +607,10 @@ __rooglobal__ void computeLognormal(Batches &batches)
    Batch K = batches.args[2];
    constexpr double rootOf2pi = 2.506628274631000502415765284811;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
+      if (X[i] <= 0.0) {
+         batches.output[i] = 0.0;
+         continue;
+      }
       double lnxOverM0 = fast_log(X[i] / M0[i]);
       double lnk = fast_log(K[i]);
       if (lnk < 0)
@@ -621,6 +628,10 @@ __rooglobal__ void computeLognormalStandard(Batches &batches)
    Batch K = batches.args[2];
    constexpr double rootOf2pi = 2.506628274631000502415765284811;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
+      if (X[i] <= 0.0) {
+         batches.output[i] = 0.0;
+         continue;
+      }
       double lnxOverM0 = fast_log(X[i]) - M0[i];
       double lnk = K[i];
       if (lnk < 0)

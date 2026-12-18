@@ -308,7 +308,7 @@ sap.ui.define([
          this.makeStringSetter(el.fText, "Text");
          if (el.fMode) {
             let gedFrame = this.getView().byId("GED");
-            this.makeNumberSetter(el.fFont, "FontType", "SetFont");
+            this.makeStringSetter(el.fFont, "Font");
             this.makeNumberSetter(el.fFontSize, "FontSize");
             this.makeNumberSetter(el.fPosX, "PosX", "SetPosX");
             this.makeNumberSetter(el.fPosY, "PosY", "SetPosY");
@@ -391,9 +391,9 @@ sap.ui.define([
                                     + "pixel size, 1 = realistic (shrinks exactly "
                                     + "like geometry), above that exaggerates. The "
                                     + "setter clamps to [-4, 8], so inverse "
-                                    + "perspective -- far labels largest -- is "
-                                    + "reachable from a macro or a MIR, just not "
-                                    + "from this slider." });
+                                    + "perspective, with far labels largest, is "
+                                    + "reachable from a macro, not from this "
+                                    + "slider or a MIR." });
          this.makeSliderSetter(el.AxesFontSize, "AxesFontSize", "SetAxesFontSize",
                                { min: 0.004, max: 0.05, step: 0.001,
                                  tip: "Label height as a fraction of the viewport. "
@@ -1054,7 +1054,9 @@ sap.ui.define([
             change: function (event)
             {
                let value = event.getParameter("value");
-               let mir =  funcName + "( \"" + value + "\" )";
+               // The server reads a string argument with \" and \\ escaped.
+               let quoted = '"' + String(value).replace(/[\\"]/g, c => "\\" + c) + '"';
+               let mir = funcName + "( " + quoted + " )";
                gcm.mgr.SendMIR(mir, gcm.editorElement.fElementId, gcm.editorElement._typename );
             }
          });

@@ -156,8 +156,8 @@ public:
 
    virtual std::string GetHighlightTooltip(const std::set<int>&) const;
 
-   void SetName (const std::string &name);
-   void SetTitle(const std::string &title);
+   void SetName(const std::string &name);   // MIR{}
+   void SetTitle(const std::string &title); // MIR{}
    void SetNameTitle(const std::string &name, const std::string &title);
    virtual void NameTitleChanged();
 
@@ -213,11 +213,10 @@ public:
    REveElement *FirstChild() const;
    REveElement *LastChild () const;
 
-   void EnableListElements(Bool_t rnr_self = kTRUE, Bool_t rnr_children = kTRUE);    // *MENU*
-   void DisableListElements(Bool_t rnr_self = kFALSE, Bool_t rnr_children = kFALSE); // *MENU*
+   void EnableListElements(Bool_t rnr_self = kTRUE, Bool_t rnr_children = kTRUE);
+   void DisableListElements(Bool_t rnr_self = kFALSE, Bool_t rnr_children = kFALSE);
 
    Bool_t GetDestroyOnZeroRefCnt() const;
-   void   SetDestroyOnZeroRefCnt(Bool_t d);
 
    Int_t  GetDenyDestroy() const;
    void   IncDenyDestroy();
@@ -227,7 +226,7 @@ public:
 
    TClass *IsA() const;
 
-   virtual void ExportToInterpreter(const char *var_name); // *MENU*
+   virtual void ExportToInterpreter(const char *var_name);
 
    virtual Bool_t AcceptElement(REveElement *el);
 
@@ -243,9 +242,9 @@ public:
    virtual void ProjectChild(REveElement *el, Bool_t same_depth = kTRUE);
    virtual void ProjectAllChildren(Bool_t same_depth = kTRUE);
 
-   virtual void Destroy();                      // *MENU*
+   virtual void Destroy();
    virtual void DestroyOrWarn();
-   virtual void DestroyElements();              // *MENU*
+   virtual void DestroyElements();
 
    virtual Bool_t CanEditElement() const { return kTRUE;    }
    virtual Bool_t SingleRnrState() const { return kFALSE;   }
@@ -253,16 +252,15 @@ public:
    virtual Bool_t GetRnrChildren() const { return fRnrChildren; }
    virtual Bool_t GetRnrState()    const { return fRnrSelf && fRnrChildren; }
    virtual Bool_t GetRnrAnything() const { return fRnrSelf || (fRnrChildren && HasChildren()); }
-   virtual Bool_t SetRnrSelf(Bool_t rnr);
-   virtual Bool_t SetRnrChildren(Bool_t rnr);
+   virtual Bool_t SetRnrSelf(Bool_t rnr);     // MIR{}
+   virtual Bool_t SetRnrChildren(Bool_t rnr); // MIR{}
    virtual Bool_t SetRnrSelfChildren(Bool_t rnr_self, Bool_t rnr_children);
    virtual Bool_t SetRnrState(Bool_t rnr);
    virtual void   PropagateRnrStateToProjecteds();
 
    void           SetupDefaultColorAndTransparency(Color_t col, Bool_t can_edit_color, Bool_t can_edit_transparency);
 
-   virtual Bool_t CanEditMainColor() const   { return fCanEditMainColor; }
-   void           SetEditMainColor(Bool_t x) { fCanEditMainColor = x;    }
+   virtual Bool_t CanEditMainColor() const { return fCanEditMainColor; }
    Color_t       *GetMainColorPtr()        const   { return fMainColorPtr;     }
    void           SetMainColorPtr(Color_t *colptr) { fMainColorPtr = colptr;   }
 
@@ -274,8 +272,7 @@ public:
    void            SetMainColorRGB(Float_t r, Float_t g, Float_t b);
    virtual void    PropagateMainColorToProjecteds(Color_t color, Color_t old_color);
 
-   virtual Bool_t  CanEditMainTransparency() const   { return fCanEditMainTransparency; }
-   void            SetEditMainTransparency(Bool_t x) { fCanEditMainTransparency = x; }
+   virtual Bool_t CanEditMainTransparency() const { return fCanEditMainTransparency; }
    virtual Char_t  GetMainTransparency()     const { return fMainTransparency; }
    virtual void    SetMainTransparency(Char_t t);
    void            SetMainAlpha(Float_t alpha);
@@ -354,7 +351,6 @@ public:
 
    void   RecheckImpliedSelections();
 
-   void   SetCSCBits(UChar_t f)   { fCSCBits |=  f; }
    void   ResetCSCBits(UChar_t f) { fCSCBits &= ~f; }
    Bool_t TestCSCBits(UChar_t f) const { return (fCSCBits & f) != 0; }
 
@@ -404,8 +400,14 @@ protected:
    static thread_local std::string  stlMirErrorString;
    static void ClearMirContext();
    static void SetMirContext(REveElement *el);
+   static REveElement *GetMirContext();
    static void SetMirError(int error, std::string_view err_str="");
    static void AppendMirErrorString(std::string_view err_str);
+
+   void SetDestroyOnZeroRefCnt(Bool_t d);
+   void SetEditMainColor(Bool_t x) { fCanEditMainColor = x; }
+   void SetEditMainTransparency(Bool_t x) { fCanEditMainTransparency = x; }
+   void SetCSCBits(UChar_t f) { fCSCBits |= f; }
 
 public:
    void StampCoreJson() { AddStamp(kCBCoreJson); }
@@ -433,12 +435,12 @@ public:
 
    UChar_t GetChangeBits() const { return fChangeBits; }
 
-   // Menu entries for VizDB communication (here so they are last in the menu).
+   // VizDB communication.
 
-   void VizDB_Apply(const std::string& tag);    // *MENU*
-   void VizDB_Reapply();                        // *MENU*
-   void VizDB_UpdateModel(Bool_t update=kTRUE); // *MENU*
-   void VizDB_Insert(const std::string& tag, Bool_t replace=kTRUE, Bool_t update=kTRUE); // *MENU*
+   void VizDB_Apply(const std::string &tag);
+   void VizDB_Reapply();
+   void VizDB_UpdateModel(Bool_t update = kTRUE);
+   void VizDB_Insert(const std::string &tag, Bool_t replace = kTRUE, Bool_t update = kTRUE);
 };
 
 

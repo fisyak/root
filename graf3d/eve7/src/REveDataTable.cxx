@@ -16,6 +16,7 @@
 #include "TClass.h"
 #include "TROOT.h"
 
+#include <memory>
 #include <sstream>
 
 #include <ROOT/REveJson.hxx>
@@ -84,13 +85,26 @@ Int_t REveDataTable::WriteCoreJson(REveJson &j, Int_t rnr_offset)
 
 void REveDataTable::AddNewColumn(const std::string &expr, const std::string &title, int prec)
 {
-   auto c = new REveDataColumn(title);
-   c->SetExpressionAndType(expr, REveDataColumn::FT_Double);
+   if (!REveUtil::VerifyObjectFilterOrTableExpression(expr)) {
+      R__LOG_ERROR(REveLog()) << "REveDataTable::AddNewColumn: column-expression verification failed for '" << expr
+                              << "'.";
+      return;
+   }
+
+   if (!fCollection) {
+      R__LOG_ERROR(REveLog()) << "REveDataTable::AddNewColumn: the table has no collection.";
+      return;
+   }
+
+   // The column has no mother yet, so the item class is passed explicitly. The
+   // unique_ptr deletes the column when its expression is invalid.
+   auto c = std::make_unique<REveDataColumn>(title);
+   c->SetExpressionAndType(expr, REveDataColumn::FT_Double, fCollection->GetItemClass());
    c->SetPrecision(prec);
    gROOT->ProcessLine(c->GetFunctionExpressionString().c_str());
 
    if (c->hasValidExpression()) {
-      AddElement(c);
+      AddElement(c.release());
       StampObjProps();
    }
 }
@@ -142,12 +156,11 @@ std::string REveDataColumn::GetFunctionExpressionString() const
    }
 
    std::stringstream s;
-   s  << " *((std::function<" << rtyp << "(" << fClassType->GetName() << "*)>*)"
-      << std::hex << std::showbase << (size_t)fooptr
-      << ") = [](" << fClassType->GetName() << "* p){" << fClassType->GetName() << " &i=*p; return (" << fExpression.Data()
-      << "); };";
+   s << " *((std::function<" << rtyp << "(" << fClassType->GetName() << "*)>*)" << std::hex << std::showbase
+     << (size_t)fooptr << ") = [](" << fClassType->GetName() << "* p){const " << fClassType->GetName()
+     << " &i=*p; return (" << fExpression.Data() << "); };";
 
-  return s.str();
+   return s.str();
 }
 
 //______________________________________________________________________________

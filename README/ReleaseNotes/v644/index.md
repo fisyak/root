@@ -14,6 +14,7 @@ The following people have contributed to this new version:
 
 ## Deprecation and Removal
 
+* As announced in the 6.42 release notes, the `rmkdepend` executable has been removed from ROOT 6.44. Use instead `CMake` for dependency tracking, or `makedepend` from system packages. If you need manual inspection, on `g++` or `clang`, a similar result can be achieved by using e.g. `-std=c++17 -MM -MF file.d -MT -I incs defines -x c++-header`; on Windows with  `/std:c++17 /nologo /E /showIncludes /I incs defines /TP`.
 * `TClassEdit::ESTLType`, `TDictionary::ESTLType`, `TStreamerElement::ESTLType` were redundant enums and have been removed. Please use `ROOT::ESTLType` instead.
 * The `ROOT.SetHeuristicMemoryPolicy` method has been removed. This was introduced in 6.40 as a temporary debugging tool to aid users in addressing the changes in memory ownership heuristics.
 * A `RooArgSet` cannot be constructed with an implicit conversion from Python `set` anymore. The problem is that Python sets are unordered while RooArgSets are ordered, and this mismatch can lead to subtle problems later on. Prefer conversion from Python lists or tuples, which are ordered too.
@@ -34,6 +35,10 @@ The following people have contributed to this new version:
 * The `RooHistFunc::cloneAndOwnDataHist()` and `RooHistPdf::cloneAndOwnDataHist()` were removed without deprecation period. They were only introduced in ROOT 6.28 and are redundant with the `RooHistFunc` and `RooHistPdf` constructors that take a `std::unique_ptr<RooDataHist>`, introduced also in 6.28.
 * The `ROOTIGNOREPREFIX` environment variable has no effect anymore. It was needed to run a ROOT that was configured with fixed installation directories (e.g. with `gnuinstall=ON`) from its build tree. ROOT now finds out by itself if it runs from the build tree or from the installation.
 * `RConfigure.h` doesn't define `R__HAVE_CONFIG` and the macros with the installation directories anymore: `ROOTPREFIX`, `ROOTBINDIR`, `ROOTLIBDIR`, `ROOTETCDIR`, `ROOTDATADIR`, `ROOTDOCDIR`, `ROOTMACRODIR`, `ROOTTUTDIR`, `ROOTSRCDIR`, `ROOTICONPATH` and `TTFFONTDIR`. Use the static functions of `TROOT` instead, like `TROOT::GetEtcDir()`.
+
+## Dictionary generation
+
+* If classes are selected in the `std` namespace for which ROOT does not support I/O an error is prompted. Examples are the content of the `std::chrono` namespace, the `std::type_info` or the `std::ostream` classes. Selection of some of those classes could be still present in selection files, however they are not even necessary for interactivity since years.
 
 ## Build system
 
@@ -58,6 +63,7 @@ The new build option `forbid_downloads` is OFF by default. If enabled, the confi
 
 * ROOT finds its directories, like the ones with the headers, the configuration files or the tutorials, relative to the location of the `libCore` library, both in the build tree and in the installation. It doesn't use directories that were fixed when it was configured, or the `ROOTSYS` environment variable.
 * On Windows, ROOT doesn't prepend its `bin` directory to the `PATH` of the process anymore when it starts.
+* Fixed Y2038 overflow in TTimeStamp. Seconds since epoch are now stored as 64 bit integers. Schema evolution ensures backwards and forwards compatibility of serialized TTimeStamp instances. Dates past the old overflow point are (silently) read incorrectly in older releases.
 
 ## Histograms
 
@@ -105,6 +111,35 @@ Concretely, this means:
     the `cpu` backend overestimated the parameter uncertainties by a factor
     of sqrt(2).
 
+### Getting and setting all values of a collection at once
+
+The new `RooAbsCollection::getRealValues()` and `RooAbsCollection::setRealValues()`
+read and write the values of all elements of a collection in one call, in the
+order of the collection, and `RooAbsCollection::getRanges()` gets the limits of
+their ranges. In Python, `getRealValues()` returns a NumPy array,
+`setRealValues()` takes any sequence of numbers, and `getRanges()` returns the
+lower and upper limits as two NumPy arrays. This makes it easy to use RooFit
+likelihoods with external minimizers like the ones in SciPy.
+
+### Gradients and Hessians of likelihoods from automatic differentiation
+
+The new functions `RooFit::Experimental::generateGradient()` and
+`RooFit::Experimental::generateHessian()` generate the code for the gradient
+and the Hessian of a function created with `createNLL()` or `createChi2()`,
+using automatic differentiation with Clad. After that, `RooAbsReal::gradient()`
+and `RooAbsReal::hessian()` evaluate the exact derivatives, while the function
+value is still computed by the chosen evaluation backend. This makes the
+derivatives available to minimizers outside of ROOT. The interface is
+experimental and might change.
+
+`RooAbsReal::gradient()` and `RooAbsReal::hessian()` now take a
+`std::span<double>` instead of a `double *` for the output, and throw if it
+doesn't have the right size. Code that calls or overrides them has to be
+adapted. In Python, the output can still be a NumPy array.
+
+The new tutorial `rf621_scipy_minimization.py` uses these functions and the
+ones of `RooAbsCollection` above to minimize likelihoods with SciPy.
+
 ### Timing output of `RooFit::MultiProcess`
 
 The experimental `RooFit::TimingAnalysis()` fit option now writes the timings
@@ -126,6 +161,11 @@ ID, as in `eval_task:<job>:<task>`.
 * `REveLine` and `REveTrack` are now drawn the same way, so a track follows the curve it was propagated on instead of the chords between its points.
 * `REveLine` now takes a direction at each point, with `SetNextPoint(p, dir)`, and is then drawn as the curve through its points with those directions. A path given by points is an `REveLine`: `REveTrack::SetLockPoints()` and `GetLockPoints()` have been removed, and only `REveTrack::MakeTrack()` fills the points of a track.
 * `REveTrackPropagator` now keeps the momentum and the path length of every point, and ends a track at the bound it crosses first.
+* A method invocation request (MIR) from a client now calls only the methods that a class declares for clients: number setters of the REve classes, methods marked with `MIR{...}` in their trailing comment, and scene commands. Applications need to mark the methods that their clients call on their own classes; the rules are at the top of `REveMirProcessing.cxx`.
+* MIR arguments are read as literals and passed as typed values, so a call with a floating-point or string argument takes microseconds instead of milliseconds.
+* Filter, column and tooltip expressions no longer accept assignments, `++`, `--` or the address-of `&`, and casts are written as `(double)x`.
+* `REveManager::ScheduleCallAsMIR()` runs a call from server code on the MIR thread.
+* `REveSelection` gets its role in the constructor, and `SetIsMaster()` and `SetIsHighlight()` are removed. Setters that only the class itself uses are now protected in `REveElement`, `REveTrack`, `REveCamera`, `REveScene`, `REveDigitSet`, `REveBoxSet` and `REvePointSetArray`.
 
 ## Geometry
 

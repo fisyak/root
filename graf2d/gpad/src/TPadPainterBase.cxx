@@ -12,7 +12,6 @@
 #include "TPadPainterBase.h"
 #include "TColor.h"
 
-#include "TVirtualX.h"
 #include "TVirtualPad.h"
 #include "TMathBase.h"
 #include "TError.h"
@@ -172,6 +171,8 @@ void TPadPainterBase::DrawTTFglyphs([[maybe_unused]] Int_t x, [[maybe_unused]] I
 
 void TPadPainterBase::DrawText(Double_t x, Double_t y, const char *text, ETextMode mode)
 {
+   if (!text)
+      return;
    Int_t px = fPad->XtoPixel(x);
    Int_t py = fPad->YtoPixel(y);
    const TAttText &att = GetAttText();
@@ -185,8 +186,8 @@ void TPadPainterBase::DrawText(Double_t x, Double_t y, const char *text, ETextMo
       ttf.LayoutGlyphs();
       if (ttf.ApplyAlignRotate(px, py, att.GetTextAlign(), fPad->GetPadWidth(), fPad->GetPadHeight()))
          DrawTTFglyphs(px, py, ttf, mode);
-   } else if (fWinContext && gVirtualX) {
-      gVirtualX->DrawTextW(fWinContext, px, py, att.GetTextAngle(), GetTextMagnitude(), text,
+   } else if (fDrawable) {
+      fDrawable->DrawText(px, py, att.GetTextAngle(), GetTextMagnitude(), text,
                            (TVirtualX::ETextMode)mode);
    }
 }
@@ -196,6 +197,9 @@ void TPadPainterBase::DrawText(Double_t x, Double_t y, const char *text, ETextMo
 
 void TPadPainterBase::DrawText(Double_t x, Double_t y, const wchar_t *text, ETextMode mode)
 {
+   if (!text)
+      return;
+
    Int_t px = fPad->XtoPixel(x);
    Int_t py = fPad->YtoPixel(y);
    const TAttText &att = GetAttText();
@@ -209,9 +213,9 @@ void TPadPainterBase::DrawText(Double_t x, Double_t y, const wchar_t *text, ETex
       ttf.LayoutGlyphs();
       if (ttf.ApplyAlignRotate(px, py, att.GetTextAlign(), fPad->GetPadWidth(), fPad->GetPadHeight()))
          DrawTTFglyphs(px, py, ttf, mode);
-   } else if (fWinContext && gVirtualX) {
-      gVirtualX->DrawTextW(fWinContext, px, py, att.GetTextAngle(), GetTextMagnitude(), text,
-                           (TVirtualX::ETextMode)mode);
+   } else if (fDrawable) {
+      fDrawable->DrawText(px, py, att.GetTextAngle(), GetTextMagnitude(), text,
+                          (TVirtualX::ETextMode)mode);
    }
 }
 
@@ -220,6 +224,9 @@ void TPadPainterBase::DrawText(Double_t x, Double_t y, const wchar_t *text, ETex
 
 void TPadPainterBase::DrawTextNDC(Double_t u, Double_t v, const char *text, ETextMode mode)
 {
+   if (!text)
+      return;
+
    Int_t px = fPad->UtoPixel(u);
    Int_t py = fPad->VtoPixel(v);
    const TAttText &att = GetAttText();
@@ -233,8 +240,8 @@ void TPadPainterBase::DrawTextNDC(Double_t u, Double_t v, const char *text, ETex
       ttf.LayoutGlyphs();
       if (ttf.ApplyAlignRotate(px, py, att.GetTextAlign(), fPad->GetPadWidth(), fPad->GetPadHeight()))
          DrawTTFglyphs(px, py, ttf, mode);
-   } else if (fWinContext && gVirtualX) {
-      gVirtualX->DrawTextW(fWinContext, px, py, att.GetTextAngle(), GetTextMagnitude(), text,
+   } else if (fDrawable) {
+      fDrawable->DrawText(px, py, att.GetTextAngle(), GetTextMagnitude(), text,
                            (TVirtualX::ETextMode)mode);
    }
 }
@@ -244,6 +251,9 @@ void TPadPainterBase::DrawTextNDC(Double_t u, Double_t v, const char *text, ETex
 
 void TPadPainterBase::DrawTextNDC(Double_t u, Double_t v, const wchar_t *text, ETextMode mode)
 {
+   if (!text)
+      return;
+
    Int_t px = fPad->UtoPixel(u);
    Int_t py = fPad->VtoPixel(v);
    const TAttText &att = GetAttText();
@@ -257,8 +267,8 @@ void TPadPainterBase::DrawTextNDC(Double_t u, Double_t v, const wchar_t *text, E
       ttf.LayoutGlyphs();
       if (ttf.ApplyAlignRotate(px, py, att.GetTextAlign(), fPad->GetPadWidth(), fPad->GetPadHeight()))
          DrawTTFglyphs(px, py, ttf, mode);
-   } else if (fWinContext && gVirtualX) {
-      gVirtualX->DrawTextW(fWinContext, px, py, att.GetTextAngle(), GetTextMagnitude(), text,
+   } else if (fDrawable) {
+      fDrawable->DrawText(px, py, att.GetTextAngle(), GetTextMagnitude(), text,
                            (TVirtualX::ETextMode)mode);
    }
 }

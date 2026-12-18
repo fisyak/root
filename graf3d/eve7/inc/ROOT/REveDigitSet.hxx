@@ -78,6 +78,7 @@ protected:
 
    DigitBase_t* NewDigit();
    void         ReleaseIds();
+   void SetEmitSignals(Bool_t f) { fEmitSignals = f; }
 
 public:
    REveDigitSet(const char* n="REveDigitSet", const char* t="");
@@ -105,7 +106,7 @@ public:
 
    // --------------------------------
 
-   void SetCurrentDigit(Int_t idx);
+   void SetCurrentDigit(Int_t idx); // MIR{refuse}
 
    void DigitValue(Int_t value);
    void DigitColor(Color_t ci);
@@ -160,8 +161,7 @@ public:
    Bool_t GetHistoButtons() const   { return fHistoButtons; }
    void   SetHistoButtons(Bool_t f) { fHistoButtons = f; }
 
-   Bool_t GetEmitSignals() const   { return fEmitSignals; }
-   void   SetEmitSignals(Bool_t f) { fEmitSignals = f; }
+   Bool_t GetEmitSignals() const { return fEmitSignals; }
 
    Callback_foo GetCallbackFoo()         const { return fCallbackFoo; }
    void         SetCallbackFoo(Callback_foo f) { fCallbackFoo = f; }
@@ -173,7 +173,7 @@ public:
    int     GetAtomIdxFromShapeIdx(int) const;
    int     GetShapeIdxFromAtomIdx(int) const;
 
-   void    NewShapePicked(int shapeId, Int_t selectionId, bool multi);
+   void NewShapePicked(int shapeId, Int_t selectionId, bool multi); // MIR{}
 
    bool    RequiresExtraSelectionData() const override { return GetAlwaysSecSelect(); };
    void FillExtraSelectionData(REveJson &j, const std::set<int> &secondary_idcs) const override;

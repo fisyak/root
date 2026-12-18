@@ -30,6 +30,8 @@
 #include "TVirtualX.h"
 
 #include <cassert>
+#include <cctype>
+#include <cstdio>
 #include <algorithm>
 #include <limits>
 #include <mutex>
@@ -47,6 +49,9 @@ management, rendering control and list-tree item management.
 
 Class of acceptable children can be limited by setting the
 fChildClass member.
+
+Methods that clients call through MIRs follow the rules described at the top
+of REveMirProcessing.cxx.
 */
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -135,6 +140,13 @@ void REveElement::ClearMirContext() {
 
 void REveElement::SetMirContext(REveElement *el) {
    stlMirAlpha = el;
+}
+
+/// The element of the MIR that runs on this thread. A function, because a
+/// thread_local member cannot be read from outside the library on Windows.
+REveElement *REveElement::GetMirContext()
+{
+   return stlMirAlpha;
 }
 
 void REveElement::SetMirError(int error, std::string_view err_str) {
@@ -489,11 +501,27 @@ void REveElement::WriteVizParams(std::ostream& out, const TString& var)
 {
    TString t = "   " + var + "->";
 
-   out << t << "SetElementName(\""  << fName  << "\");\n";
-   out << t << "SetElementTitle(\"" << fTitle << "\");\n";
-   out << t << "SetEditMainColor("  << fCanEditMainColor << ");\n";
-   out << t << "SetEditMainTransparency(" << fCanEditMainTransparency << ");\n";
-   out << t << "SetMainTransparency("     << fMainTransparency << ");\n";
+   // The name and the title become C++ string literals: quotes, backslashes
+   // and control characters are escaped.
+   auto literal = [](const std::string &str) {
+      std::string lit = "\"";
+      for (unsigned char c : str) {
+         if (c == '"' || c == '\\') {
+            lit += '\\';
+            lit += c;
+         } else if (c < 0x20 || c == 0x7f) {
+            char oct[5];
+            snprintf(oct, sizeof(oct), "\\%03o", c);
+            lit += oct;
+         } else {
+            lit += c;
+         }
+      }
+      return lit + "\"";
+   };
+   out << t << "SetName(" << literal(fName) << ");\n";
+   out << t << "SetTitle(" << literal(fTitle) << ");\n";
+   out << t << "SetMainTransparency(" << (int)fMainTransparency << ");\n";
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -628,10 +656,20 @@ TClass *REveElement::IsA() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Export render-element to Cling with variable name var_name.
+/// Export render-element to Cling with variable name var_name, which must be
+/// a C++ identifier.
 
 void REveElement::ExportToInterpreter(const char *var_name)
 {
+   bool valid = var_name && (std::isalpha((unsigned char)var_name[0]) || var_name[0] == '_');
+   for (const char *c = var_name; valid && *c; ++c)
+      valid = std::isalnum((unsigned char)*c) || *c == '_';
+   if (!valid) {
+      R__LOG_ERROR(REveLog()) << "REveElement::ExportToInterpreter: '" << (var_name ? var_name : "")
+                              << "' is not a C++ identifier.";
+      return;
+   }
+
    const char* cname = IsA()->GetName();
    gROOT->ProcessLine(TString::Format("%s* %s = (%s*)0x%zx;", cname, var_name, cname, (size_t)this));
 }
