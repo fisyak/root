@@ -2,9 +2,15 @@
 // Author: Jonas Rembser, CERN 10/2026
 
 #include <RooAddition.h>
+#include <RooBDecay.h>
 #include <RooCategory.h>
+#include <RooConstVar.h>
 #include <RooConstraintSum.h>
+#include <RooDecay.h>
+#include <RooFit/Detail/NormalizationHelpers.h>
 #include <RooFit/Evaluator.h>
+#include <RooFormulaVar.h>
+#include <RooGaussModel.h>
 #include <RooGaussian.h>
 #include <RooProduct.h>
 #include <RooRealVar.h>
@@ -32,6 +38,101 @@ struct CountingProduct : RooProduct {
 };
 
 } // namespace
+
+TEST(RooEvaluator, NestedIntegralCacheCoordinates)
+{
+   RooRealVar t{"t", "", 0.1, 3.};
+   RooRealVar s{"s", "", 0.1125, 0.01, 0.51};
+   s.setBins(100, "cache");
+   RooRealVar scale{"scale", "", 1., 0.5, 1.5};
+   RooFormulaVar width{"width", "@0*@1", {s, scale}};
+   RooConstVar zero{"zero", "", 0.}, one{"one", "", 1.}, tau{"tau", "", 1.5};
+   RooGaussModel model{"model", "", t, zero, width};
+   model.setParameterizeIntegral({s});
+   RooBDecay pdf{"pdf", "", t, tau, zero, one, zero, zero, zero, one, model, RooBDecay::SingleSided};
+   std::unique_ptr<RooAbsReal> integral{pdf.createIntegral({t})};
+
+   // The convolution reads width, but its interpolated integral looks up s.
+   // Use bin centres to exclude interpolation error from the comparison.
+   double widths[] = {0.1125, 0.4125, 0.1125};
+   for (double calibration : {1., 0.8}) {
+      scale.setVal(calibration);
+      std::vector<double> expected;
+      for (double value : widths) {
+         s.setVal(value);
+         expected.push_back(integral->getVal());
+      }
+      ASSERT_GT(std::abs(expected[0] - expected[1]), 0.01);
+      s.setVal(0.2125);
+      RooFit::Evaluator evaluator{*integral};
+      evaluator.setInput("s", widths, false);
+      auto values = evaluator.run();
+      ASSERT_EQ(values.size(), expected.size());
+      for (std::size_t i = 0; i < expected.size(); ++i)
+         EXPECT_NEAR(values[i], expected[i], 1.e-10);
+   }
+}
+
+TEST(RooEvaluator, CompileRedirectsEquivalentServers)
+{
+   RooRealVar x{"x", "", 1., -5., 5.};
+   RooConstVar two{"two", "", 2.};
+   // Two independently built branches use distinct instances of the same factor.
+   RooProduct a{"factor", "", {x}};
+   RooProduct b{"factor", "", {x}};
+   RooProduct left{"left", "", {a}};
+   RooProduct right{"right", "", {two, b}};
+   RooArgSet obs{x};
+
+   for (bool reverse : {false, true}) {
+      RooAddition sum{"sum", "", reverse ? RooArgList{right, left} : RooArgList{left, right}};
+      auto compiled = RooFit::Detail::compileForNormSet(sum, obs);
+      std::unique_ptr<RooArgSet> inputs{compiled->getVariables()};
+      auto &compiledX = static_cast<RooRealVar &>((*inputs)["x"]);
+      ASSERT_NE(&compiledX, &x);
+      x.setVal(3.);
+      for (double value : {-1., 0.5, 2.}) {
+         compiledX.setVal(value);
+         EXPECT_DOUBLE_EQ(compiled->getVal(), 3. * value);
+         EXPECT_DOUBLE_EQ(sum.getVal(), 9.);
+      }
+   }
+}
+
+TEST(RooEvaluator, IntegralWithPerEventResolution)
+{
+   RooRealVar t{"time", "", 1., 0.3, 15.};
+   RooRealVar sigma{"sigma", "", 0.3, 0.001, 1.};
+   RooRealVar tau{"tau", "", 1.5, 1., 2.};
+   RooConstVar zero{"zero", "", 0.};
+   RooGaussModel resolution{"resolution", "", t, zero, sigma};
+   RooDecay decay{"decay", "", t, tau, resolution, RooDecay::SingleSided};
+   std::unique_ptr<RooAbsReal> integral{decay.createIntegral(RooArgSet{t})};
+
+   // The finite time range makes the integral depend on the resolution.
+   double widths[] = {0.1, 0.2, 0.4, 0.1};
+   for (double lifetime : {1.5, 1.3}) {
+      tau.setVal(lifetime);
+      std::vector<double> expected;
+      for (double width : widths) {
+         sigma.setVal(width);
+         expected.push_back(integral->getVal());
+      }
+      ASSERT_GT(std::abs(expected[0] - expected[2]), 1.e-3);
+      sigma.setVal(0.3);
+      const double before = integral->getVal();
+      {
+         RooFit::Evaluator evaluator{*integral};
+         evaluator.setInput("sigma", widths, false);
+         auto values = evaluator.run();
+         ASSERT_EQ(values.size(), expected.size());
+         for (std::size_t i = 0; i < expected.size(); ++i)
+            EXPECT_NEAR(values[i], expected[i], 1.e-10) << "sigma = " << widths[i];
+      }
+      EXPECT_DOUBLE_EQ(sigma.getVal(), 0.3);
+      EXPECT_NEAR(integral->getVal(), before, 1.e-10);
+   }
+}
 
 /// Deleting nodes of the computation graph before the Evaluator must not
 /// crash: the Evaluator used to reset the data tokens of its nodes in the
@@ -108,6 +209,40 @@ TEST(RooEvaluator, CleanNodesAreNotRecomputed)
    EXPECT_EQ(evaluator.run()[0], 3.5);
    EXPECT_EQ(pa.nEval, 2);
    EXPECT_EQ(pb.nEval, 1);
+}
+
+TEST(RooEvaluator, ProductWithCategoryInput)
+{
+   RooCategory tag{"tag", "", {{"minus", -1}, {"zero", 0}, {"plus", 1}}};
+   RooRealVar coefficient{"coefficient", "", 0.25};
+   RooProduct product{"product", "", {tag, coefficient}};
+   double tags[] = {-1., 0., 1.};
+   RooFit::Evaluator evaluator{product};
+   evaluator.setInput("tag", tags, false);
+   auto values = evaluator.run();
+   ASSERT_EQ(values.size(), std::size(tags));
+   for (std::size_t i = 0; i < values.size(); ++i)
+      EXPECT_DOUBLE_EQ(values[i], tags[i] * coefficient.getVal());
+}
+
+TEST(RooEvaluator, ProductWithScalarAndBatchedCategories)
+{
+   RooCategory tag{"tag", "", {{"minus", -1}, {"plus", 1}}};
+   RooCategory scale{"scale", "", {{"two", 2}, {"three", 3}}};
+   RooRealVar x{"x", "", 0.};
+   RooProduct product{"product", "", {tag, scale, x}};
+   double tags[] = {1., -1., 1.};
+   double xs[] = {0.5, 1., -2.};
+   RooFit::Evaluator evaluator{product};
+   evaluator.setInput("tag", tags, false);
+   evaluator.setInput("x", xs, false);
+   for (int index : {2, 3}) {
+      scale.setIndex(index);
+      auto values = evaluator.run();
+      ASSERT_EQ(values.size(), std::size(tags));
+      for (std::size_t i = 0; i < values.size(); ++i)
+         EXPECT_DOUBLE_EQ(values[i], tags[i] * xs[i] * index);
+   }
 }
 
 /// The clients of a category that is a function of a variable are only

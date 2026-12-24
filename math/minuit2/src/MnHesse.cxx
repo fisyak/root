@@ -53,8 +53,13 @@ MnHesse::operator()(const FCNBase &fcn, const MnUserParameterState &state, unsig
    MnAlgebraicVector x(state.IntParameters());
    double amin = MnFcnCaller{mfcn}(x);
    MinimumParameters par(x, amin);
+   // without free parameters there is no Hessian to compute: the covariance is empty, and exact
+   if (n == 0)
+      return MnUserParameterState(
+         MinimumState(par, MinimumError(MnAlgebraicSymMatrix(0), 0.), FunctionGradient(0), 0., mfcn.NumOfCalls()),
+         fcn.Up(), state.Trafo());
    // check if we can use analytical gradient
-   if (fcn.HasGradient()) {
+   if (fcn.HasGradient() && fcn.HasHessian()) {
       // no need to compute gradient here
       MinimumState tmp = ComputeAnalytical(fcn, {par, {MnAlgebraicSymMatrix(n), 1.}, FunctionGradient(n),
         state.Edm(), static_cast<int>(state.NFcn())}, state.Trafo());
@@ -78,12 +83,17 @@ void MnHesse::operator()(const FCNBase &fcn, FunctionMinimum &min, unsigned int 
    // do not reset function calls and keep updating them
    MnFcn mfcn{fcn, min.UserState().Trafo(), min.NFcn()};
    MinimumState st = (*this)(mfcn, min.State(), min.UserState().Trafo(), maxcalls);
-   min.Add(st);
+   // HESSE computes the errors at the current point, it does not improve the minimum. So a minimum that did not
+   // converge keeps its status. The goal for the EDM is not known here, so the new EDM cannot be judged.
+   min.AddKeepingStatus(st);
 }
 
 MinimumState MnHesse::operator()(const MnFcn &mfcn, const MinimumState &st, const MnUserTransformation &trafo,
                                  unsigned int maxcalls) const
 {
+   // without free parameters there is no Hessian to compute: the covariance is empty, and exact
+   if (st.size() == 0)
+      return MinimumState(st.Parameters(), MinimumError(MnAlgebraicSymMatrix(0), 0.), st.Gradient(), 0., st.NFcn());
    // check first if we have an analytical gradient
    if (st.Gradient().IsAnalytical()) {
       // check if we can compute analytical Hessian
@@ -218,6 +228,7 @@ MinimumState ComputeNumerical(const MnFcn &mfcn, const MinimumState &st, const M
    for (unsigned int i = 0; i < n; i++) {
 
       double xtf = x(i);
+      const bool hasLimits = trafo.Parameter(trafo.ExtOfInt(i)).HasLimits();
       double dmin = 8. * prec.Eps2() * (std::fabs(xtf) + prec.Eps2());
       double d = std::fabs(gst(i));
       if (d < dmin)
@@ -242,7 +253,7 @@ MinimumState ComputeNumerical(const MnFcn &mfcn, const MinimumState &st, const M
             //  Now as F77 Minuit - check that sag is not zero
             if (sag != 0)
                goto L30; // break
-            if (trafo.Parameter(i).HasLimits()) {
+            if (hasLimits) {
                if (d > 0.5)
                   goto L26;
                d *= 10.;
@@ -276,7 +287,7 @@ MinimumState ComputeNumerical(const MnFcn &mfcn, const MinimumState &st, const M
          yy(i) = fs1;
          double dlast = d;
          d = std::sqrt(2. * aimsag / std::fabs(g2(i)));
-         if (trafo.Parameter(i).HasLimits())
+         if (hasLimits)
             d = std::min(0.5, d);
          if (d < dmin)
             d = dmin;

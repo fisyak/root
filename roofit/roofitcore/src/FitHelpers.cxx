@@ -38,6 +38,7 @@
 
 #include <Math/CholeskyDecomp.h>
 #include <Math/Util.h>
+#include <ROOT/StringUtils.hxx>
 
 #include "ConstraintHelpers.h"
 #include "RooEvaluatorWrapper.h"
@@ -48,6 +49,7 @@
 #include "RooFit/MultiProcess/Config.h"
 #endif
 
+#include <algorithm>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -154,20 +156,24 @@ int calcAsymptoticCorrectedCovariance(RooAbsReal &pdf, RooMinimizer &minimizer, 
    // Calculate derivatives for number of expected events, needed for extended ML fit
    RooAbsPdf *extended_pdf = dynamic_cast<RooAbsPdf *>(&pdf);
    std::vector<double> diffs_expected(floated.size(), 0.0);
-   if (extended_pdf && extended_pdf->expectedEvents(obs) != 0.0) {
+   if (extended_pdf && extended_pdf->canBeExtended() && extended_pdf->expectedEvents(obs) != 0.0) {
       for (std::size_t k = 0; k < floated.size(); k++) {
          const auto paramresult = static_cast<RooRealVar *>(floated.at(k));
          auto paraminternal = static_cast<RooRealVar *>(floatingparams->find(*paramresult));
 
-         *paraminternal = paramresult->getVal();
-         double error = paramresult->getError();
-         paraminternal->setVal(paramresult->getVal() + eps * error);
+         double value = paramresult->getVal();
+         double step = eps * paramresult->getError();
+         double lower = std::clamp(value - step, paraminternal->getMin(), paraminternal->getMax());
+         double upper = std::clamp(value + step, paraminternal->getMin(), paraminternal->getMax());
+         if (upper == lower)
+            continue;
+
+         paraminternal->setVal(upper);
          double expected_plus = log(extended_pdf->expectedEvents(obs));
-         paraminternal->setVal(paramresult->getVal() - eps * error);
+         paraminternal->setVal(lower);
          double expected_minus = log(extended_pdf->expectedEvents(obs));
-         *paraminternal = paramresult->getVal();
-         double diff = (expected_plus - expected_minus) / (2.0 * eps * error);
-         diffs_expected[k] = diff;
+         *paraminternal = value;
+         diffs_expected[k] = (expected_plus - expected_minus) / (upper - lower);
       }
    }
 
@@ -477,6 +483,19 @@ RooAbsPdf &applyIntegrateBinsWrapping(RooAbsPdf &pdf, RooAbsData const &data, do
       return ref;
    }
    return pdf;
+}
+
+/// Whether IntegrateBins() with this precision changes the classic likelihood,
+/// i.e. whether applyIntegrateBinsWrapping() would wrap the pdf in a
+/// RooBinSamplingPdf. The wrapper created to find out is discarded. For a
+/// RooSimultaneous, only an explicit request (precision > 0) is counted.
+bool wouldIntegrateBins(RooAbsPdf &pdf, RooAbsData const &data, double precision)
+{
+   if (precision < 0.)
+      return false;
+   if (dynamic_cast<RooSimultaneous *>(&pdf))
+      return precision > 0.;
+   return RooBinSamplingPdf::create(pdf, data, precision) != nullptr;
 }
 
 /// RAII helper for the `setNormRange` + SplitRange/RangeName attribute setting
@@ -888,6 +907,26 @@ std::unique_ptr<RooAbsReal> createNLL(RooAbsPdf &pdf, RooAbsData &data, const Ro
    }
 
    if (pc.getInt("ModularL")) {
+      // The NLLFactory has no way to pass on these options, and they would
+      // silently be ignored. Reject them instead.
+      std::vector<std::string> unsupported;
+      if (pc.hasProcessed("Range") || pc.getString("rangeName", nullptr, true))
+         unsupported.emplace_back("Range");
+      if (pc.getString("addCoefRange", nullptr, true))
+         unsupported.emplace_back("SumCoefRange");
+      if (auto projDeps = pc.getSet("projDepSet"); projDeps && !projDeps->empty())
+         unsupported.emplace_back("ProjectedObservables / ConditionalObservables");
+      if (wouldIntegrateBins(pdf, data, pc.getDouble("IntegrateBins")))
+         unsupported.emplace_back("IntegrateBins");
+      if (!unsupported.empty()) {
+         std::string errMsg = "RooAbsPdf::createNLL(" + std::string(pdf.GetName()) +
+                              "): the following options are not supported with ModularL(true), which is also used "
+                              "by fitTo() with Parallelize(), ParallelGradientOptions() or ParallelDescentOptions(): " +
+                              ROOT::Join(", ", unsupported) + ". Remove these options or disable the parallelization.";
+         oocoutE(&pdf, InputArguments) << errMsg << std::endl;
+         throw std::invalid_argument(errMsg);
+      }
+
       int lut[3] = {2, 1, 0};
       RooFit::TestStatistics::RooAbsL::Extended ext{
          static_cast<RooFit::TestStatistics::RooAbsL::Extended>(lut[pc.getInt("ext")])};

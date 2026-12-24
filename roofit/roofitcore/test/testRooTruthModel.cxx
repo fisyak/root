@@ -2,9 +2,18 @@
 // Authors: Jonas Rembser, CERN 11/2023
 
 #include <RooAbsAnaConvPdf.h>
+#include <RooBCPGenDecay.h>
 #include <RooBDecay.h>
+#include <RooCategory.h>
 #include <RooConstVar.h>
+#include <RooConvCoefVar.h>
+#include <RooDataSet.h>
 #include <RooDecay.h>
+#include <RooFit/Evaluator.h>
+#include <RooFormulaVar.h>
+#include <RooLinearVar.h>
+#include <RooPolyVar.h>
+#include <RooRealIntegral.h>
 #include <RooRealVar.h>
 #include <RooTruthModel.h>
 #include <RooWorkspace.h>
@@ -13,8 +22,233 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <iostream>
 #include <memory>
+#include <vector>
+
+/// Exercise the default coefficient dependencies with a derived conditional input.
+TEST(RooBCPGenDecay, DerivedConditionalMu)
+{
+   using namespace RooFit;
+   const double pi = std::acos(-1.);
+   const double expPi = std::exp(-pi);
+   RooRealVar t{"t", "", 0.6, 0., pi};
+   RooCategory tag{"tag", ""};
+   tag.defineType("B0", 1);
+   tag.defineType("B0bar", -1);
+   RooRealVar s{"s", "", 0., 1.};
+   RooFormulaVar mu{"mu", "0.5*@0", {s}};
+   RooTruthModel model{"model", "", t};
+   const double w = 0.2;
+   const double C = 0.3;
+   const double S = 0.6;
+   const double dw = 0.02;
+   RooBCPGenDecay pdf{"pdf",
+                      "",
+                      t,
+                      tag,
+                      RooConst(1),
+                      RooConst(1),
+                      RooConst(w),
+                      RooConst(C),
+                      RooConst(S),
+                      RooConst(dw),
+                      mu,
+                      model,
+                      RooBCPGenDecay::SingleSided};
+
+   for (double first : {0.1, 0.9}) {
+      RooArgSet obs{t, tag, s};
+      RooDataSet data{"data", "", obs};
+      double expected = 0.;
+      for (double value : {first, 1. - first}) {
+         s.setVal(value);
+         tag.setIndex(1);
+         data.add(obs);
+         const double m = 0.5 * value;
+         const double time = t.getVal();
+         // Coefficients of exp(-t), exp(-t) * sin(t) and exp(-t) * cos(t) for tag = +1
+         const double cExp = 1 - dw + m * (1 - 2 * w);
+         const double cSin = ((1 - 2 * w) + m * (1 - dw)) * S;
+         const double cCos = -((1 - 2 * w) + m * (1 - dw)) * C;
+         // Summed over the tag they are 2, 2 * mu * S and -2 * mu * C, and the
+         // integrals of the sin and cos terms are both (1 + exp(-pi)) / 2.
+         const double norm = 2 * (1 - expPi) + m * (S - C) * (1 + expPi);
+         expected += time + std::log(norm) - std::log(cExp + cSin * std::sin(time) + cCos * std::cos(time));
+      }
+      std::unique_ptr<RooAbsReal> nll{pdf.createNLL(data, ConditionalObservables(s), EvalBackend("cpu"))};
+      EXPECT_NEAR(nll->getVal(), expected, 1.e-9) << "s of the first row: " << first;
+   }
+}
+
+TEST(RooBDecay, DerivedConditionalCoefficient)
+{
+   using namespace RooFit;
+   const double pi = std::acos(-1.);
+   RooRealVar t{"t", "", 0.6, 0., pi};
+   RooRealVar y{"y", "", 0., -1., 1.};
+   RooRealVar s{"s", "", 0., 1.};
+   RooFormulaVar dilution{"dilution", "0.5*@0", {s}};
+   RooFormulaVar coeff{"coeff", "@0*(1+@1*@1)", {dilution, y}};
+   RooTruthModel model{"model", "", t};
+   RooRealVar tau{"tau", "", 1., 0.5, 2.};
+   RooBDecay pdf{"pdf",       "",    t,           tau,         RooConst(0), RooConst(1),
+                 RooConst(0), coeff, RooConst(0), RooConst(1), model,       RooBDecay::SingleSided};
+
+   // Integral over y gives exp(-a*t) * (2 + 4/3*s*cos(t)), where a = 1/tau.
+   for (double first : {0.1, 0.9}) {
+      RooArgSet obs{t, y, s};
+      RooDataSet data{"data", "", obs};
+      for (double value : {first, 1. - first}) {
+         s.setVal(value);
+         data.add(obs);
+      }
+      std::unique_ptr<RooAbsReal> nll{pdf.createNLL(data, ConditionalObservables(s), EvalBackend("cpu"))};
+      for (double lifetime : {1., 1.5, 1.}) {
+         tau.setVal(lifetime);
+         const double a = 1. / lifetime;
+         const double end = std::exp(-a * pi);
+         double expected = 0.;
+         for (double value : {first, 1. - first}) {
+            const double norm = 2 * (1 - end) / a + 4. / 3 * value * a * (1 + end) / (1 + a * a);
+            expected += a * t.getVal() + std::log(norm) - std::log1p(0.5 * value * std::cos(t.getVal()));
+         }
+         EXPECT_NEAR(nll->getVal(), expected, 1.e-9);
+      }
+   }
+}
+
+/// The cached normalization must follow a plain coefficient when another term is integrated over y.
+TEST(RooBDecay, PlainParameterCoefficient)
+{
+   using namespace RooFit;
+   const double pi = std::acos(-1.);
+   const double expPi = std::exp(-pi);
+   RooRealVar t{"t", "", 0., pi};
+   RooRealVar y{"y", "", -1., 1.};
+   RooRealVar c{"c", "", 0.4, 0., 1.};
+   RooFormulaVar f0{"f0", "1+0.5*@0*@0", {y}};
+   RooTruthModel model{"model", "", t};
+   // exp(-t) * (f0(y) + c * cos(t))
+   RooBDecay pdf{"pdf",       "", t,           RooConst(1), RooConst(0), f0,
+                 RooConst(0), c,  RooConst(0), RooConst(1), model,       RooBDecay::SingleSided};
+   std::unique_ptr<RooAbsReal> integral{pdf.createIntegral({t, y})};
+   for (double value : {0.4, 0.8, 0.1}) {
+      c.setVal(value);
+      // The integral of f0 over y is 7/3, the one of exp(-t) is 1 - exp(-pi),
+      // and the one of exp(-t) * cos(t) is (1 + exp(-pi)) / 2.
+      EXPECT_NEAR(integral->getVal(), 7. / 3 * (1 - expPi) + value * (1 + expPi), 1.e-9) << "c = " << value;
+   }
+}
+
+/// Keep the analytical subrange integral even when the coefficient itself is the direct server.
+TEST(RooBDecay, CompositeCoefficientSubrange)
+{
+   using namespace RooFit;
+   RooRealVar t{"t", "", 0., 5.};
+   RooRealVar y{"y", "", 0., 1.};
+   y.setRange("half", 0., 0.5);
+   RooRealVar scale{"scale", "", 2., 0., 5.};
+   RooPolyVar coeff{"coeff", "", y, {scale}, 1};
+   RooTruthModel model{"model", "", t};
+   RooBDecay pdf{"pdf",       "",          t,           RooConst(1), RooConst(0), coeff,
+                 RooConst(0), RooConst(0), RooConst(0), RooConst(1), model,       RooBDecay::SingleSided};
+   std::unique_ptr<RooArgSet> vars{pdf.coefVars(0)};
+   RooConvCoefVar proxy{"proxy", "", pdf, 0, vars.get()};
+   std::unique_ptr<RooAbsReal> integral{proxy.createIntegral({y}, "half")};
+   auto &realIntegral = dynamic_cast<RooRealIntegral &>(*integral);
+   EXPECT_TRUE(realIntegral.numIntRealVars().empty());
+   EXPECT_NEAR(integral->getVal(), 0.25, 1.e-12);
+   scale.setVal(4.);
+   EXPECT_NEAR(integral->getVal(), 0.5, 1.e-12);
+}
+
+/// A coefficient that is a polynomial in a linear transformation of an
+/// integrated observable.
+TEST(RooRealIntegral, LinearVarCoefficient)
+{
+   using namespace RooFit;
+   const double pi = std::acos(-1.);
+   const double expPi = std::exp(-pi);
+   RooRealVar t{"t", "", 0.6, 0., pi};
+   RooRealVar y{"y", "", 0.2, -0.5, 1.};
+   RooLinearVar lin{"lin", "", y, RooConst(0.5), RooConst(0.1)};
+   RooPolyVar coeff{"coeff", "", lin, {RooConst(0.2), RooConst(0.3), RooConst(0.4)}};
+   RooTruthModel model{"model", "", t};
+   // exp(-t) * (1 + coeff(y) * cos(t))
+   RooBDecay pdf{"pdf",       "",    t,           RooConst(1), RooConst(0), RooConst(1),
+                 RooConst(0), coeff, RooConst(0), RooConst(1), model,       RooBDecay::SingleSided};
+
+   // The integral of coeff over y is 0.45975, and the range of y is 1.5 wide.
+   const double norm = 1.5 * (1 - expPi) + 0.45975 * (1 + expPi) / 2;
+   RooArgSet obs{t, y};
+   RooDataSet data{"data", "", obs};
+   double expected = 0.;
+   for (double value : {-0.3, 0.2, 0.9}) {
+      y.setVal(value);
+      t.setVal(1. + value);
+      data.add(obs);
+      const double l = 0.5 * value + 0.1;
+      expected += t.getVal() + std::log(norm) - std::log1p((0.2 + 0.3 * l + 0.4 * l * l) * std::cos(t.getVal()));
+   }
+   // If the PDF accepts t but not lin, we must still integrate over y.
+   // The result cannot depend on the value left in the observable.
+   for (double value : {-0.3, 0.2, 0.9}) {
+      y.setVal(value);
+      std::unique_ptr<RooAbsReal> integral{pdf.createIntegral(obs)};
+      EXPECT_NEAR(integral->getVal(), norm, 1.e-9);
+   }
+
+   std::unique_ptr<RooAbsReal> nll{pdf.createNLL(data, EvalBackend("cpu"))};
+   EXPECT_NEAR(nll->getVal(), expected, 1.e-9);
+}
+
+/// The batched evaluation of a basis-less RooTruthModel must match its scalar evaluation.
+TEST(RooTruthModel, BatchedDeltaFunction)
+{
+   RooRealVar dt{"dt", "dt", 0., -1., 1.};
+   RooTruthModel truth{"truth", "truth", dt};
+
+   const std::vector<double> dtValues{-1., 0., 1.};
+   std::vector<double> scalarValues;
+   scalarValues.reserve(dtValues.size());
+
+   for (double dtValue : dtValues) {
+      dt.setVal(dtValue);
+      scalarValues.push_back(truth.getVal());
+   }
+
+   RooFit::Evaluator evaluator{truth};
+   evaluator.setInput("dt", dtValues, false);
+   const auto batchValues = evaluator.run();
+
+   ASSERT_EQ(batchValues.size(), scalarValues.size());
+
+   for (std::size_t i = 0; i < dtValues.size(); ++i) {
+      const double expected = dtValues[i] == 0. ? 1. : 0.;
+      EXPECT_DOUBLE_EQ(scalarValues[i], expected) << "dt = " << dtValues[i];
+      EXPECT_DOUBLE_EQ(batchValues[i], scalarValues[i]) << "dt = " << dtValues[i];
+   }
+}
+
+TEST(RooPolyVar, DependentDecayCoefficient)
+{
+   // RooBDecay delegates coefficient integration to RooPolyVar. The integrand
+   // is exp(-t) * (1 + 0.3*y^2*cos(t)), not a linear function of y.
+   using namespace RooFit;
+   const double pi = std::acos(-1.);
+   RooRealVar t{"t", "", 0., pi};
+   RooRealVar y{"y", "", 0.2, -1., 1.};
+   RooFormulaVar slope{"slope", "0.3*@0", {y}};
+   RooPolyVar coeff{"coeff", "", y, {slope}, 1};
+   RooTruthModel model{"model", "", t};
+   RooBDecay pdf{"pdf",       "",    t,           RooConst(1), RooConst(0), RooConst(1),
+                 RooConst(0), coeff, RooConst(0), RooConst(1), model,       RooBDecay::SingleSided};
+   std::unique_ptr<RooAbsReal> integral{pdf.createIntegral({t, y})};
+   const double expected = 2 * (1 - std::exp(-pi)) + 0.1 * (1 + std::exp(-pi));
+   EXPECT_NEAR(integral->getVal(), expected, 1.e-9);
+}
 
 /// Check that the integration over a subrange works when using an analytical
 /// convolution with the RooTruthModel.

@@ -401,10 +401,10 @@ install(FILES ${CMAKE_BINARY_DIR}/etc/gitinfo.txt DESTINATION ${CMAKE_INSTALL_SY
 
 #---Recurse into the given subdirectories.  This does not actually cause another cmake executable
 #  to run. The same process will walk through the project's entire directory structure.
+add_subdirectory (builtins/clib) # hard coded builtin for core
 add_subdirectory (builtins/libtextinput) # hard coded builtin for core
 add_subdirectory (core)
 add_subdirectory (builtins/zip) # hard coded builtin for core/zip
-add_subdirectory (builtins/clib) # hard coded builtin for core
 add_subdirectory (builtins/mixmax) # hard coded builtin for math/mathcore
 add_subdirectory (math)
 if (fortran AND CMAKE_Fortran_COMPILER)
@@ -585,6 +585,7 @@ if(NOT CMAKE_CROSSCOMPILING)
                     COMMAND
                       ${CMAKE_COMMAND} -E env
                       ROOT_INCLUDE_PATH=${DEFAULT_ROOT_INCLUDE_PATH}
+                      ROOT_LIBRARY_PATH=$<TARGET_FILE_DIR:Core>
                       ROOT_HIST=0
                       $<TARGET_FILE:root.exe> -q -b -n
                         -e ".L ${CMAKE_SOURCE_DIR}/tutorials/hsimple.C"

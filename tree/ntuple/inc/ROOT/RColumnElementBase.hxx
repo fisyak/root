@@ -51,16 +51,7 @@ as appropriate.
 // clang-format on
 class RColumnElementBase {
 protected:
-   /// Size of the C++ value that corresponds to the on-disk element
-   std::size_t fSize;
-   std::size_t fBitsOnStorage;
-   /// This is only meaningful for column elements that support it (e.g. Real32Quant)
-   std::optional<std::pair<double, double>> fValueRange = std::nullopt;
-
-   explicit RColumnElementBase(std::size_t size, std::size_t bitsOnStorage = 0)
-      : fSize(size), fBitsOnStorage(bitsOnStorage ? bitsOnStorage : 8 * size)
-   {
-   }
+   RColumnElementBase() = default;
 
 public:
    /// Every concrete RColumnElement type is identified by its on-disk type (column type) and the
@@ -84,9 +75,9 @@ public:
    virtual ~RColumnElementBase() = default;
 
    template <typename CppT>
-   static std::unique_ptr<RColumnElementBase> Generate(ENTupleColumnType onDiskType);
+   static std::unique_ptr<RColumnElementBase> Create(ENTupleColumnType onDiskType);
    /// Use the default C++ type for the given column type
-   static std::unique_ptr<RColumnElementBase> Generate(const ROOT::RColumnDescriptor &type);
+   static std::unique_ptr<RColumnElementBase> Create(const ROOT::RColumnDescriptor &type);
 
    static const char *GetColumnTypeName(ROOT::ENTupleColumnType type);
    /// Most types have a fixed on-disk bit width. Some low-precision column types
@@ -94,16 +85,9 @@ public:
    /// bit size per type.
    static std::pair<std::uint16_t, std::uint16_t> GetValidBitRange(ROOT::ENTupleColumnType type);
 
-   /// Derived, typed classes tell whether the on-storage layout is bitwise identical to the memory layout
-   virtual bool IsMappable() const
-   {
-      R__ASSERT(false);
-      return false;
-   }
-
    virtual void SetBitsOnStorage(std::size_t bitsOnStorage)
    {
-      if (bitsOnStorage != fBitsOnStorage)
+      if (bitsOnStorage != GetBitsOnStorage())
          throw RException(R__FAIL("internal error: cannot change bit width of this column type"));
    }
 
@@ -124,12 +108,17 @@ public:
       std::memcpy(destination, source, count);
    }
 
-   std::size_t GetSize() const { return fSize; }
-   std::size_t GetBitsOnStorage() const { return fBitsOnStorage; }
-   std::optional<std::pair<double, double>> GetValueRange() const { return fValueRange; }
-   std::size_t GetPackedSize(std::size_t nElements = 1U) const { return (nElements * fBitsOnStorage + 7) / 8; }
-
+   /// Derived, typed classes tell whether the on-storage layout is bitwise identical to the memory layout
+   virtual bool IsMappable() const = 0;
+   /// Size of the C++ value in memory
+   virtual std::size_t GetSize() const = 0;
+   /// Size of a column element on disk
+   virtual std::size_t GetBitsOnStorage() const = 0;
+   /// This is only meaningful for column elements that support it (e.g. Real32Quant)
+   virtual std::optional<std::pair<double, double>> GetValueRange() const { return std::nullopt; }
    virtual RIdentifier GetIdentifier() const = 0;
+
+   std::size_t GetPackedSize(std::size_t nElements = 1U) const { return (nElements * GetBitsOnStorage() + 7) / 8; }
 }; // class RColumnElementBase
 
 struct RTestFutureColumn {
@@ -137,18 +126,18 @@ struct RTestFutureColumn {
 };
 
 std::unique_ptr<RColumnElementBase>
-GenerateColumnElement(std::type_index inMemoryType, ROOT::ENTupleColumnType onDiskType);
+CreateColumnElement(std::type_index inMemoryType, ROOT::ENTupleColumnType onDiskType);
 
 std::unique_ptr<RColumnElementBase>
-GenerateColumnElement(std::type_index inMemoryType, const ROOT::RColumnDescriptor &onDisk);
+CreateColumnElement(std::type_index inMemoryType, const ROOT::RColumnDescriptor &onDisk);
 
-std::unique_ptr<RColumnElementBase> GenerateColumnElement(const RColumnElementBase::RIdentifier &elementId);
+std::unique_ptr<RColumnElementBase> CreateColumnElement(const RColumnElementBase::RIdentifier &elementId);
 
 template <typename CppT>
-std::unique_ptr<RColumnElementBase> RColumnElementBase::Generate(ENTupleColumnType onDiskType)
+std::unique_ptr<RColumnElementBase> RColumnElementBase::Create(ENTupleColumnType onDiskType)
 {
-   static_assert(!std::is_same_v<CppT, void>, "Generate<void> is invalid: use non-templated Generate instead.");
-   return GenerateColumnElement(std::type_index(typeid(CppT)), onDiskType);
+   static_assert(!std::is_same_v<CppT, void>, "Create<void> is invalid: use non-templated Create instead.");
+   return CreateColumnElement(std::type_index(typeid(CppT)), onDiskType);
 }
 
 struct RColumnFormat {

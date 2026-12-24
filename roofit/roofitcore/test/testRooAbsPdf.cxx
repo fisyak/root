@@ -9,6 +9,7 @@
 #include <RooDataHist.h>
 #include <RooDataSet.h>
 #include <RooExponential.h>
+#include <RooExtendPdf.h>
 #include <RooFitResult.h>
 #include <RooFormulaVar.h>
 #include <RooGaussian.h>
@@ -17,6 +18,7 @@
 #include <RooLandau.h>
 #include <RooNumIntConfig.h>
 #include <RooParametricStepFunction.h>
+#include <RooPoisson.h>
 #include <RooProdPdf.h>
 #include <RooProduct.h>
 #include <RooRandom.h>
@@ -69,6 +71,62 @@ TEST_P(FitTest, AsymptoticallyCorrectErrors)
    // Set non-verbose because we expect the comparison to fail
    EXPECT_FALSE(result->isIdenticalNoCov(*result2, 1e-6, 1e-3, false))
       << "Asymptotically correct errors should be significantly larger.";
+}
+
+// AsymptoticError() must not add the extended term for a non-extended
+// RooAddPdf, even if its expectedEvents() returns the sum of the coefficients.
+TEST_P(FitTest, AsymptoticErrorsNonExtendedAddPdf)
+{
+   using namespace RooFit;
+
+   RooRealVar x("x", "x", 0, 10);
+   RooRealVar f("f", "f", 0.5, 0, 1);
+   RooGenericPdf lin("lin", "x", {x});
+   RooGenericPdf flat("flat", "1.0", {x});
+   RooAddPdf addPdf("addPdf", "addPdf", {lin, flat}, {f});
+   // The same model as a single pdf, for which expectedEvents() is zero
+   RooGenericPdf genPdf("genPdf", "f * x / 50. + (1. - f) / 10.", {x, f});
+
+   std::unique_ptr<RooDataSet> data{addPdf.generate(x, 2000)};
+   RooFormulaVar formula("w", "0.5 + 0.1 * x", {x});
+   data->addColumn(formula);
+   RooRealVar w("w", "weight", 1, 0, 20);
+   RooDataSet weightedData("weightedData", "weightedData", {x, w}, Import(*data), WeightVar(w));
+
+   auto asymptoticError = [&](RooAbsPdf &pdf) {
+      f.setVal(0.5);
+      pdf.fitTo(weightedData, AsymptoticError(true), PrintLevel(-1), _evalBackend);
+      return f.getError();
+   };
+   const double errAddPdf = asymptoticError(addPdf);
+   const double errGenPdf = asymptoticError(genPdf);
+   EXPECT_NEAR(errAddPdf, errGenPdf, 1e-3 * errGenPdf);
+}
+
+TEST_P(FitTest, AsymptoticErrorsAtFitLimit)
+{
+   using namespace RooFit;
+
+   RooRealVar x("x", "x", 0, 1);
+   RooRealVar w("w", "w", 1, 0, 5);
+   RooRealVar yield("yield", "yield", 20.01, 20, 25);
+   RooUniform uniform("uniform", "uniform", {x});
+   RooExtendPdf pdf("pdf", "pdf", uniform, yield);
+
+   RooArgSet obs{x};
+   RooDataSet data("data", "data", {x, w}, WeightVar(w));
+   // The sum of weights is 12, so the yield is fitted at its lower limit.
+   for (int i = 0; i < 4; ++i) {
+      x.setVal(0.2 * (i + 1));
+      data.add(obs, 2.0 + 2.0 * (i % 2));
+   }
+
+   auto result = pdf.fitTo(data, Save(), Extended(true), AsymptoticError(true), PrintLevel(-1), _evalBackend);
+   ASSERT_TRUE(result);
+   EXPECT_EQ(result->status(), 0);
+   EXPECT_NEAR(yield.getVal(), yield.getMin(), 1e-5);
+   EXPECT_TRUE(std::isfinite(yield.getError()));
+   EXPECT_GT(yield.getError(), 0.0);
 }
 
 // Test a conditional fit with batch mode
@@ -580,6 +638,115 @@ TEST_P(FitTest, OutOfRangeDataThrows)
    ASSERT_NE(result, nullptr);
    EXPECT_EQ(result->status(), 0);
    EXPECT_NEAR(mean.getVal(), 1.5, 0.2);
+}
+
+// In a combined dataset, the row of a channel also carries a value for the
+// observables of the other channels. That value means nothing and must not
+// decide whether the row is in the fit range.
+TEST_P(FitTest, FitRangeWithCountingChannel)
+{
+   using namespace RooFit;
+
+   RooRealVar x{"x", "x", 0., 10.};
+   RooRealVar n{"n", "n", 0., 100.};
+   x.setRange("low", 0., 4.);
+
+   RooRealVar slope{"slope", "slope", 0., -1., 1.};
+   RooExponential pdfSR{"pdfSR", "pdfSR", x, slope};
+   RooRealVar mu{"mu", "mu", 20., 0., 100.};
+   RooPoisson pdfCR{"pdfCR", "pdfCR", n, mu};
+
+   RooCategory cat{"cat", "cat", {{"SR", 0}, {"CR", 1}}};
+   RooSimultaneous simPdf{"simPdf", "simPdf", {{"SR", &pdfSR}, {"CR", &pdfCR}}, cat};
+
+   RooDataSet dataSR{"dataSR", "dataSR", x};
+   for (double value : {1.5, 5.5, 9.5}) {
+      x.setVal(value);
+      dataSR.add(x);
+   }
+   RooDataSet dataCR{"dataCR", "dataCR", n};
+   n.setVal(25.);
+   dataCR.add(n);
+
+   // The row of the counting channel gets the value that x has at this point
+   auto nllVal = [&](double xInCountingRow) {
+      x.setVal(xInCountingRow);
+      RooDataSet data{"data", "data", {x, n}, Index(cat), Import({{"SR", &dataSR}, {"CR", &dataCR}})};
+      std::unique_ptr<RooAbsReal> nll{simPdf.createNLL(data, Range("low"), _evalBackend)};
+      return nll->getVal();
+   };
+
+   EXPECT_DOUBLE_EQ(nllVal(5.), nllVal(2.));
+
+   dataCR.add(n);
+   EXPECT_DOUBLE_EQ(nllVal(5.), nllVal(2.));
+}
+
+using FitRangeTest = RooFitEvalBackendTest;
+INSTANTIATE_TEST_SUITE_P(RooAbsPdf, FitRangeTest,
+                         testing::Values(ROOFIT_EVAL_BACKENDS, RooFit::EvalBackend::CodegenNoGrad()),
+                         EvalBackendParamName{});
+
+// A dataset read separately from the model can have an observable with the
+// same name but independent range definitions.
+TEST_P(FitRangeTest, FitRangeWithIndependentDataObservable)
+{
+   using namespace RooFit;
+
+   RooRealVar x{"x", "x", 0., 10.};
+   RooRealVar slope{"slope", "slope", 0., -1., 1.};
+   RooExponential pdf{"pdf", "pdf", x, slope};
+   x.setRange("left", 0., 4.);
+   x.setRange("right", 6., 10.);
+
+   RooRealVar column{"x", "x", 0., 10.};
+   column.setBins(10);
+   RooDataSet data{"data", "data", column};
+   for (double value : {1.5, 5.5, 9.5}) {
+      column.setVal(value);
+      data.add(column);
+   }
+   RooDataHist hist{"hist", "hist", column, data};
+
+   RooDataSet excluded{"excluded", "excluded", column};
+   column.setVal(5.);
+   excluded.add(column);
+
+   // At zero slope each selected event contributes log(total range width).
+   std::unique_ptr<RooAbsReal> sidebands{pdf.createNLL(data, Range("left,right"), _evalBackend)};
+   EXPECT_NEAR(sidebands->getVal(), 2 * std::log(8.), 1e-12);
+   std::unique_ptr<RooAbsReal> central{pdf.createNLL(hist, Range(4., 6.), _evalBackend)};
+   EXPECT_NEAR(central->getVal(), std::log(2.), 1e-12);
+
+   RooCategory cat{"cat", "cat", {{"A", 0}, {"B", 1}}};
+   RooExponential other{"other", "other", x, slope};
+   RooSimultaneous simPdf{"simPdf", "simPdf", {{"A", &pdf}, {"B", &other}}, cat};
+   RooDataSet combined{"combined", "combined", column, Index(cat), Import({{"A", &data}, {"B", &data}})};
+   std::unique_ptr<RooAbsReal> simNll{simPdf.createNLL(combined, Range("left,right"), _evalBackend)};
+   // Two selected events per channel, each with channel probability 1/2.
+   EXPECT_NEAR(simNll->getVal(), 4 * std::log(16.), 1e-12);
+
+   ASSERT_TRUE(sidebands->setData(excluded));
+   EXPECT_DOUBLE_EQ(sidebands->getVal(), 0.);
+}
+
+TEST_P(FitTest, FitRangeWithChi2Function)
+{
+   using namespace RooFit;
+
+   RooRealVar x{"x", "x", 0., 2.};
+   x.setRange("low", 0., 1.);
+   RooFormulaVar func{"func", "2*x", {x}};
+
+   RooRealVar column{"x", "x", 0., 2.};
+   column.setBins(2);
+   RooDataHist hist{"hist", "hist", column};
+   hist.add(*hist.get(0), 1.);
+   hist.add(*hist.get(1), 1.);
+
+   // Only the first bin agrees with the function.
+   std::unique_ptr<RooAbsReal> chi2{func.createChi2(hist, Range("low"), _evalBackend)};
+   EXPECT_DOUBLE_EQ(chi2->getVal(), 0.);
 }
 
 // Verifies that a server pdf gets correctly reevaluated when the normalization

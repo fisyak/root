@@ -24,6 +24,7 @@
 
 #include <ROOT/StringUtils.hxx>
 
+#include <algorithm>
 #include <numeric>
 
 namespace {
@@ -35,9 +36,12 @@ void assignSpan(std::span<T> &to, std::span<T> const &from)
    to = from;
 }
 
+using ChannelData = std::vector<std::pair<std::string, RooAbsData const *>>;
+
 std::map<RooFit::Detail::DataKey, std::span<const double>>
-getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::string const &prefix,
-                   std::stack<std::vector<double>> &buffers, bool skipZeroWeights)
+getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, RooArgSet const &modelVars,
+                   std::string const &prefix, ChannelData const &datasets, std::stack<std::vector<double>> &buffers,
+                   bool skipZeroWeights)
 {
    std::map<RooFit::Detail::DataKey, std::span<const double>> dataSpans; // output variable
 
@@ -46,11 +50,6 @@ getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::stri
    auto insert = [&](const char *key, std::span<const double> span) {
       const TNamed *namePtr = nameReg.constPtr((prefix + key).c_str());
       dataSpans[namePtr] = span;
-   };
-
-   auto retrieve = [&](const char *key) {
-      const TNamed *namePtr = nameReg.constPtr((prefix + key).c_str());
-      return dataSpans.at(namePtr);
    };
 
    std::size_t nEvents = static_cast<size_t>(data.numEntries());
@@ -163,17 +162,28 @@ getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::stri
 
    nEvents = nNonZeroWeight;
 
-   // Now we have do do the range selection
+   // Select events using the same ranges as the model normalization. A dataset
+   // created independently can have different ranges on a same-named column.
    if (!rangeName.empty()) {
       // figure out which events are in the range
       std::vector<bool> isInRange(nEvents, false);
       for (auto const &range : ROOT::Split(rangeName, ",")) {
          std::vector<bool> isInSubRange(nEvents, true);
-         for (auto *observable : dynamic_range_cast<RooAbsRealLValue *>(*data.get())) {
-            // If the observables is not real-valued, it will not be considered for the range selection
-            if (observable) {
-               observable->inRange({retrieve(observable->GetName()).data(), nEvents}, range, isInSubRange);
+         for (auto *column : dynamic_range_cast<RooAbsRealLValue *>(*data.get())) {
+            if (!column)
+               continue;
+            const std::string name = prefix + column->GetName();
+            auto *observable = dynamic_cast<RooAbsRealLValue *>(modelVars.find(name.c_str()));
+            if (!observable) {
+               // Other channels' observables contain placeholders in this channel.
+               // A column used by no channel can still define a cut on the data.
+               if (std::any_of(datasets.begin(), datasets.end(), [&](auto const &channel) {
+                      return modelVars.find((channel.first + column->GetName()).c_str()) != nullptr;
+                   }))
+                  continue;
+               observable = column;
             }
+            observable->inRange(dataSpans.at(nameReg.constPtr(name.c_str())), range, isInSubRange);
          }
          for (std::size_t i = 0; i < isInSubRange.size(); ++i) {
             isInRange[i] = isInRange[i] || isInSubRange[i];
@@ -183,12 +193,10 @@ getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::stri
       // reset the number of events
       nEvents = std::accumulate(isInRange.begin(), isInRange.end(), 0);
 
-      // do the data reduction in the data map
+      // All spans here are per-event, even for a single entry. Global
+      // observables are added after range selection.
       for (auto const &item : dataSpans) {
          auto const &allValues = item.second;
-         if (allValues.size() == 1) {
-            continue;
-         }
          buffers.emplace(nEvents);
          double *buffer = buffers.top().data();
          std::size_t j = 0;
@@ -211,16 +219,14 @@ getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::stri
 /// Extract all content from a RooFit datasets as a map of spans.
 /// Spans with the weights and squared weights will be also stored in the map,
 /// keyed with the names `_weight` and the `_weight_sumW2`. If the dataset is
-/// unweighted, these weight spans will only contain the single value `1.0`.
-/// Entries with zero weight will be skipped.
+/// unweighted, both weight spans contain `1.0` for each selected entry.
 ///
 /// \return A `std::map` with spans keyed to name pointers.
 /// \param[in] data The input dataset.
 /// \param[in] rangeName Select only entries from the data in a given range
 ///            (empty string for no range).
-/// \param[in] simPdf A simultaneous pdf to use as a guide for splitting the
-///            dataset. The spans from each channel data will be prefixed with
-///            the channel name.
+/// \param[in] model The model defining the fit ranges. For simultaneous PDFs,
+///            split the dataset and prefix the spans with the channel name.
 /// \param[in] skipZeroWeights Skip entries with zero weight when filling the
 ///            data spans. Be very careful with enabling it, because the user
 ///            might not expect that the batch results are not aligned with the
@@ -233,9 +239,14 @@ getSingleDataSpans(RooAbsData const &data, std::string_view rangeName, std::stri
 ///            selection or the splitting by categories).
 std::map<RooFit::Detail::DataKey, std::span<const double>>
 RooFit::BatchModeDataHelpers::getDataSpans(RooAbsData const &data, std::string const &rangeName,
-                                           RooSimultaneous const *simPdf, bool skipZeroWeights,
+                                           RooAbsReal const *model, bool skipZeroWeights,
                                            bool takeGlobalObservablesFromData, std::stack<std::vector<double>> &buffers)
 {
+   RooArgSet modelVars;
+   if (model && !rangeName.empty())
+      model->leafNodeServerList(&modelVars);
+
+   auto const *simPdf = dynamic_cast<RooSimultaneous const *>(model);
    // If the index category is not among the data columns, the RooSimultaneous
    // doesn't split the data into channels but acts as a "switch" selecting the
    // component given by the current index state (analogous to RooMultiPdf).
@@ -244,7 +255,7 @@ RooFit::BatchModeDataHelpers::getDataSpans(RooAbsData const &data, std::string c
       simPdf = nullptr;
    }
 
-   std::vector<std::pair<std::string, RooAbsData const *>> datasets;
+   ChannelData datasets;
    std::vector<bool> isBinnedL;
    bool splitRange = false;
 
@@ -274,7 +285,7 @@ RooFit::BatchModeDataHelpers::getDataSpans(RooAbsData const &data, std::string c
       auto const &toAdd = datasets[iData];
       auto spans = getSingleDataSpans(
          *toAdd.second, RooHelpers::getRangeNameForSimComponent(rangeName, splitRange, toAdd.second->GetName()),
-         toAdd.first, buffers, skipZeroWeights && !isBinnedL[iData]);
+         modelVars, toAdd.first, datasets, buffers, skipZeroWeights && !isBinnedL[iData]);
       for (auto const &item : spans) {
          dataSpans.insert(item);
       }

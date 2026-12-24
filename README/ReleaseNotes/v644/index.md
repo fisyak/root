@@ -17,6 +17,7 @@ The following people have contributed to this new version:
 * As announced in the 6.42 release notes, the `rmkdepend` executable has been removed from ROOT 6.44. Use instead `CMake` for dependency tracking, or `makedepend` from system packages. If you need manual inspection, on `g++` or `clang`, a similar result can be achieved by using e.g. `-std=c++17 -MM -MF file.d -MT -I incs defines -x c++-header`; on Windows with  `/std:c++17 /nologo /E /showIncludes /I incs defines /TP`.
 * `TClassEdit::ESTLType`, `TDictionary::ESTLType`, `TStreamerElement::ESTLType` were redundant enums and have been removed. Please use `ROOT::ESTLType` instead.
 * The `ROOT.SetHeuristicMemoryPolicy` method has been removed. This was introduced in 6.40 as a temporary debugging tool to aid users in addressing the changes in memory ownership heuristics.
+* `strlcpy.h` and `strtok.h`, that were deprecated in ROOT 6.42, are no longer part of ROOT installed headers in ROOT 6.44.
 * A `RooArgSet` cannot be constructed with an implicit conversion from Python `set` anymore. The problem is that Python sets are unordered while RooArgSets are ordered, and this mismatch can lead to subtle problems later on. Prefer conversion from Python lists or tuples, which are ordered too.
 * The `RooFit::BatchMode` command argument has been removed, use `RooFit::EvalBackend` instead.
 * The legacy evaluation backend of RooFit was deprecated in ROOT 6.42 and is now removed. See the RooFit section below for details.
@@ -70,6 +71,8 @@ The new build option `forbid_downloads` is OFF by default. If enabled, the confi
 * `TH2::ProjectionX()`, `ProjectionY()`, `ProfileX()` and `ProfileY()` no longer read the letters of a graphical cut name given as `[name]` in the option string as options. For example, `ProfileX("p", 1, 2, "[cutg]")` used to select the `g` error option because the cut name contains a `g`, which also affected cuts created with the mouse, named `CUTG`, and a cut given as `[mycode]` drew the projection (`d`) over the original axis range (`o`), also in the slices made by `FitSlicesX()` and `FitSlicesY()`. Such profiles now get the default error option; pass the error option explicitly if you relied on this, as in `"[cutg] g"`.
 
 ## Math
+
+* In Minuit2, HESSE no longer turns a minimum that did not converge into a valid one. `MnHesse` on a `FunctionMinimum`, and with it `Minuit2Minimizer::Hesse()`, used to reset the status, so MINOS and contours could run on a point that is not a minimum. This is visible for fits that end above the maximum EDM: MINOS and contours after HESSE are now refused. For example, `fitTo(..., Minos(true))` in RooFit then returns no MINOS errors. Run MIGRAD again to get a valid minimum.
 
 ## RooFit
 
@@ -166,6 +169,9 @@ ID, as in `eval_task:<job>:<task>`.
 * Filter, column and tooltip expressions no longer accept assignments, `++`, `--` or the address-of `&`, and casts are written as `(double)x`.
 * `REveManager::ScheduleCallAsMIR()` runs a call from server code on the MIR thread.
 * `REveSelection` gets its role in the constructor, and `SetIsMaster()` and `SetIsHighlight()` are removed. Setters that only the class itself uses are now protected in `REveElement`, `REveTrack`, `REveCamera`, `REveScene`, `REveDigitSet`, `REveBoxSet` and `REvePointSetArray`.
+* `REveLogo::SetUnits()` selects the units of a logo's position and size: fractions of the view, the default, or CSS pixels from an edge of the view, for a logo that keeps its size and margin. In 6.42 the position was a fraction and the size was in pixels; such a logo now needs `SetUnits(REveLogo::kPixels)` and a position in pixels.
+* `REveViewer::SetAxesColor()` sets the colour of the 3D axes.
+* `REveElement::AddElement()`, `RemoveElement()` and `RemoveElements()` are no longer virtual. A subclass acts on a new or removed child in the protected hooks `OnAddElement()`, which is new, `OnRemoveElement()` and `OnRemoveElements()`. The last two were `RemoveElementLocal()` and `RemoveElementsLocal()`, and an override of an old name is no longer called.
 
 ## Geometry
 

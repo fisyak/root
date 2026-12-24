@@ -189,43 +189,9 @@ __rooglobal__ void computeBukin(Batches &batches)
    Batch XI = batches.args[3];
    Batch R1 = batches.args[4];
    Batch R2 = batches.args[5];
-   const double r3 = log(2.0);
-   const double r6 = exp(-6.0);
-   const double r7 = 2 * sqrt(2 * log(2.0));
+   for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
+      batches.output[i] = RooHeterogeneousMath::bukinExponent(X[i], XP[i], SP[i], XI[i], R1[i], R2[i]);
 
-   for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-      const double r1 = XI[i] * fast_isqrt(XI[i] * XI[i] + 1);
-      const double r4 = 1 / fast_isqrt(XI[i] * XI[i] + 1);
-      const double hp = 1 / (SP[i] * r7);
-      const double x1 = XP[i] + 0.5 * SP[i] * r7 * (r1 - 1);
-      const double x2 = XP[i] + 0.5 * SP[i] * r7 * (r1 + 1);
-
-      double r5 = 1.0;
-      if (XI[i] > r6 || XI[i] < -r6)
-         r5 = XI[i] / fast_log(r4 + XI[i]);
-
-      double factor = 1;
-      double y = X[i] - x1;
-      double Yp = XP[i] - x1;
-      double yi = r4 - XI[i];
-      double rho = R1[i];
-      if (X[i] >= x2) {
-         factor = -1;
-         y = X[i] - x2;
-         Yp = XP[i] - x2;
-         yi = r4 + XI[i];
-         rho = R2[i];
-      }
-
-      batches.output[i] = rho * y * y / Yp / Yp - r3 + factor * 4 * r3 * y * hp * r5 * r4 / yi / yi;
-      if (X[i] >= x1 && X[i] < x2) {
-         batches.output[i] =
-            fast_log(1 + 4 * XI[i] * r4 * (X[i] - XP[i]) * hp) / fast_log(1 + 2 * XI[i] * (XI[i] - r4));
-         batches.output[i] *= -batches.output[i] * r3;
-      }
-      if (X[i] >= x1 && X[i] < x2 && XI[i] < r6 && XI[i] > -r6)
-         batches.output[i] = -4 * r3 * (X[i] - XP[i]) * (X[i] - XP[i]) * hp * hp;
-   }
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
       batches.output[i] = fast_exp(batches.output[i]);
 }
@@ -315,7 +281,7 @@ __rooglobal__ void computeChiSquare(Batches &batches)
 __rooglobal__ void computeDeltaFunction(Batches &batches)
 {
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-      batches.output[i] = 0.0 + (batches.args[0][i] == 1.0);
+      batches.output[i] = 0.0 + (batches.args[0][i] == 0.0);
    }
 }
 
@@ -1070,6 +1036,7 @@ __rooglobal__ void computeVoigtian(Batches &batches)
    Batch M = batches.args[1];
    Batch W = batches.args[2];
    Batch S = batches.args[3];
+   const bool doFast = batches.nExtra > 0 && batches.extra[0] != 0.0;
    const double invSqrt2 = 0.707106781186547524400844362105;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       const double arg = (X[i] - M[i]) * (X[i] - M[i]);
@@ -1091,7 +1058,8 @@ __rooglobal__ void computeVoigtian(Batches &batches)
          const double factor = W[i] > 0.0 ? 0.5 : -0.5;
          RooHeterogeneousMath::STD::complex<double> z(batches.output[i] * (X[i] - M[i]),
                                                       factor * batches.output[i] * W[i]);
-         batches.output[i] *= RooHeterogeneousMath::faddeeva(z).real();
+         const auto w = doFast ? RooHeterogeneousMath::faddeeva_fast(z) : RooHeterogeneousMath::faddeeva(z);
+         batches.output[i] *= w.real();
       }
    }
 }
