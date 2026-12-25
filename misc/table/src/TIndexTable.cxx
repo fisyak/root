@@ -9,7 +9,8 @@
  * For the licensing terms see $ROOTSYS/LICENSE.                         *
  * For the list of contributors see $ROOTSYS/README/CREDITS.             *
  *************************************************************************/
-
+#include <cstring>
+#include <cstddef>
 #include "TIndexTable.h"
 
 #include "TTableDescriptor.h"
@@ -54,26 +55,6 @@
    TTableDescriptor *TIndexTable::fgColDescriptors = TIndexTable::CreateDescriptor();
    ClassImp(TIndexTable);
 
-#if 0
-void TIndexTable::Dictionary()
-{
-   //to be documented
-   TClass *c = CreateClass(_QUOTE_(className), Class_Version(),
-                           DeclFileName(), ImplFileName(),
-                           DeclFileLine(), ImplFileLine());
-
-   int nch = strlen(_QUOTE2_(structName,.h))+2;
-   char *structBuf = new char[nch];
-   strlcpy(structBuf,_QUOTE2_(structName,.h),nch);
-   char *s = strstr(structBuf,"_st.h");
-   if (s) { *s = 0;  strlcat(structBuf,".h",nch); }
-   TClass *r = CreateClass(_QUOTE_(structName), Class_Version(),
-                           structBuf, structBuf, 1,  1 );
-   fgIsA = c;
-   fgColDescriptors = new TTableDescriptor(r);
-}
-   _TableClassImp_(TIndexTable,int)
-#endif
    TableClassStreamerImp(TIndexTable)
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -100,7 +81,16 @@ TTableDescriptor *TIndexTable::CreateDescriptor()
          tableDescriptor_st row;
 
          memset(&row,0,sizeof(row));
-         strlcpy(row.fColumnName,"index",sizeof(row.fColumnName));
+	 auto copy_str = [](char* dst, const char* src, std::size_t size) -> std::size_t {
+	   const std::size_t len = std::strlen(src);
+	   if (size > 0) {
+	     const std::size_t n = (len >= size) ? size - 1 : len;
+	     std::memcpy(dst, src, n);
+	     dst[n] = '\0';
+	   }
+	   return len;
+	 };
+         copy_str(row.fColumnName,"index",sizeof(row.fColumnName));// strlcpy(row.fColumnName,"index",sizeof(row.fColumnName));
 
          row.fType = kInt;
          row.fTypeSize = sizeof(Int_t);

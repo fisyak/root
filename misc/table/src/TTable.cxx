@@ -127,8 +127,9 @@
 #include <assert.h>
 #include <string>
 #include <sstream>
+#include <cstring>
+#include <cstddef>
 #include <memory>
-
 #ifdef WIN32
 # include <float.h>
 #endif
@@ -1569,7 +1570,16 @@ Char_t *TTable::Print(Char_t *strbuf,Int_t lenbuf) const
    if (lenbuf>0) {
       // cut of the "_st" suffix
       Char_t *typenam =  new Char_t [strlen(dscT->GetName())+1];
-      strlcpy(typenam,dscT->GetName(),strlen(dscT->GetName())+1);
+      auto copy_str = [](char* dst, const char* src, std::size_t size) -> std::size_t {
+	const std::size_t len = std::strlen(src);
+	if (size > 0) {
+	  const std::size_t n = (len >= size) ? size - 1 : len;
+	  std::memcpy(dst, src, n);
+	  dst[n] = '\0';
+	}
+	return len;
+      };
+      copy_str(typenam,dscT->GetName(),strlen(dscT->GetName())+1);// strlcpy(typenam,dscT->GetName(),strlen(dscT->GetName())+1);
       // look for the last "_"
       Char_t *last = strrchr(typenam,'_');
       // Check whether it is "_st"
@@ -1737,7 +1747,16 @@ const Char_t *TTable::Print(Int_t row, Int_t rownumber, const Char_t *, const Ch
                   out << cdate << "/" << ctime;
                } else if ((*member).fType == kChar && dim == 1) {
                   char charbuffer[11];
-                  strlcpy(charbuffer,pointer,TMath::Min(10,arrayLength)+1);
+		  auto copy_str = [](char* dst, const char* src, std::size_t size) -> std::size_t {
+		    const std::size_t len = std::strlen(src);
+		    if (size > 0) {
+		      const std::size_t n = (len >= size) ? size - 1 : len;
+		      std::memcpy(dst, src, n);
+		      dst[n] = '\0';
+		    }
+		    return len;
+		  };
+                  copy_str(charbuffer,pointer,TMath::Min(10,arrayLength)+1);//strlcpy(charbuffer,pointer,TMath::Min(10,arrayLength)+1);
                   charbuffer[10] = 0;
                   out << "\"" << charbuffer;
                   if (arrayLength > 10) {

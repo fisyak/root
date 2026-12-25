@@ -10,6 +10,8 @@
  *************************************************************************/
 
 
+#include <cstring>
+#include <cstddef>
 #include "TResponseTable.h"
 
 //______________________________________________________________________________
@@ -87,7 +89,16 @@ void TResponseTable::AddElement(const char *path,EColumnType type)
    tableDescriptor_st row;
 
    memset(&row,0,sizeof(row));
-   strlcpy(row.fColumnName,path,sizeof(row.fColumnName));
+   auto copy_str = [](char* dst, const char* src, std::size_t size) -> std::size_t {
+     const std::size_t len = std::strlen(src);
+     if (size > 0) {
+       const std::size_t n = (len >= size) ? size - 1 : len;
+       std::memcpy(dst, src, n);
+       dst[n] = '\0';
+     }
+    return len;
+   };
+   copy_str(row.fColumnName,path,sizeof(row.fColumnName)); //strlcpy(row.fColumnName,path,sizeof(row.fColumnName));
    if (nRow) row.fOffset = dsc[nRow-1].fOffset + dsc[nRow-1].fSize;
 
    row.fType = type;

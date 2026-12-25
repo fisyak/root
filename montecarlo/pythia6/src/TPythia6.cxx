@@ -68,7 +68,8 @@ For the details about these generators look at Pythia/Jetset manual:
 #include "TMCParticle.h"
 #include "TParticle.h"
 #include <stdio.h>
-#include "strlcpy.h"
+#include <cstring>
+#include <cstddef>
 
 TPythia6*  TPythia6::fgInstance = nullptr;
 
@@ -437,12 +438,21 @@ Int_t TPythia6::ImportParticles(TClonesArray *particles, Option_t *option)
 
 void TPythia6::Initialize(const char *frame, const char *beam, const char *target, float win)
 {
+  auto copy_str = [](char* dst, const char* src, std::size_t size) -> std::size_t {
+    const std::size_t len = std::strlen(src);
+    if (size > 0) {
+      const std::size_t n = (len >= size) ? size - 1 : len;
+      std::memcpy(dst, src, n);
+      dst[n] = '\0';
+    }
+    return len;
+  };
    char  cframe[4];
-   strlcpy(cframe,frame,4);
+   copy_str(cframe, frame, 4); // strlcpy(cframe,frame,4);
    char  cbeam[10];
-   strlcpy(cbeam,beam,10);
+   copy_str(cbeam, beam, 10); // strlcpy(cbeam,beam,10);
    char  ctarget[10];
-   strlcpy(ctarget,target,10);
+   copy_str(ctarget, target, 10); //strlcpy(ctarget,target,10);
 
    // For frames "3MOM", "4MOM" and "5MOM" see p. 181-182 of the version 6 manual,
    // http://home.thep.lu.se/~torbjorn/pythia/lutp0613man2.pdf
